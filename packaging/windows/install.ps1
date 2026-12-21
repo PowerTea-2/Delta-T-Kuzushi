@@ -89,8 +89,9 @@ function New-Link([string]$path, [string]$target, [string]$desc) {
 }
 
 function Invoke-Elevated([string]$command) {
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
-        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc
     return $p.ExitCode
 }
 
@@ -178,14 +179,19 @@ $Msys = Find-Msys2
 if ($Msys) { Say "Using MSYS2 in $Msys" } else { $Msys = Install-Msys2 }
 $Bash = Join-Path $Msys 'usr\bin\bash.exe'
 
-# Run a command in an MSYS2 UCRT64 login shell, in the source folder.
+# Run a command in an MSYS2 UCRT64 login shell, in the source folder.  The
+# command goes through a script file: Windows PowerShell mangles double
+# quotes inside arguments to programs.
 function Invoke-Msys([string]$cmd, [switch]$MayFail) {
     $env:MSYSTEM = 'UCRT64'
     $env:CHERE_INVOKING = '1'
     $env:MSYS2_PATH_TYPE = 'minimal'
+    $script = Join-Path $env:TEMP ('delta-t-' + [guid]::NewGuid().ToString('N') + '.sh')
+    [IO.File]::WriteAllText($script, $cmd + "`n")
     Push-Location -LiteralPath $Source
-    try { & $Bash -lc $cmd | Out-Host } finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0 -and -not $MayFail) { throw "MSYS2 command failed (exit $LASTEXITCODE): $cmd" }
+    try { & $Bash -l ($script -replace '\\', '/') | Out-Host; $rc = $LASTEXITCODE }
+    finally { Pop-Location; Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }
+    if ($rc -ne 0 -and -not $MayFail) { throw "MSYS2 command failed (exit $rc): $cmd" }
 }
 
 # --------------------------------------------------------------------------

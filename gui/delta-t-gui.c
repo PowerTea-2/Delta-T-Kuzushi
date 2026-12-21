@@ -849,8 +849,8 @@ static void send_go(GtkButton *b, gpointer d)
     if (!snd.path[0]) why = "Choose a file or folder first.";
     else if (access(snd.path, R_OK) != 0) why = "That file cannot be read.";
     else if (c) {
-        snprintf(j->peer, sizeof(j->peer), "%s", c->alias);
-        if (c->paired) snprintf(j->contact, sizeof(j->contact), "%s", c->alias);
+        g_strlcpy(j->peer, c->alias, sizeof(j->peer));
+        if (c->paired) g_strlcpy(j->contact, c->alias, sizeof(j->contact));
     } else {
         char *a = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(snd.addr))));
         snprintf(j->peer, sizeof(j->peer), "%s", a);
@@ -994,11 +994,14 @@ static void send_refresh(void)
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(snd.to));
     for (int i = 0; i < contact_count; i++) {
         if (!contacts[i].host[0]) continue;
-        char cid[ALIAS_LEN + 4], txt[300], hp[160];
-        dt3_hostport(contacts[i].host, contacts[i].port, hp, sizeof(hp));
-        snprintf(cid, sizeof(cid), "c:%s", contacts[i].alias);
-        snprintf(txt, sizeof(txt), "%s  -  %s%s", contacts[i].alias, hp, contacts[i].paired ? "" : "  (needs a code)");
+        const mpcp_contact_t *c = &contacts[i];
+        char hp[160];
+        dt3_hostport(c->host, c->port, hp, sizeof(hp));
+        char *cid = g_strconcat("c:", c->alias, NULL);
+        char *txt = g_strdup_printf("%s  -  %s%s", c->alias, hp, c->paired ? "" : "  (needs a code)");
         gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd.to), cid, txt);
+        g_free(cid);
+        g_free(txt);
     }
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd.to), "x", "Someone else (one-time code)");
     if (!keep[0] || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(snd.to), keep))
@@ -1055,8 +1058,8 @@ static void recv_go(GtkButton *b, gpointer d)
         mpcp_contact_t *c = contact_find(id + 2);
         if (!c) why = "That contact is gone.";
         else {
-            snprintf(j->contact, sizeof(j->contact), "%s", c->alias);
-            if (c->host[0]) snprintf(j->peer, sizeof(j->peer), "%s", c->alias);
+            g_strlcpy(j->contact, c->alias, sizeof(j->contact));
+            if (c->host[0]) g_strlcpy(j->peer, c->alias, sizeof(j->peer));
         }
     } else if (g_cfg.auth_mode == MPCP_AUTH_ED25519) {
         why = "The stealth profile only receives from paired contacts.";
@@ -1140,10 +1143,11 @@ static void recv_refresh(void)
     int n = dt3_paired_list(paired, false);
     if (n) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), "any", "Any paired contact");
     for (int i = 0; i < n; i++) {
-        char cid[ALIAS_LEN + 4], txt[200];
-        snprintf(cid, sizeof(cid), "c:%s", paired[i]->alias);
-        snprintf(txt, sizeof(txt), "Only %s", paired[i]->alias);
+        char *cid = g_strconcat("c:", paired[i]->alias, NULL);
+        char *txt = g_strconcat("Only ", paired[i]->alias, NULL);
         gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), cid, txt);
+        g_free(cid);
+        g_free(txt);
     }
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), "x", "Someone with a one-time code");
     if (!keep[0] || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(rcv.from), keep))
@@ -1204,7 +1208,7 @@ static void contact_edit(GtkButton *b, gpointer d)
     mpcp_contact_t *c = contact_find(d);
     if (!c) return;
     char name[ALIAS_LEN] = "", addr[200] = "";
-    snprintf(name, sizeof(name), "%s", c->alias);
+    g_strlcpy(name, c->alias, sizeof(name));
     if (c->host[0]) dt3_hostport(c->host, c->port, addr, sizeof(addr));
     for (;;) {
         if (!ask_two("Edit contact", "Name", name, sizeof(name), "Address (IP or hostname, optional :port)", addr,
@@ -1723,10 +1727,11 @@ static void server_refresh(void)
     if (n == 0) gtk_box_pack_start(GTK_BOX(sv_list), label("None yet: pair a device under Contacts.", "muted"), FALSE,
                                    FALSE, 0);
     for (int i = 0; i < n; i++) {
-        char hp[160], t[260];
+        char hp[160];
         dt3_hostport(list[i]->host, list[i]->port, hp, sizeof(hp));
-        snprintf(t, sizeof(t), "%s  -  %s", list[i]->alias, hp);
+        char *t = g_strdup_printf("%s  -  %s", list[i]->alias, hp);
         gtk_box_pack_start(GTK_BOX(sv_list), label(t, NULL), FALSE, FALSE, 0);
+        g_free(t);
     }
     gtk_widget_show_all(sv_list);
     char d[1400];
