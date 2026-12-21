@@ -13,15 +13,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install libraries
-        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libzstd-dev
-      - name: Build (warnings are errors)
-        run: gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 Delta-T.c -o delta-t -lsodium -lzstd -lm -lpthread
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libzstd-dev libgtk-3-dev xvfb clang
+      - name: Build terminal program + desktop app (warnings are errors)
+        run: make all CFLAGS="-O2 -Werror"
+      - name: Build with clang too
+        run: make cli CC=clang CFLAGS="-O2 -Werror" CLI=delta-t-clang
       - name: Unit tests
         run: ./delta-t --test
       - name: Loopback self-test
         run: timeout 600 ./delta-t --selftest
+      - name: Desktop app starts
+        run: xvfb-run -a env DELTA_T_SMOKE=1 HOME="$RUNNER_TEMP/smoke" ./delta-t-gui
       - name: Network tests (namespaces, IPv4 + IPv6, firewalls)
         run: sudo timeout 900 bash .github/scripts/netns-test.sh ./delta-t
+      - name: install.sh (deps, build, install, uninstall)
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP/inst"
+          test -x "$RUNNER_TEMP/inst/bin/delta-t-gui"
+          test -f "$RUNNER_TEMP/inst/share/applications/io.github.powertea2.DeltaT.desktop"
+          test -f "$RUNNER_TEMP/inst/share/icons/hicolor/256x256/apps/delta-t.png"
+          ./install.sh --prefix "$RUNNER_TEMP/inst" --uninstall
+          test ! -e "$RUNNER_TEMP/inst/bin/delta-t-gui"
 
   windows:
     runs-on: windows-latest
@@ -40,9 +52,73 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-libsodium
             mingw-w64-ucrt-x86_64-zstd
-      - name: Build (warnings are errors)
-        run: make cli CFLAGS="-O2 -Werror"
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+      - name: Build terminal program + desktop app (warnings are errors)
+        run: make all CFLAGS="-O2 -Werror"
       - name: Unit tests
         run: ./delta-t.exe --test
       - name: Loopback self-test
         run: timeout 600 ./delta-t.exe --selftest
+      - name: Bundle
+        run: packaging/windows/bundle.sh dist/Delta-T
+      - name: Bundle runs without MSYS2
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & dist\Delta-T\cli\delta-t.exe --test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:DELTA_T_SMOKE = '1'
+          $p = Start-Process dist\Delta-T\bin\delta-t-gui.exe -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP\smoke.txt"
+          Get-Content "$env:RUNNER_TEMP\smoke.txt"
+          if ($p.ExitCode -ne 0) { Write-Error "desktop app exit code $($p.ExitCode)"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Delta-T-windows-x64
+          path: dist
+
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.ps1 (MSYS2 packages, build, install)
+        shell: powershell
+        run: .\packaging\windows\install.ps1 -NoDesktopShortcut
+      - name: Installed app runs
+        shell: powershell
+        run: |
+          $d = Join-Path $env:LOCALAPPDATA 'Programs\Delta-T'
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta-T.lnk'))) { throw 'no Start menu entry' }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & "$d\cli\delta-t.exe" --test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:DELTA_T_SMOKE = '1'
+          $p = Start-Process "$d\bin\delta-t-gui.exe" -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP\smoke.txt"
+          Get-Content "$env:RUNNER_TEMP\smoke.txt"
+          if ($p.ExitCode -ne 0) { throw "desktop app exit code $($p.ExitCode)" }
+      - name: Uninstall
+        shell: powershell
+        run: |
+          $d = Join-Path $env:LOCALAPPDATA 'Programs\Delta-T'
+          & "$d\install.ps1" -Uninstall
+          if (Test-Path $d) { throw 'still installed' }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-test, windows, windows-installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Delta-T-windows-x64
+          path: dist
+      - name: Publish the Windows build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && zip -qr ../Delta-T-windows-x64.zip Delta-T && cd ..
+          gh release create "$GITHUB_REF_NAME" Delta-T-windows-x64.zip --repo "$GITHUB_REPOSITORY" \
+            --title "Delta-T $GITHUB_REF_NAME" --generate-notes

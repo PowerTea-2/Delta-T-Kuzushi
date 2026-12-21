@@ -88,6 +88,7 @@
 static bool g_ui_colour = false;
 static bool g_noninteractive = false; /* CLI mode: never prompt */
 static bool g_cli_open_fw = false;    /* CLI --open-firewall       */
+static bool g_dt3_gui = false;        /* desktop app: no terminal  */
 /* Dark pastel green palette */
 #define C_PLUM     "\033[38;2;140;210;130m"
 #define C_VIOLET   "\033[38;2;100;168;92m"
@@ -250,6 +251,7 @@ typedef enum {
     MPCP_ERR_PROTO = -8,
     MPCP_ERR_UNSUPPORTED = -9,
     MPCP_ERR_NAT = -10,
+    MPCP_ERR_ABORTED = -11,
 } mpcp_err_t;
 
 extern const char *mpcp_strerror(mpcp_err_t err);
@@ -462,6 +464,7 @@ const char *mpcp_strerror(mpcp_err_t err)
     case MPCP_ERR_PROTO: return "protocol violation";
     case MPCP_ERR_UNSUPPORTED: return "kernel feature unsupported";
     case MPCP_ERR_NAT: return "NAT traversal failed";
+    case MPCP_ERR_ABORTED: return "the other side stopped the transfer";
     default: return "unknown error";
     }
 }
@@ -485,6 +488,7 @@ static void mpcp_perror(const char *stage, int rc)
         icon = GLYPH_SKULL;
         break;
     case MPCP_ERR_NAT: hint = "no direct path - forward the UDP port on one router, or use IPv6"; break;
+    case MPCP_ERR_ABORTED: hint = "they cancelled it - run the same transfer again to resume"; break;
     case MPCP_ERR_IO: hint = "check the path exists, the disk has space and you have permission"; break;
     case MPCP_ERR_ALLOC: hint = "out of memory"; break;
     case MPCP_ERR_UNSUPPORTED: hint = "this system lacks a needed feature"; break;
@@ -1139,14 +1143,16 @@ static int dt3_spawn(const char *const argv[], char *out, size_t cap)
 #endif
 }
 
-/* As dt3_spawn, through sudo unless already root. */
+/* As dt3_spawn, as root: through sudo, or pkexec (a password window) in
+ * the desktop app, which has no terminal to ask in. */
 static int dt3_spawn_root(const char *const argv[])
 {
 #ifdef _WIN32
+    (void)g_dt3_gui;
     return dt3_spawn(argv, NULL, 0);
 #else
     if (geteuid() == 0) return dt3_spawn(argv, NULL, 0);
-    const char *v[16] = { "sudo" };
+    const char *v[16] = { g_dt3_gui ? "pkexec" : "sudo" };
     size_t n = 1;
     for (size_t i = 0; argv[i] && n < 15; i++) v[n++] = argv[i];
     v[n] = NULL;
@@ -2920,24 +2926,32 @@ static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
  * --------------------------------------------------------------------- */
 typedef struct {
     uint64_t start_ns, last_ns;
-    bool tty;
+    uint64_t base; /* bytes already there at the first update (resume) */
+    bool tty, based;
 } dt3_progress_t;
 
-/* The desktop app takes every progress update here instead of the line. */
-static void (*g_dt3_progress_hook)(bool sending, uint64_t done, uint64_t total, double secs, bool final);
+/* The desktop app takes every progress update here instead of the line;
+ * rate is in bytes per second over this run (resumed bytes excluded). */
+static void (*g_dt3_progress_hook)(bool sending, uint64_t done, uint64_t total, double rate, bool final);
 
 static void dt3_progress(dt3_progress_t *p, const char *verb, uint64_t done,
                          uint64_t total, bool final)
 {
     uint64_t now = mpcp_now_ns();
+    if (!p->based) {
+        p->based = true;
+        p->base = done;
+        p->start_ns = now;
+    }
+    double secs = (double)(now - p->start_ns) / 1e9;
+    double rate = secs > 0.05 && done > p->base ? (double)(done - p->base) / secs : 0.0;
     if (g_dt3_progress_hook) {
-        g_dt3_progress_hook(verb[0] == 'S', done, total, (double)(now - p->start_ns) / 1e9, final);
+        g_dt3_progress_hook(verb[0] == 'S', done, total, rate, final);
         return;
     }
     if (!final && now - p->last_ns < (p->tty ? 250000000ULL : 5000000000ULL)) return;
     p->last_ns = now;
-    double secs = (double)(now - p->start_ns) / 1e9;
-    double mbps = secs > 0.0 ? (double)done / 1048576.0 / secs : 0.0;
+    double mbps = rate / 1048576.0;
     double pct = total ? 100.0 * (double)done / (double)total : 100.0;
     int bar = (int)(pct / 100.0 * 30.0);
     if (bar > 30) bar = 30;
@@ -4236,8 +4250,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         while ((r = dt3_rx(L, 0, &pk)) == 1) {
             if (pk.type == DT3_T_ACK) dt3_on_ack(L, &T, &pk, mpcp_now_ns());
             else if (pk.type == DT3_T_ABORT) {
-                r = MPCP_ERR_IO;
-                fprintf(stderr, "\n  receiver aborted the transfer\n");
+                r = MPCP_ERR_ABORTED;
                 break;
             }
         }
@@ -4346,10 +4359,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         r = dt3_rx(L, wait, &pk);
         if (r == 1) {
             if (pk.type == DT3_T_ACK) dt3_on_ack(L, &T, &pk, mpcp_now_ns());
-            else if (pk.type == DT3_T_ABORT) {
-                rc = MPCP_ERR_IO;
-                fprintf(stderr, "\n  receiver aborted the transfer\n");
-            }
+            else if (pk.type == DT3_T_ABORT) rc = MPCP_ERR_ABORTED;
         } else if (r < 0) {
             rc = r;
         }
@@ -4390,7 +4400,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
                 break;
             }
             if (r == 1 && pk.type == DT3_T_ABORT) {
-                rc = MPCP_ERR_IO;
+                rc = MPCP_ERR_ABORTED;
                 break;
             }
         }
@@ -4774,10 +4784,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     need_ack = true;
                 }
                 break;
-            case DT3_T_ABORT:
-                fprintf(stderr, "\n  sender aborted the transfer\n");
-                rc = MPCP_ERR_IO;
-                break;
+            case DT3_T_ABORT: rc = MPCP_ERR_ABORTED; break;
             case DT3_T_GHOST:
                 /* answer some decoys so the reverse direction looks the same
                  * whether data or padding is flowing */
@@ -6955,13 +6962,14 @@ static void ui_setting(const char *key, const char *name, const char *val)
     else printf("  %s) %-17s %s\n", key, name, val);
 }
 
+/* Keys a profile sets: cleared when the profile changes so it takes full effect. */
+static const char *const ui_profile_keys[] = {
+    "slow_mode", "ghost_chunks_enabled", "ghost_chunk_min", "ghost_chunk_max", "auth_mode",
+    "nat_mode", "rate_limit_kbps", "pad_traffic", "stun", NULL
+};
+
 static void run_settings(mpcp_config_t *cfg)
 {
-    /* keys a profile sets: cleared when the profile changes so it takes full effect */
-    static const char *const profile_keys[] = {
-        "slow_mode", "ghost_chunks_enabled", "ghost_chunk_min", "ghost_chunk_max", "auth_mode",
-        "nat_mode", "rate_limit_kbps", "pad_traffic", "stun", NULL
-    };
     for (;;) {
         char v[600], path[512];
         banner("Settings");
@@ -6991,7 +6999,7 @@ static void run_settings(mpcp_config_t *cfg)
                 printf("    %d) %-8s %s\n", i + 1, mpcp_profiles[i], ui_profile_info(mpcp_profiles[i]));
             if (read_line("Profile [1-4]: ", in, sizeof(in)) != 0) return;
             if (in[0] < '1' || in[0] > '4') break;
-            for (int i = 0; profile_keys[i]; i++) (void)mpcp_config_set(profile_keys[i], NULL);
+            for (int i = 0; ui_profile_keys[i]; i++) (void)mpcp_config_set(ui_profile_keys[i], NULL);
             (void)mpcp_config_set("profile", mpcp_profiles[in[0] - '1']);
             break;
         case '2': {

@@ -319,4 +319,6 @@ static inline void dt_platform_init(void)
     }
 }
 
+_Static_assert(sizeof(off_t) == 8, "files over 2 GB need 64-bit offsets (_FILE_OFFSET_BITS 64)");
+
 #endif /* DT_WIN32_H */

@@ -4,6 +4,10 @@
 Two machines talk directly to each other. There is no relay, no account and no rendezvous server.
 On the wire, every packet looks like the same random noise.
 
+It comes as a **desktop app** for Linux and Windows and as a **terminal program**. Both share the same contacts, settings and log, and they talk to each other.
+
+![Delta-T desktop app](docs/screenshot.png)
+
 ---
 
 ## Features
@@ -47,10 +51,11 @@ On the wire, every packet looks like the same random noise.
 - **Hardening:**
   - One-time and pairing codes are typed hidden.
   - Secrets are kept in locked memory.
-  - No core dumps; ptrace by other processes of the same user is blocked.
+  - No core dumps; ptrace by other processes of the same user is blocked (Linux).
   - The contacts and log files are private (0600).
 - **Easy to drive:**
-  - A numbered menu; contacts are picked by number.
+  - A desktop app: drop a file, pick a contact, press Send. Pairing, server mode, the inbox, the log and the settings each have a page.
+  - A numbered menu in the terminal; contacts are picked by number.
   - Files and folders are picked in your desktop's own file chooser window, or in a built-in terminal browser when there is no desktop (SSH, server).
   - Settings are changed from the menu and saved.
   - Received files go to your Downloads folder by default.
@@ -62,36 +67,91 @@ On the wire, every packet looks like the same random noise.
 
 ---
 
-## Build
+## Install
 
-Requirements: GCC (>= 9), `libsodium`, `libzstd`, POSIX threads.
-
-### Ubuntu / Debian
+### Linux
 
 ```sh
-sudo apt install build-essential libsodium-dev libzstd-dev
-gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -O2 Delta-T.c -o delta-t -lsodium -lzstd -lm -lpthread
+git clone https://github.com/PowerTea-2/Delta-T-Kuzushi.git
+cd Delta-T-Kuzushi
+./install.sh
 ```
 
-### Fedora
+`install.sh` installs the build dependencies with your distribution's package manager (apt, dnf, pacman, zypper, apk, xbps or emerge; it asks for your password through `sudo`). It then builds Delta-T and installs it for your user into `~/.local`. **Delta-T** then appears in your app launcher with its icon.
+
+| option | |
+|---|---|
+| `--system` | install into `/usr/local` for every user |
+| `--cli` | terminal program only (no GTK needed) |
+| `--no-deps` | skip the package manager step |
+| `--prefix DIR` | install somewhere else |
+| `--uninstall` | remove it again (give the same `--system`/`--prefix`) |
+
+### Windows 10 / 11
+
+1. Download the source ([zip](https://github.com/PowerTea-2/Delta-T-Kuzushi/archive/refs/heads/main.zip)) and unpack it.
+2. Double-click **`install.bat`**.
+
+The script installs everything it needs:
+- [MSYS2](https://www.msys2.org), the build environment, through `winget` or else straight from MSYS2's GitHub releases. This step is skipped when MSYS2 is already installed.
+- MSYS2's compiler, libsodium, zstd and GTK 3.
+
+It then builds Delta-T and installs a self-contained copy into `%LOCALAPPDATA%\Programs\Delta-T`. That copy does not need MSYS2 at run time. The install also adds:
+- **Delta-T** to the Start menu and the desktop;
+- `delta-t` (the terminal program) to your PATH;
+- an entry under *Settings → Apps*, for uninstalling.
+
+No administrator rights are needed.
+
+| option | |
+|---|---|
+| `install.bat -Firewall` | also allow Delta-T through Windows Firewall now (asks for admin rights) |
+| `install.bat -NoDesktopShortcut` | Start menu entry only |
+| `install.bat -NoPath` | do not put `delta-t` on PATH |
+| `install.bat -Uninstall` | remove Delta-T (or use *Settings → Apps*) |
+
+Without `-Firewall`, Windows asks the first time Delta-T receives a file: choose **Allow**.
+
+A ready-built Windows folder is attached to each [release](https://github.com/PowerTea-2/Delta-T-Kuzushi/releases), and to every CI run as the `Delta-T-windows-x64` artifact. Unzip it anywhere and run `bin\delta-t-gui.exe`.
+
+### Building by hand
+
+You need a C compiler, `make`, `pkg-config`, libsodium and zstd. The desktop app also needs GTK 3.
 
 ```sh
-sudo dnf install gcc libsodium-devel libzstd-devel
-gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -O2 Delta-T.c -o delta-t -lsodium -lzstd -lm -lpthread
+make            # delta-t + delta-t-gui
+make cli        # terminal program only
+make test       # loopback self-test
+make install    # PREFIX=~/.local by default
 ```
 
-### Arch Linux
+| system | packages |
+|---|---|
+| Debian / Ubuntu | `build-essential pkg-config libsodium-dev libzstd-dev libgtk-3-dev` |
+| Fedora | `gcc make pkgconf-pkg-config libsodium-devel libzstd-devel gtk3-devel` |
+| Arch | `base-devel libsodium zstd gtk3` |
+| Windows (MSYS2 UCRT64) | `make mingw-w64-ucrt-x86_64-{gcc,pkgconf,libsodium,zstd,gtk3}` |
 
-```sh
-sudo pacman -S base-devel libsodium zstd
-gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -O2 Delta-T.c -o delta-t -lsodium -lzstd -lm -lpthread
-```
+On Windows, run `make` in the *MSYS2 UCRT64* shell. `packaging/windows/bundle.sh DIR` then gathers the programs and their DLLs into a folder that runs without MSYS2.
 
 ---
 
-## Usage
+## Desktop app
 
-Run `./delta-t` for the menu:
+Start **Delta-T** from your app launcher or the Start menu.
+
+- **Send.** Drop a file or folder on the window, or choose one. Pick a paired contact, or *Someone else* and type their address, then press **Send**. *Someone else* also needs a one-time code: press **New** and pass the code on.
+- **Receive.** Press **Start receiving**. By default it accepts any paired contact. For anyone else, choose *Someone with a one-time code* and agree on a code. The addresses to give the sender appear at the bottom of the window.
+- **Contacts.** **Pair a device** walks both sides through pairing: one shows a code, the other types it, and both compare the safety code. **Add address** stores an address you send to with codes.
+- **Server mode, Inbox, Activity, Settings.** These match the terminal menu, described below. *Activity* shows the transaction log and can verify its chain.
+
+The bar at the bottom shows progress, speed and time left, with **Cancel**. A cancelled transfer resumes when you run it again. **Details** shows the full technical output.
+
+---
+
+## Terminal program
+
+Run `delta-t` for the menu:
 
 ```
 1  Send a file or folder
@@ -184,7 +244,8 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 
 ### Firewalls
 
-- If **firewalld** or **ufw** is active, Delta-T offers to open the UDP port for the length of the transfer (it asks for your password through `sudo`) and closes it again afterwards, also after Ctrl-C or a kill.
+- If **firewalld** or **ufw** is active, Delta-T offers to open the UDP port for the length of the transfer and closes it again afterwards, also after Ctrl-C or a kill. It asks for your password through `sudo` (the desktop app uses `pkexec`).
+- **Windows:** Windows Firewall asks once, the first time Delta-T receives. Or install with `-Firewall`.
 - Without them nothing is asked: a plain iptables/nftables setup usually lets the replies through.
 - `--open-firewall` opens the port without asking (firewalld, ufw, else iptables + ip6tables).
 
@@ -259,6 +320,8 @@ Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
 | `psk_min_entropy` | minimum one-time code strength in bits (default 60) |
 | `server_dir` | server inbox/outbox root (default `~/Delta-T`) |
 | `log_file` | transaction log (default `~/.config/mpcp/transfers.log`) |
+
+On Windows, `~` is your user folder (`%USERPROFILE%`), so the settings live in `%USERPROFILE%\.config\mpcp`.
 
 Other files:
 - `~/.config/mpcp/contacts`: contacts and pair secrets, mode 0600.

@@ -10,10 +10,3 @@ Categories=Network;FileTransfer;GTK;
 Keywords=send;receive;file;transfer;p2p;encrypted;share;
 StartupNotify=true
 StartupWMClass=delta-t-gui
-MimeType=application/octet-stream;inode/directory;
-Actions=Terminal;
-
-[Desktop Action Terminal]
-Name=Open in a terminal (menu)
-Exec=delta-t
-Terminal=true
