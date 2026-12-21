@@ -116,7 +116,7 @@ A ready-built Windows folder is attached to each [release](https://github.com/Po
 
 ### Building by hand
 
-You need a C compiler, `make`, `pkg-config`, libsodium and zstd. The desktop app also needs GTK 3.
+You need a C compiler, GNU `make`, `pkg-config`, libsodium and zstd. The desktop app also needs GTK 3. If `make` on your system is another make (BSD, BusyBox, POSIX), run `gmake` instead.
 
 ```sh
 make            # delta-t + delta-t-gui

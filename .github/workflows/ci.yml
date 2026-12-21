@@ -28,6 +28,9 @@ jobs:
         run: sudo timeout 900 bash .github/scripts/netns-test.sh ./delta-t
       - name: install.sh (deps, build, install, uninstall)
         run: |
+          # A non-GNU "make" first on PATH must not be used.
+          mkdir -p "$RUNNER_TEMP/fake" && printf '#!/bin/sh\nexit 2\n' > "$RUNNER_TEMP/fake/make" && chmod +x "$RUNNER_TEMP/fake/make"
+          export PATH="$RUNNER_TEMP/fake:$PATH"
           ./install.sh --prefix "$RUNNER_TEMP/inst"
           test -x "$RUNNER_TEMP/inst/bin/delta-t-gui"
           test -f "$RUNNER_TEMP/inst/share/applications/io.github.powertea2.DeltaT.desktop"

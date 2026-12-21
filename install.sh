@@ -72,9 +72,28 @@ inst() {
     if [ -w "$probe" ]; then "$@"; else as_root "$@"; fi
 }
 
+# The Makefile needs GNU make.  Another "make" (BSD, POSIX, BusyBox...) can be
+# first on PATH, so look for GNU make by name and in the usual places.
+gnu_make() {
+    local m p v
+    for m in gmake make /usr/bin/gmake /usr/bin/make /bin/make /usr/local/bin/gmake; do
+        p="$(command -v "$m" 2>/dev/null)" || continue
+        # Run from / (no Makefile there) so an unknown make cannot act on anything.
+        v="$(cd / && "$p" --version </dev/null 2>/dev/null || true)"
+        case "$v" in
+        "GNU Make"*)
+            echo "$p"
+            return 0
+            ;;
+        esac
+    done
+    return 1
+}
+
 if [ "$uninstall" -eq 1 ]; then
+    MAKE="$(gnu_make)" || die "GNU make not found (it is the \"make\" package of your distribution)"
     say "Removing Delta-T from $prefix"
-    inst make --no-print-directory uninstall PREFIX="$prefix"
+    inst "$MAKE" --no-print-directory uninstall PREFIX="$prefix"
     say "Removed. Settings, contacts and keys in ~/.config/mpcp were kept."
     exit 0
 fi
@@ -144,8 +163,15 @@ install_deps() {
 
 [ "$deps" -eq 1 ] && install_deps
 
-MAKE="make"
-command -v "$MAKE" >/dev/null 2>&1 || die "make is missing (run without --no-deps)"
+if ! MAKE="$(gnu_make)"; then
+    other="$(command -v make 2>/dev/null || true)"
+    die "GNU make not found${other:+ (\"$other\" is another make)}. Install your distribution's
+       \"make\" package (GNU make), or run without --no-deps"
+fi
+other="$(command -v make 2>/dev/null || true)"
+if [ -n "$other" ] && [ "$other" != "$MAKE" ]; then
+    echo "    Using GNU make at $MAKE (\"$other\", first on your PATH, is another make)"
+fi
 
 for lib in libsodium libzstd; do
     pkg-config --exists "$lib" 2>/dev/null || die "$lib development files not found (run without --no-deps)"
