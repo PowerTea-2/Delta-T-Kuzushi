@@ -84,6 +84,10 @@ jobs:
           [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $img.Save("$env:RUNNER_TEMP\windows-app.png")
           Stop-Process -Id $p.Id -Force
+          $s = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\windows-app.png"))
+          Write-Host "SHOT-BEGIN"
+          for ($i = 0; $i -lt $s.Length; $i += 4000) { Write-Host ("SHOT:" + $s.Substring($i, [Math]::Min(4000, $s.Length - $i))) }
+          Write-Host "SHOT-END"
       - uses: actions/upload-artifact@v4
         with:
           name: Delta-T-windows-x64
