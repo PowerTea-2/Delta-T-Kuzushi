@@ -52,7 +52,6 @@ ip netns exec a ping -6 -c1 -W2 2001:db8:1::2 >/dev/null && ip netns exec h1 pin
 # ---------------------------------------------------------------- helpers
 for h in A B H1 H2; do mkdir -p "$W/$h/.config/mpcp" "$W/$h/in"; printf 'nat_mode = direct\n' > "$W/$h/.config/mpcp/mpcp.conf"; done
 run() { local ns=$1 home=$2; shift 2; HOME="$W/$home" timeout "${T:-60}" ip netns exec "$ns" stdbuf -oL "$BIN" "$@"; }
-FW=""; command -v iptables >/dev/null && FW="n"$'\n'      # answer to the firewall prompt
 echo "Xq7-pLm2-Vt9z-Kr4w-Bn8c-Hj3f" > "$W/psk"
 head -c $((20 * 1048576)) /dev/urandom > "$W/big.bin"
 head -c 1000000 /dev/urandom > "$W/small.bin"
@@ -80,9 +79,9 @@ rm -rf /etc/netns/a
 echo "4) pairing over IPv6"
 mkfifo "$W/inv"
 run b B pair --invite < "$W/inv" > "$W/p_inv.log" 2>&1 & IP=$!
-exec 7> "$W/inv"; printf '\n%s' "$FW" >&7
-CODE=""; for i in $(seq 100); do CODE=$(sed -n 's/.*Pairing code: //p' "$W/p_inv.log"); [ -n "$CODE" ] && break; sleep 0.1; done
-printf '%s\n%sy\nbob\n\n' "$CODE" "$FW" | run a A pair --join '[2001:db8:1::2]' > "$W/p_join.log" 2>&1 & JP=$!
+exec 7> "$W/inv"; printf '\n' >&7
+CODE=""; for i in $(seq 100); do CODE=$(sed -n 's/.*Pairing code: \([a-z-]*\).*/\1/p' "$W/p_inv.log"); [ -n "$CODE" ] && break; sleep 0.1; done
+printf '%s\ny\nbob\n\n' "$CODE" | run a A pair --join '[2001:db8:1::2]' > "$W/p_join.log" 2>&1 & JP=$!
 for i in $(seq 200); do grep -q "Safety code" "$W/p_inv.log" && break; sleep 0.1; done
 printf 'y\nalice\n\n' >&7; exec 7>&-
 wait $IP; ie=$?; wait $JP; je=$?
