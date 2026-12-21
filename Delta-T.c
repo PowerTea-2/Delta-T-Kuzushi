@@ -42,7 +42,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sodium.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -108,7 +107,8 @@ static void ui_colour_init(void)
     const char *term = getenv("TERM");
     const char *no_col = getenv("NO_COLOR");
     const char *ui_no = getenv("UI_NO_COLOUR");
-    g_ui_colour = isatty(STDOUT_FILENO) && no_col == NULL && ui_no == NULL && term != NULL && strcmp(term, "dumb") != 0;
+    g_ui_colour = isatty(STDOUT_FILENO) && no_col == NULL && ui_no == NULL &&
+                  term != NULL && strcmp(term, "dumb") != 0;
 }
 
 static void ui_particle_burst(void)
@@ -778,13 +778,15 @@ static int mpcp_config_set_in(const char *path, const char *key, const char *val
         return MPCP_ERR_IO;
     }
     FILE *in = fopen(path, "r");
-    bool done = false;
+    bool done = false, line_start = true;
     char line[1024];
     while (in && fgets(line, sizeof(line), in)) {
+        bool starts = line_start; /* false: rest of an over-long line */
+        line_start = strchr(line, '\n') != NULL;
         char copy[1024];
         snprintf(copy, sizeof(copy), "%s", line);
         char *s = strip(copy), *eq = strchr(s, '=');
-        if (*s != '#' && eq) {
+        if (starts && *s != '#' && eq) {
             *eq = '\0';
             if (!strcmp(strip(s), key)) { /* replace the first, drop repeats */
                 if (value && !done) fprintf(out, "%s = %s\n", key, value);
@@ -793,8 +795,8 @@ static int mpcp_config_set_in(const char *path, const char *key, const char *val
             }
         }
         fputs(line, out);
-        if (!strchr(line, '\n')) fputc('\n', out);
     }
+    if (!line_start) fputc('\n', out); /* last line had no line ending */
     if (in) fclose(in);
     if (value && !done) fprintf(out, "%s = %s\n", key, value);
     bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
@@ -875,8 +877,8 @@ int mpcp_config_check_psk(const mpcp_config_t *cfg)
     double h = mpcp_psk_entropy(cfg->psk, cfg->psk_len);
     if (h < (double)cfg->psk_min_entropy) {
         fprintf(stderr,
-                "[config] PSK strength %.1f bits is below the minimum of %u bits\n"
-                "         Let Delta-T generate one (8 words = 64 bits).\n",
+                "  That code is only %.0f bits strong (minimum %u) - or it was mistyped.\n"
+                "  Let Delta-T make one: 8 words = 64 bits.\n",
                 h, cfg->psk_min_entropy);
         return MPCP_ERR_ENTROPY;
     }
@@ -1336,7 +1338,23 @@ static mpcp_contact_t *contact_find(const char *alias)
     return NULL;
 }
 
-/* Read a line without echoing it (passphrases). */
+/* One line from stdin without its line ending.  The rest of an over-long
+ * line is discarded, so it cannot spill into the next prompt. */
+static char *read_input(char *buf, size_t size)
+{
+    if (!fgets(buf, (int)size, stdin)) {
+        buf[0] = '\0';
+        return NULL;
+    }
+    if (!strchr(buf, '\n')) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) {}
+    }
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return buf;
+}
+
+/* Read a line without echoing it (codes, passphrases). */
 static int read_secret(const char *prompt, char *buf, size_t size)
 {
     printf("%s", prompt);
@@ -1348,17 +1366,12 @@ static int read_secret(const char *prompt, char *buf, size_t size)
         quiet.c_lflag &= (tcflag_t) ~(ECHO | ECHONL);
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
     }
-    char *r = fgets(buf, (int)size, stdin);
+    char *r = read_input(buf, size);
     if (tty) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
         printf("\n");
     }
-    if (!r) {
-        buf[0] = '\0';
-        return -1;
-    }
-    buf[strcspn(buf, "\r\n")] = '\0';
-    return 0;
+    return r ? 0 : -1;
 }
 
 static int read_line(const char *prompt, char *buf, size_t size)
@@ -1370,9 +1383,7 @@ static int read_line(const char *prompt, char *buf, size_t size)
     else
         printf("%s", prompt);
     fflush(stdout);
-    if (!fgets(buf, (int)size, stdin)) return -1;
-    buf[strcspn(buf, "\n")] = '\0';
-    return 0;
+    return read_input(buf, size) ? 0 : -1;
 }
 
 static bool ask_yn(const char *question, bool default_yes)
@@ -1386,9 +1397,7 @@ static bool ask_yn(const char *question, bool default_yes)
     else
         printf("%s [%s] ", question, default_yes ? "Y/n" : "y/N");
     fflush(stdout);
-    if (!fgets(buf, sizeof(buf), stdin)) return default_yes;
-    buf[strcspn(buf, "\n")] = '\0';
-    if (buf[0] == '\0') return default_yes;
+    if (!read_input(buf, sizeof(buf)) || buf[0] == '\0') return default_yes;
     return (buf[0] == 'y' || buf[0] == 'Y');
 }
 
@@ -4043,9 +4052,11 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
             static uint64_t dbg_last;
             if (now - dbg_last > 1000000000ULL) {
                 dbg_last = now;
-                fprintf(stderr, "[cc] mode=%d cwnd=%.1f btlbw=%.0f minrtt=%.1fms infl=%u srtt=%.1fms rto=%.0fms base=%" PRIu64 " next=%" PRIu64 " lost=%u retx=%" PRIu64 " pps=%.0f\n",
-                        T.mode, T.cwnd, T.btlbw, (double)T.min_rtt / 1e6, T.inflight, (double)T.srtt / 1e6, (double)T.rto / 1e6,
-                        T.base, T.next, T.lost_len, T.retx_pkts, pps);
+                fprintf(stderr,
+                        "[cc] mode=%d cwnd=%.1f btlbw=%.0f minrtt=%.1fms infl=%u srtt=%.1fms rto=%.0fms "
+                        "base=%" PRIu64 " next=%" PRIu64 " lost=%u retx=%" PRIu64 " pps=%.0f\n",
+                        T.mode, T.cwnd, T.btlbw, (double)T.min_rtt / 1e6, T.inflight, (double)T.srtt / 1e6,
+                        (double)T.rto / 1e6, T.base, T.next, T.lost_len, T.retx_pkts, pps);
             }
         }
         uint64_t done_bytes = S.in_bytes + offset;
@@ -4516,7 +4527,9 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     }
     if (!fin_status && rc != MPCP_OK) printf("\n");
     if (rc == MPCP_OK && fin_status != DT3_FIN_OK) {
-        fprintf(stderr, "  error: %s\n", fin_status == DT3_FIN_HASH ? "file hash MISMATCH - output is corrupt; delete it and transfer again" : "could not finish writing the file");
+        fprintf(stderr, "  error: %s\n",
+                fin_status == DT3_FIN_HASH ? "file hash MISMATCH - output is corrupt; delete it and transfer again"
+                                           : "could not finish writing the file");
         rc = fin_status == DT3_FIN_HASH ? MPCP_ERR_CRYPTO : MPCP_ERR_IO;
     }
     if (rc == MPCP_OK) {
@@ -5204,8 +5217,9 @@ static void ut_helpers(void)
     UT("peer: IP:port", dt3_resolve("192.0.2.7:4242", 10000, a, DT3_MAX_ADDR) == 1 && ntohs(a[0].sin6_port) == 4242);
     UT("peer: bad port rejected", dt3_resolve("192.0.2.7:99999", 10000, a, DT3_MAX_ADDR) == 0);
     dt3_addr_str(&a[0], true, str, sizeof(str));
-    UT("addr: IPv4 printed plainly (not ::ffff:)", dt3_resolve("192.0.2.7:4242", 1, a, 1) == 1 &&
-                                                       (dt3_addr_str(&a[0], true, str, sizeof(str)), strcmp(str, "192.0.2.7:4242") == 0));
+    UT("addr: IPv4 printed plainly (not ::ffff:)",
+       dt3_resolve("192.0.2.7:4242", 1, a, 1) == 1 &&
+           (dt3_addr_str(&a[0], true, str, sizeof(str)), strcmp(str, "192.0.2.7:4242") == 0));
     UT("addr: [v6]:port splits", dt3_split_hostport("[2001:db8::7]:4242", h, sizeof(h), &port, 1) == 0 &&
                                      strcmp(h, "2001:db8::7") == 0 && port == 4242);
     UT("addr: bare v6 keeps the default port", dt3_split_hostport("2001:db8::7", h, sizeof(h), &port, 10000) == 0 &&
@@ -5912,17 +5926,6 @@ static void ui_pause(void)
     (void)read_line("Press Enter to return to the menu", b, sizeof(b));
 }
 
-static void ui_say(bool good, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    if (g_ui_colour) printf("  %s%s ", good ? C_LIME : C_ROSE, good ? GLYPH_OK : GLYPH_FAIL);
-    else printf("  ");
-    vprintf(fmt, ap);
-    printf("%s\n", g_ui_colour ? C_RESET : "");
-    va_end(ap);
-}
-
 static void ui_size(uint64_t bytes, char *out, size_t cap)
 {
     static const char *const unit[] = { "B", "KB", "MB", "GB", "TB" };
@@ -6109,14 +6112,16 @@ static int ui_pick_terminal(ui_pick_t mode, const char *title, const char *start
 {
     char cwd[PATH_MAX];
     if (!realpath(start, cwd)) snprintf(cwd, sizeof(cwd), "/");
-    bool hidden = false, reload = true;
+    bool hidden = false, reload = true, denied = false;
     ui_ent_t *e = NULL;
     size_t n = 0, page = 0;
     int rc;
     for (;;) {
         if (reload) {
             ui_ents_free(e, n);
+            errno = 0;
             e = ui_list_dir(cwd, hidden, &n);
+            denied = !e && errno == EACCES;
             page = 0;
             reload = false;
         }
@@ -6138,7 +6143,7 @@ static int ui_pick_terminal(ui_pick_t mode, const char *title, const char *start
                 printf("  %4zu  %-*.*s %10s\n", i + 1, namew, namew, e[i].name, sz);
             }
         }
-        if (n == 0) printf("        (%s)\n", e || errno != EACCES ? "empty" : "no permission to read this folder");
+        if (n == 0) printf("        (%s)\n", denied ? "no permission to read this folder" : "empty");
         if (pages > 1) printf("  -- page %zu of %zu: Enter/n = next page, p = previous --\n", page + 1, pages);
         printf("  %s\n  0 = up   ~ = home   h = %s hidden   or type a path   q = cancel\n",
                mode == PICK_FILE  ? "Number = open a folder or choose a file."
@@ -6261,7 +6266,7 @@ static void ui_contact_rows(mpcp_contact_t *const *list, int n)
 static int ui_code(mpcp_config_t *cfg, bool receiver)
 {
     if (cfg->auth_mode == MPCP_AUTH_ED25519) {
-        ui_say(false, "The stealth profile only talks to paired contacts (Settings -> Profile).");
+        printf("  The stealth profile only talks to paired contacts (Settings -> Profile).\n");
         return 0;
     }
     banner("One-time code");
@@ -6284,7 +6289,6 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
     if (!make) memmove(cfg->psk, strip(cfg->psk), strlen(strip(cfg->psk)) + 1);
     cfg->psk_len = strlen(cfg->psk);
     if (mpcp_config_check_psk(cfg) != MPCP_OK) {
-        ui_say(false, "That code is too weak or mistyped - codes Delta-T makes are 8 words.");
         sodium_memzero(cfg->psk, sizeof(cfg->psk));
         cfg->psk_len = 0;
         return 0;
@@ -6331,7 +6335,8 @@ static bool ui_go(void)
     char b[16];
     printf("\n");
     if (read_line("Press Enter to start (q = cancel): ", b, sizeof(b)) != 0) return false;
-    return strip(b)[0] == '\0';
+    char c = strip(b)[0];
+    return c != 'q' && c != 'Q' && c != 'n' && c != 'N';
 }
 
 /* Returns 0 = done or backed out, 1 = failed. */
@@ -6566,8 +6571,10 @@ static void run_settings(mpcp_config_t *cfg)
         ui_setting("2", "Download folder", cfg->download_dir);
         snprintf(v, sizeof(v), "%u", cfg->port_base);
         ui_setting("3", "UDP port", v);
-        ui_setting("4", "Discovery", cfg->nat_mode == MPCP_NAT_DIRECT ? "LAN only (no internet lookups)" : cfg->stun ? "UPnP router + STUN lookup"
-                                                                                                                     : "UPnP router only (no STUN)");
+        const char *disc = cfg->nat_mode == MPCP_NAT_DIRECT ? "LAN only (no internet lookups)"
+                           : cfg->stun                      ? "UPnP router + STUN lookup"
+                                                            : "UPnP router only (no STUN)";
+        ui_setting("4", "Discovery", disc);
         ui_setting("5", "Size padding", cfg->pad_traffic ? "on" : "off");
         snprintf(v, sizeof(v), "%u KB/s", cfg->rate_limit_kbps);
         ui_setting("6", "Speed limit", cfg->rate_limit_kbps ? v : "none");
@@ -7652,7 +7659,7 @@ static int dt3_cli(int argc, char **argv)
 static void menu_row(const char *key, const char *glyph, const char *text)
 {
     if (g_ui_colour)
-        printf("  %s|%s  %s%s%s  %-3s %-32s%s|%s\n", C_GRAPE, C_RESET, C_PLUM, key, C_RESET,
+        printf("  %s|%s  %s%s%s  %-3s %-34s%s|%s\n", C_GRAPE, C_RESET, C_PLUM, key, C_RESET,
                glyph, text, C_GRAPE, C_RESET);
     else
         printf("  %s) %s\n", key, text);
@@ -7686,7 +7693,7 @@ static int run_menu(void)
         const char *bar = "+-------------------------------------------+";
         if (g_ui_colour) {
             printf("\n  %s%s%s\n", C_GRAPE, bar, C_RESET);
-            printf("  %s|%s  %s  -={ MENU }=-%s                            %s|%s\n",
+            printf("  %s|%s  %s  -={ MENU }=-%s                           %s|%s\n",
                    C_GRAPE, C_RESET, C_PLUM, C_RESET, C_GRAPE, C_RESET);
             printf("  %s%s%s\n", C_GRAPE, bar, C_RESET);
         } else {
