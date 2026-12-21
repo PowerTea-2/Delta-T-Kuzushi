@@ -20,3 +20,5 @@ jobs:
         run: ./delta-t --test
       - name: Loopback self-test
         run: timeout 600 ./delta-t --selftest
+      - name: Network tests (namespaces, IPv4 + IPv6, firewalls)
+        run: sudo timeout 900 bash .github/scripts/netns-test.sh ./delta-t

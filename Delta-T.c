@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <inttypes.h>
 #include <math.h>
 #include <netdb.h>
@@ -235,6 +236,7 @@ bool        tripwire;
 char        canary_log[512];
 uint32_t    rate_limit_kbps;   /* 0 = unlimited (congestion control only) */
 bool        pad_traffic;       /* pad the packet count (Padme) so the size leaks less */
+bool        stun;              /* ask public STUN servers for our address (nat_mode auto) */
 char        server_dir[512];   /* server mode: inbox/ + outbox/ live here */
 char        log_file[512];     /* hash-chained transaction log */
 } mpcp_config_t;
@@ -467,6 +469,7 @@ static int xml_extract(const char *xml, const char *tag,
   snprintf(cfg->canary_log, sizeof(cfg->canary_log), "%s/.config/mpcp/canary.log", home);
   cfg->rate_limit_kbps      = 0;
   cfg->pad_traffic          = true;
+  cfg->stun                 = true;
   snprintf(cfg->server_dir, sizeof(cfg->server_dir), "%s/Delta-T", home);
   snprintf(cfg->log_file, sizeof(cfg->log_file), "%s/.config/mpcp/transfers.log", home);
   }
@@ -480,6 +483,7 @@ static int xml_extract(const char *xml, const char *tag,
   cfg->nat_mode             = MPCP_NAT_AUTO;
   cfg->rate_limit_kbps      = 0;
   cfg->pad_traffic          = true;
+  cfg->stun                 = true;
   }
   void mpcp_profile_fast(mpcp_config_t *cfg)
   {
@@ -496,6 +500,7 @@ static int xml_extract(const char *xml, const char *tag,
   cfg->ghost_chunk_max      = 30;
   cfg->auth_mode            = MPCP_AUTH_ED25519;
   cfg->rate_limit_kbps      = 1024;   /* slow + jittered pacing */
+  cfg->stun                 = false;  /* no third-party lookups; UPnP only */
   }
   void mpcp_profile_lan(mpcp_config_t *cfg)
   {
@@ -581,6 +586,7 @@ static int xml_extract(const char *xml, const char *tag,
   BOOL_KEY("tripwire",          tripwire)
   STR_KEY("canary_log",         canary_log)
   BOOL_KEY("pad_traffic",       pad_traffic)
+  BOOL_KEY("stun",              stun)
   STR_KEY("server_dir",         server_dir)
   STR_KEY("log_file",           log_file)
   #undef BOOL_KEY
@@ -875,6 +881,10 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   "iptables -I INPUT 1 -p udp --dport %u:%u -j ACCEPT 2>/dev/null",
   base, (uint16_t)top);
   sudo_run(cmd);
+  snprintf(cmd, sizeof(cmd),
+  "ip6tables -I INPUT 1 -p udp --dport %u:%u -j ACCEPT 2>/dev/null",
+  base, (uint16_t)top);
+  sudo_run(cmd);
   break;
   default:
   break;
@@ -899,6 +909,10 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   case FW_IPTABLES:
   snprintf(cmd, sizeof(cmd),
   "iptables -D INPUT -p udp --dport %u:%u -j ACCEPT 2>/dev/null",
+  base, (uint16_t)top);
+  sudo_run(cmd);
+  snprintf(cmd, sizeof(cmd),
+  "ip6tables -D INPUT -p udp --dport %u:%u -j ACCEPT 2>/dev/null",
   base, (uint16_t)top);
   sudo_run(cmd);
   break;
@@ -1218,14 +1232,218 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       uint8_t cand_k[MAX_CONTACTS][32];    /* responder: every candidate contact     */
   } dt3_secrets_t;
 
+  /* ---------------------------------------------------------------------
+   * Addresses.  Every address is kept as IPv6; IPv4 peers as v4-mapped
+   * (::ffff:a.b.c.d).  The socket is dual-stack, or plain IPv4 on a kernel
+   * without IPv6, and the two helpers below convert at the socket boundary.
+   * --------------------------------------------------------------------- */
+  typedef struct sockaddr_in6 dt3_addr_t;
+  #define DT3_MAX_ADDR  4          /* addresses kept per peer / contact */
+  #ifndef IPV6_PREFER_SRC_PUBLIC
+  #define IPV6_PREFER_SRC_PUBLIC 0x0002
+  #endif
+
+  typedef struct {                 /* every address a peer name resolved to */
+      dt3_addr_t a[DT3_MAX_ADDR];
+      int        n;
+  } dt3_peer_t;
+
+  static bool dt3_have_v6(void)
+  {
+      static int have = -1;
+      if (have < 0) {
+          int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+          have = fd >= 0;
+          if (fd >= 0) close(fd);
+      }
+      return have == 1;
+  }
+
+  static void dt3_addr_v4(dt3_addr_t *a, struct in_addr ip, uint16_t port_be)
+  {
+      memset(a, 0, sizeof(*a));
+      a->sin6_family = AF_INET6;
+      a->sin6_port = port_be;
+      a->sin6_addr.s6_addr[10] = 0xff;
+      a->sin6_addr.s6_addr[11] = 0xff;
+      memcpy(&a->sin6_addr.s6_addr[12], &ip, 4);
+  }
+
+  static bool dt3_addr_is_v4(const dt3_addr_t *a)
+  {
+      return IN6_IS_ADDR_V4MAPPED(&a->sin6_addr);
+  }
+
+  static bool dt3_addr_ip_eq(const dt3_addr_t *a, const dt3_addr_t *b)
+  {
+      return memcmp(&a->sin6_addr, &b->sin6_addr, 16) == 0;
+  }
+
+  static bool dt3_addr_eq(const dt3_addr_t *a, const dt3_addr_t *b)
+  {
+      return dt3_addr_ip_eq(a, b) && a->sin6_port == b->sin6_port;
+  }
+
+  /* Same host for IPv4; same /64 network for IPv6, whose hosts change their
+   * interface address (privacy extensions, SLAAC) but keep the prefix. */
+  static bool dt3_addr_net_eq(const dt3_addr_t *a, const dt3_addr_t *b)
+  {
+      if (dt3_addr_is_v4(a) || dt3_addr_is_v4(b)) return dt3_addr_ip_eq(a, b);
+      return memcmp(&a->sin6_addr, &b->sin6_addr, 8) == 0;
+  }
+
+  static bool dt3_addr_unicast(const dt3_addr_t *a)
+  {
+      if (dt3_addr_is_v4(a)) {
+          uint32_t ip;
+          memcpy(&ip, &a->sin6_addr.s6_addr[12], 4);
+          ip = ntohl(ip);
+          return ip != 0 && ip != 0xFFFFFFFFu && (ip >> 28) != 0xE;
+      }
+      return !IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) && !IN6_IS_ADDR_MULTICAST(&a->sin6_addr);
+  }
+
+  /* "1.2.3.4:5", "[2001:db8::1]:5"; without the port when port is false. */
+  static void dt3_addr_str(const dt3_addr_t *a, bool port, char *out, size_t cap)
+  {
+      char ip[INET6_ADDRSTRLEN + IF_NAMESIZE + 2];
+      if (dt3_addr_is_v4(a)) {
+          inet_ntop(AF_INET, &a->sin6_addr.s6_addr[12], ip, sizeof(ip));
+          if (port) snprintf(out, cap, "%s:%u", ip, ntohs(a->sin6_port));
+          else snprintf(out, cap, "%s", ip);
+          return;
+      }
+      inet_ntop(AF_INET6, &a->sin6_addr, ip, INET6_ADDRSTRLEN);
+      char ifn[IF_NAMESIZE];
+      if (a->sin6_scope_id && if_indextoname(a->sin6_scope_id, ifn)) {
+          size_t l = strlen(ip);
+          snprintf(ip + l, sizeof(ip) - l, "%%%s", ifn);
+      }
+      if (port) snprintf(out, cap, "[%s]:%u", ip, ntohs(a->sin6_port));
+      else snprintf(out, cap, "%s", ip);
+  }
+
+  static bool dt3_addr_from_sa(dt3_addr_t *out, const struct sockaddr *sa)
+  {
+      if (sa->sa_family == AF_INET6) { memcpy(out, sa, sizeof(*out)); return true; }
+      if (sa->sa_family == AF_INET) {
+          const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+          dt3_addr_v4(out, s4->sin_addr, s4->sin_port);
+          return true;
+      }
+      return false;
+  }
+
+  static ssize_t dt3_sendto(int fd, int fam, const void *buf, size_t len, const dt3_addr_t *to)
+  {
+      if (fam == AF_INET6) return sendto(fd, buf, len, 0, (const struct sockaddr *)to, sizeof(*to));
+      if (!dt3_addr_is_v4(to)) { errno = EAFNOSUPPORT; return -1; }   /* IPv4-only kernel */
+      struct sockaddr_in s4;
+      memset(&s4, 0, sizeof(s4));
+      s4.sin_family = AF_INET;
+      s4.sin_port = to->sin6_port;
+      memcpy(&s4.sin_addr, &to->sin6_addr.s6_addr[12], 4);
+      return sendto(fd, buf, len, 0, (const struct sockaddr *)&s4, sizeof(s4));
+  }
+
+  static ssize_t dt3_recvfrom(int fd, void *buf, size_t cap, dt3_addr_t *from)
+  {
+      struct sockaddr_storage ss;
+      socklen_t sl = sizeof(ss);
+      ssize_t n = recvfrom(fd, buf, cap, 0, (struct sockaddr *)&ss, &sl);
+      if (n >= 0 && !dt3_addr_from_sa(from, (struct sockaddr *)&ss)) memset(from, 0, sizeof(*from));
+      return n;
+  }
+
+  /* "host", "host:port", "[v6]", "[v6]:port", or a bare IPv6 address. */
+  static int dt3_split_hostport(const char *in, char *host, size_t cap, uint16_t *port, uint16_t def)
+  {
+      const char *h = in, *p = NULL;
+      size_t hl;
+      *port = def;
+      if (in[0] == '[') {
+          const char *e = strchr(in, ']');
+          if (!e) return -1;
+          h = in + 1;
+          hl = (size_t)(e - h);
+          if (e[1] == ':') p = e + 2;
+          else if (e[1]) return -1;
+      } else {
+          const char *c = strchr(in, ':');
+          if (c && !strchr(c + 1, ':')) { hl = (size_t)(c - in); p = c + 1; }
+          else hl = strlen(in);             /* no port, or IPv6 without brackets */
+      }
+      if (hl == 0 || hl >= cap) return -1;
+      memcpy(host, h, hl);
+      host[hl] = '\0';
+      if (p) {
+          char *end;
+          long v = strtol(p, &end, 10);
+          if (*end || v < 1 || v > 65535) return -1;
+          *port = (uint16_t)v;
+      }
+      return 0;
+  }
+
+  /* Every usable address of a name or literal, in the system's preferred
+   * order; IPv6 results only when this kernel has IPv6.  Returns the count. */
+  static int dt3_resolve(const char *spec, uint16_t default_port, dt3_addr_t *out, int max)
+  {
+      char host[256];
+      uint16_t port;
+      if (dt3_split_hostport(spec, host, sizeof(host), &port, default_port) != 0) return 0;
+      struct in_addr v4;
+      if (inet_pton(AF_INET, host, &v4) == 1) {
+          dt3_addr_v4(&out[0], v4, htons(port));
+          return 1;
+      }
+      struct addrinfo hints, *res = NULL;
+      memset(&hints, 0, sizeof(hints));
+      hints.ai_family = dt3_have_v6() ? AF_UNSPEC : AF_INET;
+      hints.ai_socktype = SOCK_DGRAM;
+      if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return 0;
+      int n = 0;
+      for (struct addrinfo *r = res; r && n < max; r = r->ai_next) {
+          dt3_addr_t a;
+          if (!dt3_addr_from_sa(&a, r->ai_addr)) continue;
+          a.sin6_port = htons(port);
+          bool dup = false;
+          for (int i = 0; i < n; i++) dup |= dt3_addr_ip_eq(&out[i], &a);
+          if (!dup) out[n++] = a;
+      }
+      freeaddrinfo(res);
+      return n;
+  }
+
+  /* host + port as typed: "[v6]:port" for IPv6 literals. */
+  static void dt3_hostport(const char *host, uint16_t port, char *out, size_t cap)
+  {
+      if (strchr(host, ':')) snprintf(out, cap, "[%s]:%u", host, port);
+      else snprintf(out, cap, "%s:%u", host, port);
+  }
+
+  /* Store a typed address in a contact.  Returns false if it does not parse. */
+  static bool dt3_contact_set_addr(mpcp_contact_t *c, const char *in, uint16_t def_port)
+  {
+      char host[sizeof(c->host)];
+      uint16_t port;
+      if (dt3_split_hostport(in, host, sizeof(host), &port, def_port) != 0) return false;
+      snprintf(c->host, sizeof(c->host), "%s", host);
+      c->port = port;
+      return true;
+  }
+
   typedef struct {
       int                  fd;
+      int                  fam;           /* AF_INET6 (dual-stack) or AF_INET    */
       uint16_t             local_port;
       bool                 is_sender;
       const mpcp_config_t *cfg;
       dt3_secrets_t       *sec;
-      struct sockaddr_in   peer;
+      dt3_addr_t           peer;
       bool                 peer_known;
+      dt3_addr_t           dial[DT3_MAX_ADDR];   /* HELLOs go to all until one answers */
+      int                  ndial;
       uint8_t              eph_pk[32], my_nonce[32];
       uint8_t              peer_eph[32], peer_nonce[32];
       bool                 have_keys;     /* peer HELLO processed, keys derived  */
@@ -1241,10 +1459,11 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       bool                 flex_role;     /* server: take the role the peer lacks */
       uint8_t              cand_pk[MAX_CONTACTS][32];
       int                  cand_src[MAX_CONTACTS];   /* index into the caller's list */
-      struct in_addr       cand_ip[MAX_CONTACTS];
+      dt3_addr_t           cand_ip[MAX_CONTACTS][DT3_MAX_ADDR];
+      uint8_t              cand_nip[MAX_CONTACTS];
       bool                 cand_ip_check[MAX_CONTACTS];
       uint32_t             ip_rejects;    /* datagrams from non-contact addresses */
-      struct in_addr       last_reject;
+      dt3_addr_t           last_reject;
       /* key ratchet */
       uint64_t             rekey_ns, tx_epoch_ns;
       bool                 rx_prev_ok;
@@ -1263,10 +1482,8 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       uint64_t           seq, ts;
       uint16_t           blen;
       uint8_t            body[DT3_BODY];
-      struct sockaddr_in from;
+      dt3_addr_t         from;
   } dt3_pkt_t;
-
-  static int dt3_parse_peer(const char *in, uint16_t default_port, struct sockaddr_in *out);
 
   static void dt3_kdf(uint8_t out[32], const uint8_t key[32], const char *label,
                       const uint8_t *ctx, size_t ctx_len)
@@ -1276,11 +1493,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       crypto_generichash_update(&st, (const uint8_t *)label, strlen(label));
       if (ctx_len) crypto_generichash_update(&st, ctx, ctx_len);
       crypto_generichash_final(&st, out, 32);
-  }
-
-  static bool dt3_addr_eq(const struct sockaddr_in *a, const struct sockaddr_in *b)
-  {
-      return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
   }
 
   static void dt3_canary(const mpcp_config_t *cfg, const char *what)
@@ -1335,7 +1547,23 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       if (!L->sec) return MPCP_ERR_ALLOC;
       sodium_memzero(L->sec, sizeof(*L->sec));
 
-      int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      /* One dual-stack socket serves IPv4 and IPv6 peers alike. */
+      int fd = dt3_have_v6() ? socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) : -1;
+      if (fd >= 0) {
+          int off = 0;
+          (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+  #ifdef IPV6_ADDR_PREFERENCES
+          /* Send from the stable address (the one printed and stored by the
+           * peer), not a rotating privacy address, so firewalls at both ends
+           * see one consistent flow. */
+          int pref = IPV6_PREFER_SRC_PUBLIC;
+          (void)setsockopt(fd, IPPROTO_IPV6, IPV6_ADDR_PREFERENCES, &pref, sizeof(pref));
+  #endif
+          L->fam = AF_INET6;
+      } else {
+          fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+          L->fam = AF_INET;
+      }
       if (fd < 0) { dt3_link_close(L); return MPCP_ERR_IO; }
       L->fd = fd;
       int bufsz = 8 * 1024 * 1024;
@@ -1347,21 +1575,33 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       int pmtu = IP_PMTUDISC_DONT;   /* 1280 B datagrams: never rely on PMTU */
       setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtu, sizeof(pmtu));
   #endif
-      struct sockaddr_in a;
+      struct sockaddr_storage a;
+      socklen_t al = 0;
       memset(&a, 0, sizeof(a));
-      a.sin_family      = AF_INET;
-      a.sin_addr.s_addr = htonl(INADDR_ANY);
-      a.sin_port        = htons(local_port);
-      if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+      if (L->fam == AF_INET6) {
+          struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&a;
+          a6->sin6_family = AF_INET6;
+          a6->sin6_addr   = in6addr_any;
+          a6->sin6_port   = htons(local_port);
+          al = sizeof(*a6);
+      } else {
+          struct sockaddr_in *a4 = (struct sockaddr_in *)&a;
+          a4->sin_family      = AF_INET;
+          a4->sin_addr.s_addr = htonl(INADDR_ANY);
+          a4->sin_port        = htons(local_port);
+          al = sizeof(*a4);
+      }
+      if (bind(fd, (struct sockaddr *)&a, al) != 0) {
           fprintf(stderr, "  error [socket]: cannot bind UDP port %u: %s\n",
                   local_port, strerror(errno));
           dt3_link_close(L);
           return MPCP_ERR_IO;
       }
       if (local_port == 0) {
-          socklen_t al = sizeof(a);
-          if (getsockname(fd, (struct sockaddr *)&a, &al) == 0)
-              L->local_port = ntohs(a.sin_port);
+          dt3_addr_t me;
+          al = sizeof(a);
+          if (getsockname(fd, (struct sockaddr *)&a, &al) == 0 && dt3_addr_from_sa(&me, (struct sockaddr *)&a))
+              L->local_port = ntohs(me.sin6_port);
       }
       crypto_box_keypair(L->eph_pk, L->sec->eph_sk);
       randombytes_buf(L->my_nonce, sizeof(L->my_nonce));
@@ -1444,12 +1684,12 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           if (!c->paired) continue;
           bool check = false;
           if (ip_check) {
-              struct sockaddr_in a;
-              if (dt3_parse_peer(c->host, c->port, &a) != 0) {
+              int na = dt3_resolve(c->host, c->port, L->cand_ip[k], DT3_MAX_ADDR);
+              if (na <= 0) {
                   fprintf(stderr, "  warning: cannot resolve %s for contact %s - skipped\n", c->host, c->alias);
                   continue;
               }
-              L->cand_ip[k] = a.sin_addr;
+              L->cand_nip[k] = (uint8_t)na;
               check = true;
           }
           L->cand_ip_check[k] = check;
@@ -1502,8 +1742,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       if (L->loss_ppm && randombytes_uniform(1000000u) < L->loss_ppm)
           return DT3_WIRE;   /* simulated loss */
       for (int attempt = 0; attempt < 50; attempt++) {
-          ssize_t n = sendto(L->fd, wire, DT3_WIRE, 0,
-                             (const struct sockaddr *)&L->peer, sizeof(L->peer));
+          ssize_t n = dt3_sendto(L->fd, L->fam, wire, DT3_WIRE, &L->peer);
           if (n >= 0) return n;
           if (errno == EINTR) continue;
           if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
@@ -1540,6 +1779,16 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       memcpy(m + 68, rcpt_pk, 32);
   }
 
+  /* Point the link at a peer: HELLOs go to every address it resolved to. */
+  static void dt3_link_dial(dt3_link_t *L, const dt3_peer_t *p)
+  {
+      if (p->n <= 0) return;
+      L->ndial = p->n;
+      memcpy(L->dial, p->a, sizeof(p->a[0]) * (size_t)p->n);
+      L->peer = p->a[0];
+      L->peer_known = true;
+  }
+
   static void dt3_send_hello(dt3_link_t *L)
   {
       uint8_t b[DT3_HELLO_LEN];
@@ -1555,7 +1804,17 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           dt3_hello_sigmsg(m, b, L->ed_peer_pk);
           crypto_sign_detached(b + 100, NULL, m, sizeof(m), L->sec->ed_sk);
       }
-      (void)dt3_tx_raw(L, L->sec->boot_tx, DT3_T_HELLO, 0, 0, b, sizeof(b));
+      if (!L->have_keys && L->ndial > 1) {
+          /* several addresses (IPv4 and IPv6, ...): try all, the first
+           * authenticated answer decides (dt3_on_hello adopts its source) */
+          for (int i = 0; i < L->ndial; i++) {
+              L->peer = L->dial[i];
+              (void)dt3_tx_raw(L, L->sec->boot_tx, DT3_T_HELLO, 0, 0, b, sizeof(b));
+          }
+          L->peer = L->dial[0];
+      } else {
+          (void)dt3_tx_raw(L, L->sec->boot_tx, DT3_T_HELLO, 0, 0, b, sizeof(b));
+      }
       L->last_hello_ns = mpcp_now_ns();
   }
 
@@ -1593,7 +1852,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
 
   /* Returns true if the HELLO was accepted (keys derived or same session). */
   static bool dt3_on_hello(dt3_link_t *L, const uint8_t *b, size_t blen,
-                           const struct sockaddr_in *from)
+                           const dt3_addr_t *from)
   {
       if (blen < DT3_HELLO_LEN || b[1] != DT3_VERSION) return false;
       uint8_t my_role = L->is_sender ? DT3_ROLE_SENDER : DT3_ROLE_RECEIVER;
@@ -1640,12 +1899,16 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   }
 
   /* Responder with several contacts: find whose key opens this HELLO. */
-  static void dt3_try_candidates(dt3_link_t *L, const uint8_t *wire, const struct sockaddr_in *from)
+  static void dt3_try_candidates(dt3_link_t *L, const uint8_t *wire, const dt3_addr_t *from)
   {
       bool ip_match = false;
       uint8_t pt[DT3_PT], k[32];
       for (int i = 0; i < L->ncand && L->sel < 0; i++) {
-          if (L->cand_ip_check[i] && L->cand_ip[i].s_addr != from->sin_addr.s_addr) continue;
+          if (L->cand_ip_check[i]) {
+              bool known = false;
+              for (int j = 0; j < L->cand_nip[i]; j++) known |= dt3_addr_net_eq(&L->cand_ip[i][j], from);
+              if (!known) continue;
+          }
           ip_match = true;
           for (int d = 0; d < 2; d++) {
               bool peer_is_sender = (d == 0);
@@ -1664,7 +1927,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           }
       }
       sodium_memzero(pt, sizeof(pt));
-      if (!ip_match) { L->ip_rejects++; L->last_reject = from->sin_addr; }
+      if (!ip_match) { L->ip_rejects++; L->last_reject = *from; }
       else L->noise++;
   }
 
@@ -1682,9 +1945,8 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           if (pr <= 0) return 0;
       }
       uint8_t wire[DT3_WIRE + 64];
-      struct sockaddr_in from;
-      socklen_t fl = sizeof(from);
-      ssize_t n = recvfrom(L->fd, wire, sizeof(wire), 0, (struct sockaddr *)&from, &fl);
+      dt3_addr_t from;
+      ssize_t n = dt3_recvfrom(L->fd, wire, sizeof(wire), &from);
       if (n < 0) {
           if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
               errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH)
@@ -1715,8 +1977,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       }
       if (!sess && !dt3_open(pt, wire, L->sec->boot_rx)) {
           L->noise++;
-          if (L->locked && L->peer_known &&
-              from.sin_addr.s_addr == L->peer.sin_addr.s_addr) {
+          if (L->locked && L->peer_known && dt3_addr_ip_eq(&from, &L->peer)) {
               /* Forged/tampered datagrams from the peer's address while the
                * session runs: active injection.  A few strays are tolerated. */
               if (++L->auth_fail > 64u && L->cfg->tripwire) {
@@ -1792,7 +2053,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   typedef struct {
       bool               ok;
       bool               symmetric;
-      struct sockaddr_in mapped;
+      dt3_addr_t         mapped;
   } dt3_stun_t;
 
   static void dt3_stun_probe(dt3_link_t *L, dt3_stun_t *out)
@@ -1805,7 +2066,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       memset(out, 0, sizeof(*out));
       uint8_t txid[NS][12];
       bool sent[NS] = { false, false }, got[NS] = { false, false };
-      struct sockaddr_in mapped[NS];
+      dt3_addr_t mapped[NS];
       for (int i = 0; i < NS; i++) {
           struct addrinfo hints, *res = NULL;
           memset(&hints, 0, sizeof(hints));
@@ -1815,7 +2076,9 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           uint8_t req[20] = { 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42 };
           randombytes_buf(txid[i], 12);
           memcpy(req + 8, txid[i], 12);
-          if (sendto(L->fd, req, sizeof(req), 0, res->ai_addr, res->ai_addrlen) == (ssize_t)sizeof(req))
+          dt3_addr_t to;
+          if (dt3_addr_from_sa(&to, res->ai_addr) &&
+              dt3_sendto(L->fd, L->fam, req, sizeof(req), &to) == (ssize_t)sizeof(req))
               sent[i] = true;
           freeaddrinfo(res);
       }
@@ -1841,10 +2104,9 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
                   uint32_t ip;
                   memcpy(&ip, r + off + 8, 4);
                   if (at == 0x0020) { port ^= 0x2112; ip ^= htonl(0x2112A442u); }
-                  memset(&mapped[idx], 0, sizeof(mapped[idx]));
-                  mapped[idx].sin_family = AF_INET;
-                  mapped[idx].sin_port = htons(port);
-                  mapped[idx].sin_addr.s_addr = ip;
+                  struct in_addr ia;
+                  memcpy(&ia, &ip, 4);
+                  dt3_addr_v4(&mapped[idx], ia, htons(port));
                   got[idx] = true;
                   if (at == 0x0020) break;
               }
@@ -2011,6 +2273,38 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   }
 
   /* Print every address the peer could use to reach this socket. */
+  /* This host's IPv6 addresses (/proc/net/if_inet6): global and unique-local,
+   * without temporary (privacy), deprecated, tentative or failed ones. */
+  static bool dt3_print_v6(uint16_t port)
+  {
+      FILE *f = fopen("/proc/net/if_inet6", "r");
+      if (!f) return false;
+      char hex[40], ifn[IF_NAMESIZE + 1];
+      unsigned idx, plen, scope, flags;
+      bool global = false;
+      while (fscanf(f, "%32s %x %x %x %x %16s", hex, &idx, &plen, &scope, &flags, ifn) == 6) {
+          if (scope != 0x00 || strlen(hex) != 32) continue;
+          if (flags & (0x01u | 0x08u | 0x20u | 0x40u)) continue;
+          dt3_addr_t a;
+          memset(&a, 0, sizeof(a));
+          a.sin6_family = AF_INET6;
+          a.sin6_port = htons(port);
+          for (int i = 0; i < 16; i++) {
+              unsigned v;
+              if (sscanf(hex + 2 * i, "%2x", &v) != 1) v = 0;
+              a.sin6_addr.s6_addr[i] = (uint8_t)v;
+          }
+          bool ula = (a.sin6_addr.s6_addr[0] & 0xFEu) == 0xFCu;
+          char str[96];
+          dt3_addr_str(&a, true, str, sizeof(str));
+          if (ula) printf("    LAN       %s  (%s, IPv6)\n", str, ifn);
+          else     printf("    INTERNET  %s  (%s, IPv6 - no NAT)\n", str, ifn);
+          global |= !ula;
+      }
+      fclose(f);
+      return global;
+  }
+
   static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
   {
       printf("  Your addresses (give the right one to your peer):\n");
@@ -2027,23 +2321,32 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           }
           freeifaddrs(ifap);
       }
+      if (L->fam == AF_INET6 && dt3_print_v6(L->local_port))
+          printf("    (IPv6 needs no port forward. If a router firewall blocks it, both enter\n"
+                 "     each other's address, or allow UDP %u to this host in the router.)\n", L->local_port);
       memset(upnp, 0, sizeof(*upnp));
       if (L->cfg->nat_mode == MPCP_NAT_DIRECT) {
           printf("    (internet discovery off: nat_mode = direct)\n");
           return;
       }
-      printf("  Probing router (UPnP) and public address (STUN)...\n");
+      printf(L->cfg->stun ? "  Probing router (UPnP) and public address (STUN)...\n"
+                          : "  Probing router (UPnP)...\n");
       fflush(stdout);
       if (dt3_upnp_map(L->local_port, upnp) == 0) {
           printf("    INTERNET  %s:%u  (UPnP port mapping on router %s)\n",
                  upnp->ext_ip[0] ? upnp->ext_ip : "?", upnp->ext_port, upnp->host);
       }
+      if (!L->cfg->stun) {
+          if (!upnp->mapped)
+              printf("    INTERNET  IPv4 address unknown (no UPnP router; STUN off)\n");
+          return;
+      }
       dt3_stun_t st;
       dt3_stun_probe(L, &st);
       if (st.ok) {
-          char s[INET_ADDRSTRLEN];
-          inet_ntop(AF_INET, &st.mapped.sin_addr, s, sizeof(s));
-          printf("    INTERNET  %s:%u  (seen by STUN)\n", s, ntohs(st.mapped.sin_port));
+          char s[64];
+          dt3_addr_str(&st.mapped, true, s, sizeof(s));
+          printf("    INTERNET  %s  (seen by STUN)\n", s);
           if (st.symmetric)
               printf("    warning: your NAT is symmetric (port changes per destination).\n"
                      "             Hole punching only works if the peer is reachable\n"
@@ -3685,32 +3988,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
   /* ---------------------------------------------------------------------
    * Address parsing, Ctrl-C handling
    * --------------------------------------------------------------------- */
-  static int dt3_parse_peer(const char *in, uint16_t default_port, struct sockaddr_in *out)
-  {
-      char host[256];
-      snprintf(host, sizeof(host), "%s", in);
-      uint16_t port = default_port;
-      char *colon = strrchr(host, ':');
-      if (colon) {
-          *colon = '\0';
-          long p = strtol(colon + 1, NULL, 10);
-          if (p <= 0 || p > 65535) return -1;
-          port = (uint16_t)p;
-      }
-      memset(out, 0, sizeof(*out));
-      out->sin_family = AF_INET;
-      out->sin_port = htons(port);
-      if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
-      struct addrinfo hints, *res = NULL;
-      memset(&hints, 0, sizeof(hints));
-      hints.ai_family = AF_INET;
-      hints.ai_socktype = SOCK_DGRAM;
-      if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
-      out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-      freeaddrinfo(res);
-      return 0;
-  }
-
   static void dt3_sigint_install(struct sigaction *old)
   {
       struct sigaction sa;
@@ -3764,7 +4041,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
 
   /* what: SEND RECV PAIR REJECT ...; peer alias or "-"; addr may be NULL. */
   static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer,
-                      const struct sockaddr_in *addr, const uint8_t *peer_pk,
+                      const dt3_addr_t *addr, const uint8_t *peer_pk,
                       const dt3_xfer_t *x, int rc, const char *note)
   {
       if (!cfg->log_file[0]) return;
@@ -3795,13 +4072,8 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       time_t now = time(NULL);
       struct tm tmv;
       strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&now, &tmv));
-      char ad[64] = "-";
-      if (addr) {
-          char ip[INET_ADDRSTRLEN];
-          inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
-          if (addr->sin_port) snprintf(ad, sizeof(ad), "%s:%u", ip, ntohs(addr->sin_port));
-          else snprintf(ad, sizeof(ad), "%s", ip);
-      }
+      char ad[96] = "-";
+      if (addr) dt3_addr_str(addr, addr->sin6_port != 0, ad, sizeof(ad));
       char id[20] = "-";
       if (peer_pk) { dt3_id_fp(peer_pk, id); for (char *q = id; *q; q++) if (*q == ' ') *q = '-'; }
       char pa[ALIAS_LEN * 2], nm[300] = "", nt[300] = "";
@@ -3864,7 +4136,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       mpcp_contact_t    *contact;     /* contact session instead of PSK      */
       bool               flex;        /* receiver as server (any role)       */
       uint16_t           port;        /* receiver: bound port (0 = ephemeral) */
-      struct sockaddr_in peer;        /* sender: receiver address            */
+      dt3_addr_t         peer;        /* sender: receiver address            */
       uint32_t           loss_ppm;
       int                rc;
       dt3_xfer_t         x;
@@ -3872,6 +4144,15 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       pthread_cond_t    *cv;
       uint16_t          *ready_port;
   } dt3_lb_arg_t;
+
+  static bool g_lb_v6 = false;    /* self-test: loop back over ::1 */
+
+  static void dt3_lo_addr(dt3_addr_t *a, uint16_t port, bool v6)
+  {
+      struct in_addr lo = { htonl(INADDR_LOOPBACK) };
+      dt3_addr_v4(a, lo, htons(port));
+      if (v6) { memset(&a->sin6_addr, 0, 16); a->sin6_addr.s6_addr[15] = 1; }
+  }
 
   static void *dt3_lb_thread(void *arg)
   {
@@ -3950,9 +4231,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       pthread_mutex_lock(&mu);
       while (ready == 0) pthread_cond_wait(&cv, &mu);
       pthread_mutex_unlock(&mu);
-      s.peer.sin_family = AF_INET;
-      s.peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      s.peer.sin_port = htons(ready);
+      dt3_lo_addr(&s.peer, ready, g_lb_v6);
       pthread_create(&ts, NULL, dt3_lb_thread, &s);
       pthread_join(ts, NULL);
       pthread_join(tr, NULL);
@@ -4182,6 +4461,26 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           sodium_memzero(&ab, sizeof(ab));
           sodium_memzero(&ba, sizeof(ba));
       }
+      {   /* IPv6: dual-stack socket over ::1 */
+          int t = dt3_have_v6() ? socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0) : -1;
+          struct sockaddr_in6 l6;
+          memset(&l6, 0, sizeof(l6));
+          l6.sin6_family = AF_INET6;
+          l6.sin6_addr = in6addr_loopback;
+          bool v6 = t >= 0 && bind(t, (struct sockaddr *)&l6, sizeof(l6)) == 0;
+          if (t >= 0) close(t);
+          if (!v6) {
+              printf("  [SKIP] IPv6 loopback (no IPv6 on this machine)\n");
+          } else {
+              dt3_make_file(src, 3u << 20, false);
+              g_lb_v6 = true;
+              int rc = dt3_loopback(src, dst, psk, psk, 10000, NULL);
+              g_lb_v6 = false;
+              bool ok = rc == MPCP_OK && dt3_files_equal(src, dst);
+              printf("  [%s] IPv6 loopback (::1), 1%% loss\n", ok ? "PASS" : "FAIL");
+              if (!ok) fails++;
+          }
+      }
       dt3_rm_rf(dir);
       printf("  Selftest %s\n\n", fails ? "FAILED" : "PASSED");
       return fails ? 1 : 0;
@@ -4251,17 +4550,52 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       mpcp_profile_lan(&c);
       UT("profile lan: no internet discovery", c.nat_mode == MPCP_NAT_DIRECT);
       mpcp_config_defaults(&c);
+      mpcp_profile_stealth(&c);
+      UT("profile stealth: no STUN (no third-party lookups)", !c.stun && c.nat_mode == MPCP_NAT_AUTO);
+      mpcp_config_defaults(&c);
       mpcp_profile_fast(&c);
       UT("profile fast: fewer ghosts, no padding", c.ghost_chunk_max <= 5 && !c.pad_traffic);
   }
 
   static void ut_helpers(void)
   {
-      struct sockaddr_in a;
+      dt3_addr_t a[DT3_MAX_ADDR];
+      char str[96], h[128];
+      uint16_t port = 0;
       UT("peer: IP uses default port",
-         dt3_parse_peer("192.0.2.7", 10000, &a) == 0 && ntohs(a.sin_port) == 10000);
-      UT("peer: IP:port", dt3_parse_peer("192.0.2.7:4242", 10000, &a) == 0 && ntohs(a.sin_port) == 4242);
-      UT("peer: bad port rejected", dt3_parse_peer("192.0.2.7:99999", 10000, &a) != 0);
+         dt3_resolve("192.0.2.7", 10000, a, DT3_MAX_ADDR) == 1 && ntohs(a[0].sin6_port) == 10000 &&
+         dt3_addr_is_v4(&a[0]));
+      UT("peer: IP:port", dt3_resolve("192.0.2.7:4242", 10000, a, DT3_MAX_ADDR) == 1 && ntohs(a[0].sin6_port) == 4242);
+      UT("peer: bad port rejected", dt3_resolve("192.0.2.7:99999", 10000, a, DT3_MAX_ADDR) == 0);
+      dt3_addr_str(&a[0], true, str, sizeof(str));
+      UT("addr: IPv4 printed plainly (not ::ffff:)", dt3_resolve("192.0.2.7:4242", 1, a, 1) == 1 &&
+         (dt3_addr_str(&a[0], true, str, sizeof(str)), strcmp(str, "192.0.2.7:4242") == 0));
+      UT("addr: [v6]:port splits", dt3_split_hostport("[2001:db8::7]:4242", h, sizeof(h), &port, 1) == 0 &&
+         strcmp(h, "2001:db8::7") == 0 && port == 4242);
+      UT("addr: bare v6 keeps the default port", dt3_split_hostport("2001:db8::7", h, sizeof(h), &port, 10000) == 0 &&
+         strcmp(h, "2001:db8::7") == 0 && port == 10000);
+      UT("addr: host:port splits", dt3_split_hostport("peer.example:99", h, sizeof(h), &port, 1) == 0 &&
+         strcmp(h, "peer.example") == 0 && port == 99);
+      UT("addr: unclosed bracket rejected", dt3_split_hostport("[2001:db8::7:5", h, sizeof(h), &port, 1) != 0);
+      dt3_addr_t x6, y6, z6;
+      memset(&x6, 0, sizeof(x6));
+      x6.sin6_family = AF_INET6;
+      inet_pton(AF_INET6, "2001:db8:1:2::10", &x6.sin6_addr);
+      y6 = x6; inet_pton(AF_INET6, "2001:db8:1:2:aaaa:bbbb:cccc:dddd", &y6.sin6_addr);
+      z6 = x6; inet_pton(AF_INET6, "2001:db8:1:3::10", &z6.sin6_addr);
+      x6.sin6_port = htons(10000);
+      dt3_addr_str(&x6, true, str, sizeof(str));
+      UT("addr: IPv6 printed as [addr]:port", strcmp(str, "[2001:db8:1:2::10]:10000") == 0);
+      UT("addr: contact check matches the same IPv6 /64, not another",
+         dt3_addr_net_eq(&x6, &y6) && !dt3_addr_net_eq(&x6, &z6) && !dt3_addr_net_eq(&a[0], &x6));
+      UT("addr: multicast / unspecified are not unicast", (inet_pton(AF_INET6, "ff02::1", &z6.sin6_addr),
+         !dt3_addr_unicast(&z6)) && dt3_addr_unicast(&x6) && dt3_addr_unicast(&a[0]));
+      mpcp_contact_t ct;
+      memset(&ct, 0, sizeof(ct));
+      dt3_hostport("2001:db8::7", 10000, str, sizeof(str));
+      UT("contact: IPv6 address stored and shown with brackets",
+         dt3_contact_set_addr(&ct, "[2001:db8::7]:12000", 10000) && strcmp(ct.host, "2001:db8::7") == 0 &&
+         ct.port == 12000 && strcmp(str, "[2001:db8::7]:10000") == 0);
       char n[64];
       dt3_sanitize_name((const uint8_t *)"../../etc/passwd", 16, n, sizeof(n));
       UT("name: no path traversal", strchr(n, '/') == NULL && n[0] != '.');
@@ -4464,11 +4798,9 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       UT("link: boot keys are per-direction (S.tx == R.rx, S.tx != S.rx)",
          memcmp(S.sec->boot_tx, R.sec->boot_rx, 32) == 0 &&
          memcmp(S.sec->boot_tx, S.sec->boot_rx, 32) != 0);
-      struct sockaddr_in lo;
-      memset(&lo, 0, sizeof(lo));
-      lo.sin_family = AF_INET;
-      lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      S.peer = lo; S.peer.sin_port = htons(R.local_port); S.peer_known = true;
+      dt3_addr_t lo;
+      dt3_lo_addr(&lo, 0, false);
+      S.peer = lo; S.peer.sin6_port = htons(R.local_port); S.peer_known = true;
 
       dt3_pkt_t pk;
       dt3_send_hello(&S);
@@ -4484,11 +4816,13 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
          memcmp(S.sec->sess_tx, S.sec->boot_tx, 32) != 0);
 
       int spy = socket(AF_INET, SOCK_DGRAM, 0);
-      struct sockaddr_in sb = lo;
-      sb.sin_port = 0;
+      struct sockaddr_in sb;
+      memset(&sb, 0, sizeof(sb));
+      sb.sin_family = AF_INET;
+      sb.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       bind(spy, (struct sockaddr *)&sb, sizeof(sb));
-      struct sockaddr_in keep = S.peer;
-      S.peer.sin_port = htons(ut_port(spy));
+      dt3_addr_t keep = S.peer;
+      S.peer.sin6_port = htons(ut_port(spy));
       const char marker[] = "PLAINTEXT-MARKER-0123456789";
       uint8_t w[2048];
       bool sizes_ok = true, leak = false;
@@ -4526,11 +4860,11 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
          got == 5 && S.tx_epochs == 5 && R.rx_epochs == 5 && memcmp(old_rx, R.sec->sess_rx, 32) != 0);
       S.rekey_ns = DT3_REKEY_NS;
 
-      S.peer.sin_port = htons(ut_port(spy));
+      S.peer.sin6_port = htons(ut_port(spy));
       dt3_send(&S, DT3_T_DATA, 0, 43, marker, sizeof(marker));
       ssize_t n = ut_raw_recv(spy, w, sizeof(w), 500);
       S.peer = keep;
-      struct sockaddr_in to_r = lo, to_s = lo;
+      struct sockaddr_in to_r = sb, to_s = sb;      /* from the IPv4 spy socket */
       to_r.sin_port = htons(R.local_port);
       to_s.sin_port = htons(S.local_port);
       w[100] ^= 0x01;
@@ -4545,12 +4879,14 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       UT("wire: own packet reflected back -> rejected (direction keys)", r == 0 && S.noise == noise0 + 1);
 
       R.locked = true;
-      R.peer = to_s;
+      dt3_lo_addr(&R.peer, S.local_port, false);
+      dt3_addr_t r_addr;
+      dt3_lo_addr(&r_addr, R.local_port, false);
       uint8_t junk[DT3_WIRE];
       int tr = 0;
       for (int i = 0; i < 80 && tr == 0; i++) {
           randombytes_buf(junk, sizeof(junk));
-          sendto(S.fd, junk, sizeof(junk), 0, (struct sockaddr *)&to_r, sizeof(to_r));
+          (void)dt3_sendto(S.fd, S.fam, junk, sizeof(junk), &r_addr);
           tr = dt3_rx(&R, 500000000ULL, &pk);
           if (tr > 0) tr = 0;
       }
@@ -4566,12 +4902,33 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       dt3_link_t A, B;
       dt3_link_open(&A, &c2, true, 0);
       dt3_link_open(&B, &c2, true, 0);
-      A.peer = lo; A.peer.sin_port = htons(B.local_port); A.peer_known = true;
+      A.peer = lo; A.peer.sin6_port = htons(B.local_port); A.peer_known = true;
       dt3_send_hello(&A);
       (void)dt3_rx(&B, 500000000ULL, &pk);
       UT("handshake: same role on both ends is refused", !B.have_keys);
       dt3_link_close(&A);
       dt3_link_close(&B);
+
+      /* A peer with several addresses (IPv6 + IPv4, ...): HELLOs go to all of
+       * them and the address that answers is adopted. */
+      dt3_link_t D, E;
+      dt3_link_open(&D, &c2, true, 0);
+      dt3_link_open(&E, &c2, false, 0);
+      int dead = socket(AF_INET, SOCK_DGRAM, 0);
+      bind(dead, (struct sockaddr *)&sb, sizeof(sb));
+      dt3_peer_t two = { .n = 2 };
+      dt3_lo_addr(&two.a[0], ut_port(dead), false);       /* nobody answers here */
+      dt3_lo_addr(&two.a[1], E.local_port, false);
+      dt3_link_dial(&D, &two);
+      dt3_send_hello(&D);
+      bool tried_first = ut_raw_recv(dead, w, sizeof(w), 500) == (ssize_t)DT3_WIRE;
+      (void)dt3_rx(&E, 500000000ULL, &pk);
+      (void)dt3_rx(&D, 500000000ULL, &pk);
+      UT("dial: every address tried, the answering one adopted",
+         tried_first && D.have_keys && D.confirmed && ntohs(D.peer.sin6_port) == E.local_port);
+      close(dead);
+      dt3_link_close(&D);
+      dt3_link_close(&E);
   }
 
   /* Contact sessions: the server picks the right contact by key, enforces
@@ -4592,10 +4949,8 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       ut_cfg(&cb, "");
       snprintf(ca.auth_keydir, sizeof(ca.auth_keydir), "%.500s", kda);
       snprintf(cb.auth_keydir, sizeof(cb.auth_keydir), "%.500s", kdb);
-      struct sockaddr_in lo;
-      memset(&lo, 0, sizeof(lo));
-      lo.sin_family = AF_INET;
-      lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      dt3_addr_t lo;
+      dt3_lo_addr(&lo, 0, false);
 
       for (int round = 0; round < 3; round++) {
           /* round 0: genuine.  1: server stores a different IP for alice.
@@ -4610,7 +4965,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           mpcp_contact_t *sl[2] = { &decoy, &srv_alice };
           int r1 = dt3_link_use_contacts(&C, cl, 1, false, false);
           int r2 = dt3_link_use_contacts(&Sv, sl, 2, true, true);
-          C.peer = lo; C.peer.sin_port = htons(Sv.local_port); C.peer_known = true;
+          C.peer = lo; C.peer.sin6_port = htons(Sv.local_port); C.peer_known = true;
           dt3_pkt_t pk;
           for (int i = 0; i < 6; i++) {
               if (!C.confirmed) dt3_send_hello(&C);
@@ -4681,8 +5036,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       mpcp_contact_t    *contact;       /* a paired contact (key auth)         */
       bool               any_contact;   /* receive from any paired contact     */
       const char        *peer_label;    /* PSK session: alias / address shown  */
-      bool               have_peer;
-      struct sockaddr_in peer;
+      dt3_peer_t         peer;          /* n = 0: wait for the peer           */
       uint32_t           timeout_s;     /* handshake, 0 = wait until Ctrl-C    */
       mpcp_contact_t    *cands[MAX_CONTACTS];
   } dt3_sess_t;
@@ -4720,20 +5074,20 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
 
   static void dt3_print_channel(const dt3_link_t *L, const char *who)
   {
-      char ips[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, &L->peer.sin_addr, ips, sizeof(ips));
+      char ips[96];
+      dt3_addr_str(&L->peer, true, ips, sizeof(ips));
       const char *how = L->ncand ? "X25519 + contact keys + Ed25519" : "X25519 + PSK";
       if (g_ui_colour)
-          printf("  %s" GLYPH_LOCK " Secure channel with %s (%s:%u)%s  [%s]\n",
-                 C_LIME, who, ips, ntohs(L->peer.sin_port), C_RESET, how);
+          printf("  %s" GLYPH_LOCK " Secure channel with %s (%s)%s  [%s]\n", C_LIME, who, ips, C_RESET, how);
       else
-          printf("  Secure channel with %s (%s:%u)  [%s]\n", who, ips, ntohs(L->peer.sin_port), how);
+          printf("  Secure channel with %s (%s)  [%s]\n", who, ips, how);
   }
+
 
   /* Handshake, transfer, report, log. */
   static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t *L)
   {
-      if (s->have_peer) { L->peer = s->peer; L->peer_known = true; }
+      dt3_link_dial(L, &s->peer);
       banner("Connecting");
       if (L->peer_known)
           printf("  Punching through to the peer (HELLO every 200 ms) - Ctrl-C to stop...\n");
@@ -4778,26 +5132,28 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       printf("  %-16s  %-24s  %s\n", "Alias", "Address", "Identity");
       for (int i = 0; i < contact_count; i++) {
           char addr[160], fp[20] = "-  (address only)";
-          snprintf(addr, sizeof(addr), "%s:%u", contacts[i].host, contacts[i].port);
+          dt3_hostport(contacts[i].host, contacts[i].port, addr, sizeof(addr));
           if (contacts[i].paired) dt3_id_fp(contacts[i].pk, fp);
           printf("  %-16s  %-24s  %s\n", contacts[i].alias, addr, fp);
       }
   }
 
   /* Contact alias or address.  Returns 1 = set, 0 = empty, -1 = EOF/invalid. */
-  static int dt3_resolve_peer(const char *in, struct sockaddr_in *out, mpcp_contact_t **contact)
+  static int dt3_resolve_peer(const char *in, dt3_peer_t *out, mpcp_contact_t **contact)
   {
       *contact = contact_find(in);
       char spec[300];
-      if (*contact) snprintf(spec, sizeof(spec), "%s:%u", (*contact)->host, (*contact)->port);
+      if (*contact) dt3_hostport((*contact)->host, (*contact)->port, spec, sizeof(spec));
       else snprintf(spec, sizeof(spec), "%s", in);
-      if (dt3_parse_peer(spec, 10000, out) != 0) {
-          fprintf(stderr, "  error [peer]: cannot parse/resolve '%s'\n", in);
-          return -1;
-      }
-      uint32_t ip = ntohl(out->sin_addr.s_addr);
-      if ((ip >> 28) == 0xE || ip == 0xFFFFFFFFu || ip == 0) {
-          fprintf(stderr, "  error [peer]: not a unicast address\n");
+      dt3_addr_t all[DT3_MAX_ADDR];
+      int n = dt3_resolve(spec, 10000, all, DT3_MAX_ADDR);
+      out->n = 0;
+      for (int i = 0; i < n; i++)
+          if (dt3_addr_unicast(&all[i])) out->a[out->n++] = all[i];
+      if (out->n == 0) {
+          bool v6 = strchr(spec, ':') != strrchr(spec, ':');
+          fprintf(stderr, "  error [peer]: cannot resolve '%s' to a unicast address%s\n", in,
+                  v6 && !dt3_have_v6() ? " (this machine has no IPv6)" : "");
           return -1;
       }
       return 1;
@@ -4887,7 +5243,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           }
           mpcp_contact_t *c = NULL;
           if (dt3_resolve_peer(in, &s.peer, &c) != 1) continue;
-          s.have_peer = true;
           if (c && c->paired) s.contact = c;
           else { need_psk = true; snprintf(label, sizeof(label), "%s", c ? c->alias : in); s.peer_label = label; }
           break;
@@ -4899,13 +5254,13 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       banner("Authentication");
       if (need_psk) {
           if (dt3_ask_psk(&cfg, !is_sender) != MPCP_OK) return 1;
-          if (!is_sender && !s.have_peer) {
+          if (!is_sender && s.peer.n == 0) {
               printf("  If both of you are behind NAT without UPnP, enter the sender's address so\n"
                      "  both sides punch through at once. Otherwise press Enter.\n");
               char in[256] = {0};
               read_line("  Sender address [Enter = just listen]: ", in, sizeof(in));
               mpcp_contact_t *c = NULL;
-              if (in[0] && dt3_resolve_peer(in, &s.peer, &c) == 1) s.have_peer = true;
+              if (in[0]) (void)dt3_resolve_peer(in, &s.peer, &c);
           }
       } else if (s.contact) {
           printf("  Contact %s: identity keys + pair secret (no PSK needed)\n", s.contact->alias);
@@ -4946,6 +5301,8 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           read_line(tmp, in, sizeof(in));
           if (in[0]) cfg.rate_limit_kbps = (uint32_t)strtoul(in, NULL, 10);
           cfg.pad_traffic = ask_yn("  Pad the transfer size (Padme)?", cfg.pad_traffic);
+          if (cfg.nat_mode == MPCP_NAT_AUTO)
+              cfg.stun = ask_yn("  Ask a public STUN server for your IPv4 address?", cfg.stun);
           cfg.tripwire = ask_yn("  Enable tripwire?", cfg.tripwire);
       }
 
@@ -4975,12 +5332,14 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       printf("  Decoys / pad   : ghosts %s, size padding %s\n",
              cfg.ghost_chunks_enabled ? "on" : "off", cfg.pad_traffic ? "on" : "off");
       printf("  Tripwire       : %s\n", cfg.tripwire ? "on (auth-failure flood / RTT path shift)" : "off");
+      printf("  Discovery      : %s\n", cfg.nat_mode == MPCP_NAT_DIRECT ? "off (LAN only)"
+                                       : cfg.stun ? "UPnP + STUN" : "UPnP only (STUN off)");
       if (cfg.rate_limit_kbps) printf("  Rate limit     : %u KB/s%s\n", cfg.rate_limit_kbps, cfg.slow_mode ? ", jittered" : "");
       else printf("  Rate limit     : none (congestion controlled)\n");
-      if (s.have_peer) {
-          char ips[INET_ADDRSTRLEN];
-          inet_ntop(AF_INET, &s.peer.sin_addr, ips, sizeof(ips));
-          printf("  Peer           : %s:%u%s%s\n", ips, ntohs(s.peer.sin_port),
+      if (s.peer.n > 0) {
+          char ips[96];
+          dt3_addr_str(&s.peer.a[0], true, ips, sizeof(ips));
+          printf("  Peer           : %s%s%s%s\n", ips, s.peer.n > 1 ? " (+ other addresses)" : "",
                  s.contact ? "  contact " : "", s.contact ? s.contact->alias : "");
       } else {
           printf("  Peer           : (wait for incoming%s)\n", s.any_contact ? " from any paired contact" : "");
@@ -5102,8 +5461,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           mode = b[0] == '2' ? 2 : 1;
       }
       bool inviter = (mode == 1);
-      struct sockaddr_in peer;
-      bool have_peer = false;
+      dt3_peer_t peer = { .n = 0 };
       if (inviter) {
           char g[256];
           if (mpcp_generate_psk(g, sizeof(g)) != MPCP_OK) return 1;
@@ -5118,7 +5476,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           mpcp_contact_t *c = NULL;
           if (in[0]) {
               if (dt3_resolve_peer(in, &peer, &c) != 1) { sodium_memzero(cfg->psk, sizeof(cfg->psk)); return 1; }
-              have_peer = true;
           }
       } else {
           if (read_secret("  Pairing code (hidden): ", cfg->psk, sizeof(cfg->psk)) != 0) return 1;
@@ -5127,7 +5484,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           else if (read_line("  Other device's address (IP[:port]): ", in, sizeof(in)) != 0) return 1;
           mpcp_contact_t *c = NULL;
           if (dt3_resolve_peer(in, &peer, &c) != 1) return 1;
-          have_peer = true;
       }
       cfg->psk_len = strlen(cfg->psk);
       if (mpcp_config_check_psk(cfg) != MPCP_OK) {
@@ -5146,7 +5502,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       printf("  Local UDP port: %u\n", L.local_port);
       dt3_print_addresses(&L, &upnp);
       fw_maybe_open(L.local_port, 1);
-      if (have_peer) { L.peer = peer; L.peer_known = true; }
+      dt3_link_dial(&L, &peer);
       banner("Connecting");
       printf(L.peer_known ? "  Connecting (HELLO every 200 ms) - Ctrl-C to stop...\n"
                           : "  Waiting for the other device - Ctrl-C to stop...\n");
@@ -5155,7 +5511,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       dt3_pairing_t P;
       memset(&P, 0, sizeof(P));
       if (rc == MPCP_OK) rc = dt3_pair_exchange(&L, my_pk, cfg->port_base, &P);
-      struct sockaddr_in seen = L.peer;
+      dt3_addr_t seen = L.peer;
       dt3_link_close(&L);
       dt3_upnp_unmap(&upnp);
       fw_cleanup();
@@ -5193,21 +5549,19 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       }
       memset(c, 0, sizeof(*c));
       snprintf(c->alias, ALIAS_LEN, "%s", alias);
-      char ip[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, &seen.sin_addr, ip, sizeof(ip));
-      char defaddr[64], in[160] = {0};
-      snprintf(defaddr, sizeof(defaddr), "%s:%u", ip, P.port);
-      printf("  Address stored for %s. Server mode only accepts it from this address;\n"
-             "  a dynamic-DNS hostname also works if their IP changes.\n", alias);
-      char prompt[128];
+      char ip[96], defaddr[128], in[160] = {0};
+      dt3_addr_str(&seen, false, ip, sizeof(ip));
+      dt3_hostport(ip, P.port, defaddr, sizeof(defaddr));
+      printf("  Address stored for %s. Server mode only accepts it from this address\n"
+             "  (IPv6: from its /64 network); a dynamic-DNS hostname also works if it changes.\n", alias);
+      char prompt[200];
       snprintf(prompt, sizeof(prompt), "  Address [%s]: ", defaddr);
-      read_line(prompt, in, sizeof(in));
-      char *spec = in[0] ? in : defaddr;
-      char *colon = strrchr(spec, ':');
-      long port = P.port;
-      if (colon) { *colon = '\0'; port = strtol(colon + 1, NULL, 10); }
-      snprintf(c->host, sizeof(c->host), "%s", spec);
-      c->port = (port > 0 && port < 65536) ? (uint16_t)port : 10000;
+      for (;;) {
+          read_line(prompt, in, sizeof(in));
+          if (dt3_contact_set_addr(c, in[0] ? in : defaddr, P.port)) break;
+          printf("  Cannot parse that address (IPv6: [2001:db8::1]:10000).\n");
+          in[0] = '\0';
+      }
       memcpy(c->pk, P.pk, 32);
       memcpy(c->secret, P.secret, 32);
       c->paired = true;
@@ -5216,7 +5570,9 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       memset(&x, 0, sizeof(x));
       dt3_log(cfg, "PAIR", alias, &seen, P.pk, &x, rc, inviter ? "invited" : "joined");
       sodium_memzero(&P, sizeof(P));
-      if (rc == MPCP_OK) printf("  -> paired with %s (%s:%u)\n", c->alias, c->host, c->port);
+      char hp[160];
+      dt3_hostport(c->host, c->port, hp, sizeof(hp));
+      if (rc == MPCP_OK) printf("  -> paired with %s (%s)\n", c->alias, hp);
       return rc == MPCP_OK ? 0 : 1;
   }
 
@@ -5277,7 +5633,9 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       for (int i = 0; i < n; i++) {
           char fp[20];
           dt3_id_fp(list[i]->pk, fp);
-          printf("    %-16s %s  (%s)\n", list[i]->alias, list[i]->host, fp);
+          char hp[160];
+          dt3_hostport(list[i]->host, list[i]->port, hp, sizeof(hp));
+          printf("    %-16s %s  (%s)\n", list[i]->alias, hp, fp);
           dt3_server_dirs(cfg, list[i]->alias, "inbox", d, sizeof(d));
           dt3_server_dirs(cfg, list[i]->alias, "outbox", d, sizeof(d));
       }
@@ -5310,14 +5668,12 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           fflush(stdout);
           rc = dt3_handshake(&L, 0);
           if (L.ip_rejects) {
-              struct sockaddr_in ra;
-              memset(&ra, 0, sizeof(ra));
-              ra.sin_family = AF_INET;
-              ra.sin_addr = L.last_reject;
+              char ra[96];
+              dt3_addr_str(&L.last_reject, false, ra, sizeof(ra));
               char note[96];
               snprintf(note, sizeof(note), "dropped %u datagram(s) from a non-contact address", L.ip_rejects);
-              printf("  [refused] %s (last %s)\n", note, inet_ntoa(L.last_reject));
-              dt3_log(cfg, "REJECT", "-", &ra, NULL, NULL, MPCP_ERR_PROTO, note);
+              printf("  [refused] %s (last %s)\n", note, ra);
+              dt3_log(cfg, "REJECT", "-", &L.last_reject, NULL, NULL, MPCP_ERR_PROTO, note);
           }
           if (rc != MPCP_OK) { dt3_link_close(&L); continue; }
           mpcp_contact_t *c = list[L.cand_src[L.sel]];
@@ -5565,13 +5921,11 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           if (!c) { printf("  Not found.\n"); continue; }
           if (b[0] == 'e') {
               char in[160] = {0};
-              if (read_line("  Address (IP or hostname[:port]): ", in, sizeof(in)) != 0 || !in[0]) continue;
-              char *colon = strrchr(in, ':');
-              long port = 10000;
-              if (colon) { *colon = '\0'; port = strtol(colon + 1, NULL, 10); }
-              snprintf(c->host, sizeof(c->host), "%s", in);
-              c->port = (port > 0 && port < 65536) ? (uint16_t)port : 10000;
-              if (contacts_save() == MPCP_OK) printf("  -> %s = %s:%u\n", c->alias, c->host, c->port);
+              if (read_line("  Address (IP, [IPv6] or hostname, optional :port): ", in, sizeof(in)) != 0 || !in[0]) continue;
+              if (!dt3_contact_set_addr(c, in, 10000)) { printf("  Cannot parse that address.\n"); continue; }
+              char hp[160];
+              dt3_hostport(c->host, c->port, hp, sizeof(hp));
+              if (contacts_save() == MPCP_OK) printf("  -> %s = %s\n", c->alias, hp);
           } else if (b[0] == 'd') {
               char q[128];
               snprintf(q, sizeof(q), "  Delete %s%s?", alias, c->paired ? " (and its pairing)" : "");
@@ -5611,14 +5965,17 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           "  PSK; anything else uses a one-time PSK, typed hidden or read with\n"
           "  --psk-file FILE (first line).\n"
           "\n"
+          "  Addresses: 203.0.113.7, 203.0.113.7:10000, host.example, [2001:db8::7]:10000\n"
+          "\n"
           "Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS\n"
+          "         --no-stun (never ask public STUN servers; UPnP only)\n"
           "         --open-firewall (open the UDP port in ufw/firewalld/iptables)\n");
   }
 
   typedef struct {
       const char *cmd, *path, *to, *from, *out, *psk_file, *profile, *join, *into;
       int         port, timeout, release, del, tail;
-      bool        invite, verify;
+      bool        invite, verify, no_stun;
   } dt3_cli_t;
 
   static int dt3_cli_parse(int argc, char **argv, dt3_cli_t *a)
@@ -5652,6 +6009,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
           if (!strcmp(k, "--invite"))        { a->invite = true; continue; }
           if (!strcmp(k, "--verify"))        { a->verify = true; continue; }
           if (!strcmp(k, "--open-firewall")) { g_cli_open_fw = true; continue; }
+          if (!strcmp(k, "--no-stun"))       { a->no_stun = true; continue; }
           if (k[0] == '-' && k[1]) { fprintf(stderr, "unknown option: %s\n", k); return -1; }
           if (a->path) { fprintf(stderr, "unexpected argument: %s\n", k); return -1; }
           a->path = k;
@@ -5675,6 +6033,7 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       else { fprintf(stderr, "unknown profile: %s\n", p); return -1; }
       mpcp_config_load_default(cfg);
       if (a->port > 0) cfg->port_base = (uint16_t)a->port;
+      if (a->no_stun) cfg->stun = false;
       return 0;
   }
 
@@ -5718,7 +6077,6 @@ return read_key_file(path, pk_out, crypto_sign_PUBLICKEYBYTES);
       if (peer && strcmp(peer, "any") != 0) {
           mpcp_contact_t *c = NULL;
           if (dt3_resolve_peer(peer, &s.peer, &c) != 1) return 1;
-          s.have_peer = true;
           if (c && c->paired && !need_psk) s.contact = c;
           else { need_psk = true; snprintf(label, sizeof(label), "%s", c ? c->alias : peer); s.peer_label = label; }
       } else if (!need_psk) {

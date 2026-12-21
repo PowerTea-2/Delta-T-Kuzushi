@@ -8,10 +8,11 @@ On the wire, every packet looks like the same random noise.
 
 ## Features
 
-- **Direct P2P over one UDP port.** Works on a LAN and across the internet:
+- **Direct P2P over one UDP port, IPv4 and IPv6.** Works on a LAN and across the internet:
+  - over IPv6, which needs no NAT traversal at all (gets past carrier-grade NAT);
   - through a port forward,
   - through automatic UPnP-IGD router mapping,
-  - or through UDP hole punching when both peers are behind NAT.
+  - or through UDP hole punching when both peers are behind NAT or a firewall.
 - **Contacts and pairing.**
   - Pair once with a short one-time code.
   - After that, the two devices know each other's Ed25519 identity and share a 256-bit pair secret.
@@ -129,16 +130,27 @@ If both of you are behind NAT without UPnP, the inviter also gives the joiner's 
 ./delta-t send big.iso --to 203.0.113.7 --psk-file psk.txt
 ```
 
-The receiver prints its addresses:
-- **LAN**: use this one on the same network.
-- **UPnP**: the router forwarded the port automatically.
-- **STUN**: the public internet address.
+Addresses can be written `203.0.113.7`, `203.0.113.7:10000`, `host.example`, `2001:db8::7` or `[2001:db8::7]:10000`. A name with several addresses (IPv6 and IPv4) is tried on all of them at once; the first that answers is used.
+
+### Finding your address
+
+No website needed. When it starts, Delta-T prints every address the other person could use:
+- **LAN**: for the same network.
+- **INTERNET (IPv6)**: your machine's own global IPv6 address. There is no NAT, so it works even behind carrier-grade NAT (mobile, some ISPs).
+- **INTERNET (UPnP)**: your router's public IPv4 address, with the port forwarded automatically. Only your router is asked.
+- **INTERNET (STUN)**: your public IPv4 address as seen by a public STUN server (Google, Cloudflare).
+  - They see only your IP and port, the same as a "what is my IP" website.
+  - They never see your peer or your files.
+  - Turn it off with `stun = off`, `--no-stun` or the `stealth` profile. UPnP still works.
+
+Send the right address to the other person yourself (in person, Signal). Paired contacts store it once.
 
 ### 3. Server mode
 
 `./delta-t serve`, or menu → *Server mode*, runs an always-on endpoint for your paired contacts.
 
 - **Who may connect.** The server needs the contact's identity *and* the address you stored for them. The contact needs your address. A packet from any other address is dropped before any key is tried, and the attempt is logged.
+  - For IPv6 contacts the check is on their /64 network, because IPv6 hosts rotate the last part of their address (privacy addresses).
 - **A contact sends to you.** The file lands in `~/Delta-T/inbox/<alias>/` as `<name>.quarantine`:
   - mode 000: not readable, not executable;
   - folders stay packed;
@@ -150,7 +162,9 @@ The receiver prints its addresses:
   - When that contact runs `recv --from <server alias>`, it gets the oldest item.
   - The item then moves to `outbox/<alias>/sent/`.
   - An empty outbox answers "nothing queued".
-- **Reachability.** The server must be reachable: a LAN, a port forward or UPnP.
+- **Reachability.** The server must be reachable:
+  - IPv4: a LAN, a port forward or UPnP;
+  - IPv6: allow inbound UDP 10000 to the server in the router's IPv6 firewall. No port forward is needed.
 
 ### 4. Log
 
@@ -177,7 +191,7 @@ delta-t log [--verify] [--tail N]
 delta-t --test | --selftest | --bench
 
 Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
-         --psk-file FILE  --open-firewall
+         --psk-file FILE  --no-stun  --open-firewall
 ```
 
 ### Configuration
@@ -192,6 +206,7 @@ The optional config file is `~/.config/mpcp/mpcp.conf`, one `key = value` per li
 | `slow_mode` | jitter the pacing (stealth) |
 | `ghost_chunks_enabled`, `ghost_chunk_min`, `ghost_chunk_max` | decoy packets per 1000 data packets |
 | `pad_traffic` | Padmé size padding (default on) |
+| `stun` | ask public STUN servers for your IPv4 address (default on; off in `stealth`) |
 | `zstd_level` | compression level |
 | `tripwire`, `canary_log` | interception tripwire and its log file |
 | `auth_mode`, `auth_keydir` | `ed25519` = paired contacts only; identity key directory |
@@ -215,9 +230,9 @@ Other files:
 
 ### Limits
 
-- **Symmetric NAT on both sides.** Common on mobile carriers. A direct path cannot be punched without a third party: use a port forward or UPnP on one side.
+- **Symmetric or carrier-grade NAT on both sides (IPv4).** Common on mobile carriers. A direct IPv4 path cannot be punched without a third party. Use IPv6 if both sides have it, otherwise a port forward or UPnP on one side.
+- **IPv6 router firewalls.** Most home routers block unsolicited inbound IPv6. For one-off transfers, both sides enter each other's address so both punch. For server mode, allow the port in the router.
 - **Changing IP addresses.** Server mode checks the stored address. Store a dynamic-DNS hostname for contacts whose IP changes.
-- **IPv4 only.**
 
 ---
 
