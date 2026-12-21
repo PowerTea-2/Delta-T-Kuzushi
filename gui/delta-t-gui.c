@@ -420,6 +420,7 @@ static void out_handle_line(char *l)
     while (*l == ' ' || *l == '\r') l++;
     l[strcspn(l, "\r")] = '\0';
     if (!*l) return;
+    if (*l == '(' && strstr(l, " **: ")) return; /* a GLib/GTK log line: Details only */
     if (!strncmp(l, "-- ", 3)) { /* a section banner: the phase */
         char *t = l + 3, *e = strstr(t, " -");
         if (e) *e = '\0';
@@ -2440,6 +2441,11 @@ int main(int argc, char **argv)
     g_dt3_gui = true;
     g_dt3_progress_hook = progress_hook;
     g_set_prgname("delta-t-gui");
+#ifdef _WIN32
+    /* No D-Bus session on Windows: without this GLib goes looking for one
+     * (and warns) when the app registers. */
+    g_setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", FALSE);
+#endif
     g_set_application_name("Delta-T");
     out_line = g_string_new(NULL);
     addrs = g_string_new(NULL);

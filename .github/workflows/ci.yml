@@ -73,6 +73,7 @@ jobs:
           $p = Start-Process dist\Delta-T\bin\delta-t-gui.exe -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP\smoke.txt"
           Get-Content "$env:RUNNER_TEMP\smoke.txt"
           if ($p.ExitCode -ne 0) { Write-Error "desktop app exit code $($p.ExitCode)"; exit 1 }
+          if (Select-String -Path "$env:RUNNER_TEMP\smoke.txt" -Pattern '-(WARNING|CRITICAL) \*\*') { Write-Error 'GTK/GLib warnings'; exit 1 }
       - name: Screenshot of the desktop app
         shell: pwsh
         run: |
@@ -84,10 +85,6 @@ jobs:
           [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $img.Save("$env:RUNNER_TEMP\windows-app.png")
           Stop-Process -Id $p.Id -Force
-          $s = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\windows-app.png"))
-          Write-Host "SHOT-BEGIN"
-          for ($i = 0; $i -lt $s.Length; $i += 4000) { Write-Host ("SHOT:" + $s.Substring($i, [Math]::Min(4000, $s.Length - $i))) }
-          Write-Host "SHOT-END"
       - uses: actions/upload-artifact@v4
         with:
           name: Delta-T-windows-x64
