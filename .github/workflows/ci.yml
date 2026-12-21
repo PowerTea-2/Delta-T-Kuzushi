@@ -73,10 +73,25 @@ jobs:
           $p = Start-Process dist\Delta-T\bin\delta-t-gui.exe -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP\smoke.txt"
           Get-Content "$env:RUNNER_TEMP\smoke.txt"
           if ($p.ExitCode -ne 0) { Write-Error "desktop app exit code $($p.ExitCode)"; exit 1 }
+      - name: Screenshot of the desktop app
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $p = Start-Process dist\Delta-T\bin\delta-t-gui.exe -PassThru
+          Start-Sleep -Seconds 6
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $img.Save("$env:RUNNER_TEMP\windows-app.png")
+          Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
         with:
           name: Delta-T-windows-x64
           path: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-screenshot
+          path: ${{ runner.temp }}/windows-app.png
 
   windows-installer:
     runs-on: windows-latest
