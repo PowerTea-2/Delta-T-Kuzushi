@@ -1701,7 +1701,11 @@ static bool dt3_addr_unicast(const dt3_addr_t *a)
 /* "1.2.3.4:5", "[2001:db8::1]:5"; without the port when port is false. */
 static void dt3_addr_str(const dt3_addr_t *a, bool port, char *out, size_t cap)
 {
+#ifdef _WIN32
+    char ip[INET6_ADDRSTRLEN + 16];
+#else
     char ip[INET6_ADDRSTRLEN + IF_NAMESIZE + 2];
+#endif
     if (dt3_addr_is_v4(a)) {
         inet_ntop(AF_INET, &a->sin6_addr.s6_addr[12], ip, sizeof(ip));
         if (port) snprintf(out, cap, "%s:%u", ip, ntohs(a->sin6_port));
@@ -1709,11 +1713,18 @@ static void dt3_addr_str(const dt3_addr_t *a, bool port, char *out, size_t cap)
         return;
     }
     inet_ntop(AF_INET6, &a->sin6_addr, ip, INET6_ADDRSTRLEN);
+#ifdef _WIN32 /* Windows writes link-local scopes as numbers: fe80::1%12 */
+    if (a->sin6_scope_id) {
+        size_t l = strlen(ip);
+        snprintf(ip + l, sizeof(ip) - l, "%%%lu", (unsigned long)a->sin6_scope_id);
+    }
+#else
     char ifn[IF_NAMESIZE];
     if (a->sin6_scope_id && if_indextoname(a->sin6_scope_id, ifn)) {
         size_t l = strlen(ip);
         snprintf(ip + l, sizeof(ip) - l, "%%%s", ifn);
     }
+#endif
     if (port) snprintf(out, cap, "[%s]:%u", ip, ntohs(a->sin6_port));
     else snprintf(out, cap, "%s", ip);
 }
@@ -2912,10 +2923,17 @@ typedef struct {
     bool tty;
 } dt3_progress_t;
 
+/* The desktop app takes every progress update here instead of the line. */
+static void (*g_dt3_progress_hook)(bool sending, uint64_t done, uint64_t total, double secs, bool final);
+
 static void dt3_progress(dt3_progress_t *p, const char *verb, uint64_t done,
                          uint64_t total, bool final)
 {
     uint64_t now = mpcp_now_ns();
+    if (g_dt3_progress_hook) {
+        g_dt3_progress_hook(verb[0] == 'S', done, total, (double)(now - p->start_ns) / 1e9, final);
+        return;
+    }
     if (!final && now - p->last_ns < (p->tty ? 250000000ULL : 5000000000ULL)) return;
     p->last_ns = now;
     double secs = (double)(now - p->start_ns) / 1e9;
@@ -7160,9 +7178,98 @@ static int dt3_pair_exchange(dt3_link_t *L, const uint8_t my_pk[32], uint16_t my
     return MPCP_OK;
 }
 
+/* The network half of pairing: a session on the one-time code in cfg->psk
+ * (wiped here), then the key exchange.  The inviter waits for the other
+ * device (or punches through to peer, if given); the joiner dials peer.
+ * *seen = the other device's address as it was seen. */
+static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *peer, const uint8_t my_pk[32],
+                            dt3_pairing_t *P, dt3_addr_t *seen)
+{
+    memset(P, 0, sizeof(*P));
+    memset(seen, 0, sizeof(*seen));
+    cfg->psk_len = strlen(cfg->psk);
+    if (mpcp_config_check_psk(cfg) != MPCP_OK) {
+        mpcp_perror("pairing code", MPCP_ERR_ENTROPY);
+        sodium_memzero(cfg->psk, sizeof(cfg->psk));
+        return MPCP_ERR_ENTROPY;
+    }
+    dt3_sigsave_t old_sa;
+    dt3_sigint_install(&old_sa);
+    dt3_link_t L;
+    int rc = dt3_link_open(&L, cfg, !inviter, cfg->port_base);
+    sodium_memzero(cfg->psk, sizeof(cfg->psk));
+    cfg->psk_len = 0;
+    if (rc != MPCP_OK) {
+        dt3_sigint_restore(&old_sa);
+        mpcp_perror("pairing", rc);
+        return rc;
+    }
+    dt3_upnp_t upnp;
+    banner("Network");
+    printf("  Local UDP port: %u\n", L.local_port);
+    dt3_print_addresses(&L, &upnp);
+    fw_maybe_open(L.local_port);
+    dt3_link_dial(&L, peer);
+    banner("Connecting");
+    printf(L.peer_known ? "  Connecting (HELLO every 200 ms) - Ctrl-C to stop...\n"
+                        : "  Waiting for the other device - Ctrl-C to stop...\n");
+    fflush(stdout);
+    rc = dt3_handshake(&L, inviter ? 0u : 180u);
+    if (rc == MPCP_OK) rc = dt3_pair_exchange(&L, my_pk, cfg->port_base, P);
+    *seen = L.peer;
+    dt3_link_close(&L);
+    dt3_upnp_unmap(&upnp);
+    fw_cleanup();
+    dt3_sigint_restore(&old_sa);
+    if (rc != MPCP_OK) {
+        if (g_dt3_interrupted) printf("\n  Stopped.\n");
+        else mpcp_perror("pairing", rc);
+        dt3_log(cfg, "PAIR", "-", seen, NULL, NULL, rc, "pairing failed");
+    }
+    return rc;
+}
+
+/* Where the other device will be reached: the address it came from, on
+ * its Delta-T port. */
+static void dt3_pair_default_addr(const dt3_pairing_t *P, const dt3_addr_t *seen, char *out, size_t cap)
+{
+    char ip[96];
+    dt3_addr_str(seen, false, ip, sizeof(ip));
+    dt3_hostport(ip, P->port, out, cap);
+}
+
+/* Save a confirmed pairing as contact alias (replacing one of that name). */
+static int dt3_pair_store(const mpcp_config_t *cfg, const char *alias, const char *addr, const dt3_pairing_t *P,
+                          const dt3_addr_t *seen, bool inviter)
+{
+    mpcp_contact_t nc;
+    memset(&nc, 0, sizeof(nc));
+    if (!contact_alias_ok(alias) || !dt3_contact_set_addr(&nc, addr, P->port)) return MPCP_ERR_PARAM;
+    snprintf(nc.alias, ALIAS_LEN, "%s", alias);
+    memcpy(nc.pk, P->pk, 32);
+    memcpy(nc.secret, P->secret, 32);
+    nc.paired = true;
+    contacts_load();
+    mpcp_contact_t *c = contact_find(alias);
+    if (!c) {
+        if (contact_count >= MAX_CONTACTS) {
+            sodium_memzero(&nc, sizeof(nc));
+            return MPCP_ERR_PARAM;
+        }
+        c = &contacts[contact_count++];
+    }
+    *c = nc;
+    sodium_memzero(&nc, sizeof(nc));
+    int rc = contacts_save();
+    dt3_xfer_t x;
+    memset(&x, 0, sizeof(x));
+    dt3_log(cfg, "PAIR", alias, seen, P->pk, &x, rc, inviter ? "invited" : "joined");
+    return rc;
+}
+
 /* mode: 0 = ask, 1 = show a code (invite), 2 = enter a code (join).
-     addr: the other device (join: required; invite: optional, lets both
-     sides punch through when both are behind NAT without UPnP). */
+ * addr: the other device (join: required; invite: optional, lets both
+ * sides punch through when both are behind NAT without UPnP). */
 static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
 {
     contacts_load();
@@ -7207,50 +7314,19 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         if (read_secret("  Pairing code (hidden): ", cfg->psk, sizeof(cfg->psk)) != 0) return 1;
         char in[256] = { 0 };
         if (addr) snprintf(in, sizeof(in), "%s", addr);
-        else if (read_line("  Other device's address (IP[:port]): ", in, sizeof(in)) != 0) return 1;
+        else if (read_line("  Other device's address (IP[:port]): ", in, sizeof(in)) != 0) {
+            sodium_memzero(cfg->psk, sizeof(cfg->psk));
+            return 1;
+        }
         mpcp_contact_t *c = NULL;
-        if (dt3_resolve_peer(in, &peer, &c) != 1) return 1;
+        if (dt3_resolve_peer(in, &peer, &c) != 1) {
+            sodium_memzero(cfg->psk, sizeof(cfg->psk));
+            return 1;
+        }
     }
-    cfg->psk_len = strlen(cfg->psk);
-    if (mpcp_config_check_psk(cfg) != MPCP_OK) {
-        mpcp_perror("pairing code", MPCP_ERR_ENTROPY);
-        sodium_memzero(cfg->psk, sizeof(cfg->psk));
-        return 1;
-    }
-    dt3_sigsave_t old_sa;
-    dt3_sigint_install(&old_sa);
-    dt3_link_t L;
-    int rc = dt3_link_open(&L, cfg, !inviter, cfg->port_base);
-    sodium_memzero(cfg->psk, sizeof(cfg->psk));
-    if (rc != MPCP_OK) {
-        dt3_sigint_restore(&old_sa);
-        return 1;
-    }
-    dt3_upnp_t upnp;
-    banner("Network");
-    printf("  Local UDP port: %u\n", L.local_port);
-    dt3_print_addresses(&L, &upnp);
-    fw_maybe_open(L.local_port);
-    dt3_link_dial(&L, &peer);
-    banner("Connecting");
-    printf(L.peer_known ? "  Connecting (HELLO every 200 ms) - Ctrl-C to stop...\n"
-                        : "  Waiting for the other device - Ctrl-C to stop...\n");
-    fflush(stdout);
-    rc = dt3_handshake(&L, inviter ? 0u : 180u);
     dt3_pairing_t P;
-    memset(&P, 0, sizeof(P));
-    if (rc == MPCP_OK) rc = dt3_pair_exchange(&L, my_pk, cfg->port_base, &P);
-    dt3_addr_t seen = L.peer;
-    dt3_link_close(&L);
-    dt3_upnp_unmap(&upnp);
-    fw_cleanup();
-    dt3_sigint_restore(&old_sa);
-    if (rc != MPCP_OK) {
-        if (g_dt3_interrupted) printf("\n  Stopped.\n");
-        else mpcp_perror("pairing", rc);
-        dt3_log(cfg, "PAIR", "-", &seen, NULL, NULL, rc, "pairing failed");
-        return 1;
-    }
+    dt3_addr_t seen;
+    if (dt3_pair_connect(cfg, inviter, &peer, my_pk, &P, &seen) != MPCP_OK) return 1;
     dt3_id_fp(P.pk, fp);
     banner("Confirm");
     printf("  Other device's identity : %s\n", fp);
@@ -7261,7 +7337,6 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         return 1;
     }
     contacts_load();
-    mpcp_contact_t *c = NULL;
     char alias[ALIAS_LEN] = { 0 };
     for (;;) {
         if (read_line("  Name for this contact (letters, digits, - _ .): ", alias, sizeof(alias)) != 0) {
@@ -7272,45 +7347,34 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
             printf("  Invalid name.\n");
             continue;
         }
-        c = contact_find(alias);
-        if (c && !ask_yn("  That name exists. Replace it?", false)) continue;
-        break;
-    }
-    if (!c) {
-        if (contact_count >= MAX_CONTACTS) {
+        if (contact_find(alias) && !ask_yn("  That name exists. Replace it?", false)) continue;
+        if (!contact_find(alias) && contact_count >= MAX_CONTACTS) {
             printf("  Contact list full.\n");
             sodium_memzero(&P, sizeof(P));
             return 1;
         }
-        c = &contacts[contact_count++];
+        break;
     }
-    memset(c, 0, sizeof(*c));
-    snprintf(c->alias, ALIAS_LEN, "%s", alias);
-    char ip[96], defaddr[128], in[160] = { 0 };
-    dt3_addr_str(&seen, false, ip, sizeof(ip));
-    dt3_hostport(ip, P.port, defaddr, sizeof(defaddr));
+    char defaddr[128], in[160] = { 0 };
+    dt3_pair_default_addr(&P, &seen, defaddr, sizeof(defaddr));
     printf("  Address stored for %s. Server mode only accepts it from this address\n"
            "  (IPv6: from its /64 network); a dynamic-DNS hostname also works if it changes.\n",
            alias);
     char prompt[200];
     snprintf(prompt, sizeof(prompt), "  Address [%s]: ", defaddr);
+    int rc;
     for (;;) {
         read_line(prompt, in, sizeof(in));
-        if (dt3_contact_set_addr(c, in[0] ? in : defaddr, P.port)) break;
+        rc = dt3_pair_store(cfg, alias, in[0] ? in : defaddr, &P, &seen, inviter);
+        if (rc != MPCP_ERR_PARAM) break;
         printf("  Cannot parse that address (IPv6: [2001:db8::1]:10000).\n");
         in[0] = '\0';
     }
-    memcpy(c->pk, P.pk, 32);
-    memcpy(c->secret, P.secret, 32);
-    c->paired = true;
-    rc = contacts_save();
-    dt3_xfer_t x;
-    memset(&x, 0, sizeof(x));
-    dt3_log(cfg, "PAIR", alias, &seen, P.pk, &x, rc, inviter ? "invited" : "joined");
     sodium_memzero(&P, sizeof(P));
-    char hp[160];
-    dt3_hostport(c->host, c->port, hp, sizeof(hp));
-    if (rc == MPCP_OK) printf("  -> paired with %s (%s)\n", c->alias, hp);
+    mpcp_contact_t *c = contact_find(alias);
+    char hp[160] = "-";
+    if (c) dt3_hostport(c->host, c->port, hp, sizeof(hp));
+    if (rc == MPCP_OK) printf("  -> paired with %s (%s)\n", alias, hp);
     return rc == MPCP_OK ? 0 : 1;
 }
 

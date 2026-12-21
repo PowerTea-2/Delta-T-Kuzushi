@@ -36,9 +36,11 @@
 #undef IN
 #undef OUT
 
-#ifndef PATH_MAX
+/* MinGW's PATH_MAX is the old 260-character MAX_PATH; the manifest makes
+ * the program long-path aware, so leave room as on Linux. */
+#include <limits.h>
+#undef PATH_MAX
 #define PATH_MAX 4096
-#endif
 
 /* ---- sockets ---------------------------------------------------------- */
 #define SOCK_NONBLOCK 0x40000
