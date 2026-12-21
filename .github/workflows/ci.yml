@@ -22,3 +22,27 @@ jobs:
         run: timeout 600 ./delta-t --selftest
       - name: Network tests (namespaces, IPv4 + IPv6, firewalls)
         run: sudo timeout 900 bash .github/scripts/netns-test.sh ./delta-t
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-zstd
+      - name: Build (warnings are errors)
+        run: make cli CFLAGS="-O2 -Werror"
+      - name: Unit tests
+        run: ./delta-t.exe --test
+      - name: Loopback self-test
+        run: timeout 600 ./delta-t.exe --selftest

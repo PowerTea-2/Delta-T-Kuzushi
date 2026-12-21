@@ -1,0 +1,30 @@
+// Windows resources: icon, version information, manifest (UTF-8 code page,
+// long paths, per-monitor DPI).  Shared by delta-t.exe and delta-t-gui.exe.
+#include <winver.h>
+
+1 ICON "../icons/delta-t.ico"
+1 24 "delta-t.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 4,0,0,0
+PRODUCTVERSION 4,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "PowerTea-2"
+            VALUE "FileDescription", "Delta-T encrypted peer-to-peer file transfer"
+            VALUE "FileVersion", "4.0"
+            VALUE "ProductName", "Delta-T"
+            VALUE "ProductVersion", "4.0"
+            VALUE "LegalCopyright", "PowerTea-2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

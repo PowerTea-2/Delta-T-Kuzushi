@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Delta-T
+GenericName=Encrypted File Transfer
+Comment=Send files and folders straight to another device, end-to-end encrypted
+Exec=delta-t-gui %F
+Icon=delta-t
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=send;receive;file;transfer;p2p;encrypted;share;
+StartupNotify=true
+StartupWMClass=delta-t-gui
+MimeType=application/octet-stream;inode/directory;
+Actions=Terminal;
+
+[Desktop Action Terminal]
+Name=Open in a terminal (menu)
+Exec=delta-t
+Terminal=true

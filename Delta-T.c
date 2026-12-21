@@ -22,6 +22,24 @@
 // Around it: contacts and pairing, server mode (paired contacts only, files
 // quarantined until released), a hash-chained transaction log, folders as
 // safely unpacked archives, a menu with a file picker, and a command line.
+#ifdef _WIN32
+#define _FILE_OFFSET_BITS 64
+#define __USE_MINGW_ANSI_STDIO 1
+#include "dt-win32.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sodium.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <sys/time.h>
+#include <time.h>
+#include <zstd.h>
+#else
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -64,6 +82,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <zstd.h>
+#define dt3_sock_close(s) close(s)
+#define dt3_is_reparse(p) false /* lstat already sees links */
+#endif
 static bool g_ui_colour = false;
 static bool g_noninteractive = false; /* CLI mode: never prompt */
 static bool g_cli_open_fw = false;    /* CLI --open-firewall       */
@@ -107,6 +128,12 @@ static void ui_colour_init(void)
     const char *term = getenv("TERM");
     const char *no_col = getenv("NO_COLOR");
     const char *ui_no = getenv("UI_NO_COLOUR");
+#ifdef _WIN32
+    DWORD mode = 0;
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool vt = GetConsoleMode(h, &mode) && SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    if (!term && vt) term = "vt100";
+#endif
     g_ui_colour = isatty(STDOUT_FILENO) && no_col == NULL && ui_no == NULL &&
                   term != NULL && strcmp(term, "dumb") != 0;
 }
@@ -315,7 +342,7 @@ static int upnp_http_get(const char *host, uint16_t port,
     int rc = connect(s, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     if (rc < 0) {
-        close(s);
+        dt3_sock_close(s);
         return -1;
     }
     char req[1024];
@@ -323,11 +350,11 @@ static int upnp_http_get(const char *host, uint16_t port,
                            "GET %s HTTP/1.0\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
                            path, host, port);
     if (req_len < 0 || (size_t)req_len >= sizeof(req)) {
-        close(s);
+        dt3_sock_close(s);
         return -1;
     }
     if (send(s, req, strlen(req), 0) < 0) {
-        close(s);
+        dt3_sock_close(s);
         return -1;
     }
     size_t got = 0;
@@ -335,7 +362,7 @@ static int upnp_http_get(const char *host, uint16_t port,
     while (got < resp_cap - 1 &&
            (r = recv(s, resp_buf + got, resp_cap - 1 - got, 0)) > 0)
         got += (size_t)r;
-    close(s);
+    dt3_sock_close(s);
     resp_buf[got] = '\0';
     return (int)got;
 }
@@ -365,7 +392,7 @@ static int upnp_soap_post(const char *host, uint16_t port,
     int rc = connect(s, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     if (rc < 0) {
-        close(s);
+        dt3_sock_close(s);
         return -1;
     }
     char req[2048];
@@ -380,7 +407,7 @@ static int upnp_soap_post(const char *host, uint16_t port,
                            ctrl_url, host, port, soap_action, strlen(soap_body), soap_body);
     if (req_len < 0 || (size_t)req_len >= sizeof(req) ||
         send(s, req, (size_t)req_len, 0) < 0) {
-        close(s);
+        dt3_sock_close(s);
         return -1;
     }
     size_t got = 0;
@@ -388,7 +415,7 @@ static int upnp_soap_post(const char *host, uint16_t port,
     while (got < resp_cap - 1 &&
            (r = recv(s, resp_buf + got, resp_cap - 1 - got, 0)) > 0)
         got += (size_t)r;
-    close(s);
+    dt3_sock_close(s);
     resp_buf[got] = '\0';
     return (int)got;
 }
@@ -915,13 +942,18 @@ static int key_path(const char *keydir, const char *filename,
     return MPCP_OK;
 }
 
+static size_t dt3_path_root(const char *p);
+
 static int mkdir_p(const char *path)
 {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", path);
-    size_t len = strlen(tmp);
-    if (len && tmp[len - 1] == '/') tmp[len - 1] = '\0';
-    for (char *p = tmp + 1; *p; p++) {
+#ifdef _WIN32
+    dt_slashes(tmp);
+#endif
+    size_t len = strlen(tmp), root = dt3_path_root(tmp);
+    if (len > root && tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    for (char *p = tmp + (root > 1 ? root : 1); *p; p++) {
         if (*p == '/') {
             *p = '\0';
             if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return MPCP_ERR_IO;
@@ -1030,6 +1062,12 @@ static int read_line(const char *prompt, char *buf, size_t size);
  * --------------------------------------------------------------------- */
 static bool dt3_which(const char *name, char *out, size_t cap)
 {
+#ifdef _WIN32
+    (void)name;
+    (void)out;
+    (void)cap;
+    return false; /* nothing here needs a helper program on Windows */
+#else
     const char *path = getenv("PATH");
     if (!path || !*path) path = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin";
     while (*path) {
@@ -1043,6 +1081,7 @@ static bool dt3_which(const char *name, char *out, size_t cap)
         path = e + 1;
     }
     return false;
+#endif
 }
 
 /* Run argv[0] (looked up on PATH).  stdout goes to out (if given), stderr
@@ -1050,6 +1089,12 @@ static bool dt3_which(const char *name, char *out, size_t cap)
  * be started. */
 static int dt3_spawn(const char *const argv[], char *out, size_t cap)
 {
+#ifdef _WIN32
+    (void)argv;
+    (void)out;
+    (void)cap;
+    return -1;
+#else
     char exe[1024];
     if (!dt3_which(argv[0], exe, sizeof(exe))) return -1;
     int pfd[2] = { -1, -1 };
@@ -1091,17 +1136,22 @@ static int dt3_spawn(const char *const argv[], char *out, size_t cap)
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
 }
 
 /* As dt3_spawn, through sudo unless already root. */
 static int dt3_spawn_root(const char *const argv[])
 {
+#ifdef _WIN32
+    return dt3_spawn(argv, NULL, 0);
+#else
     if (geteuid() == 0) return dt3_spawn(argv, NULL, 0);
     const char *v[16] = { "sudo" };
     size_t n = 1;
     for (size_t i = 0; argv[i] && n < 15; i++) v[n++] = argv[i];
     v[n] = NULL;
     return dt3_spawn(v, NULL, 0);
+#endif
 }
 
 /* ---------------------------------------------------------------------
@@ -1265,9 +1315,11 @@ static void contacts_load(void)
     contacts_path(path, sizeof(path));
     FILE *f = fopen(path, "r");
     if (!f) return;
+#ifndef _WIN32 /* Windows: the profile folder's access list keeps it private */
     struct stat st;
     if (fstat(fileno(f), &st) == 0 && (st.st_mode & 077))
         (void)fchmod(fileno(f), 0600); /* holds pair secrets */
+#endif
     char line[512];
     while (fgets(line, sizeof(line), f) && contact_count < MAX_CONTACTS) {
         if (line[0] == '#' || line[0] == '\n') continue;
@@ -1359,6 +1411,17 @@ static int read_secret(const char *prompt, char *buf, size_t size)
 {
     printf("%s", prompt);
     fflush(stdout);
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD old = 0;
+    bool tty = GetConsoleMode(h, &old) != 0;
+    if (tty) SetConsoleMode(h, old & ~(DWORD)ENABLE_ECHO_INPUT);
+    char *r = read_input(buf, size);
+    if (tty) {
+        SetConsoleMode(h, old);
+        printf("\n");
+    }
+#else
     struct termios old, quiet;
     bool tty = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &old) == 0;
     if (tty) {
@@ -1371,6 +1434,7 @@ static int read_secret(const char *prompt, char *buf, size_t size)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
         printf("\n");
     }
+#endif
     return r ? 0 : -1;
 }
 
@@ -1420,6 +1484,18 @@ static void banner(const char *title)
     }
 }
 
+/* Length of the root that starts an absolute path: "/" or, on Windows,
+ * "C:/".  0 for a relative path. */
+static size_t dt3_path_root(const char *p)
+{
+#ifdef _WIN32
+    if (isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')) return 3;
+#endif
+    return p[0] == '/' ? 1 : 0;
+}
+
+/* "~/x" -> "$HOME/x".  On Windows '\\' also becomes '/': paths inside
+ * Delta-T always use '/', which Windows accepts too. */
 static char *expand_tilde(const char *path, char *buf, size_t bufsz)
 {
     if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
@@ -1432,6 +1508,9 @@ static char *expand_tilde(const char *path, char *buf, size_t bufsz)
     } else {
         snprintf(buf, bufsz, "%s", path);
     }
+#ifdef _WIN32
+    dt_slashes(buf);
+#endif
     return buf;
 }
 
@@ -1489,11 +1568,13 @@ enum { DT3_FIN_OK = 1,
 
 static volatile sig_atomic_t g_dt3_interrupted = 0;
 
+#ifndef _WIN32
 static void dt3_on_sigint(int sig)
 {
     (void)sig;
     g_dt3_interrupted = 1;
 }
+#endif
 
 static inline void dt3_put16(uint8_t *p, uint16_t v)
 {
@@ -1568,7 +1649,7 @@ static bool dt3_have_v6(void)
     if (have < 0) {
         int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         have = fd >= 0;
-        if (fd >= 0) close(fd);
+        if (fd >= 0) dt3_sock_close(fd);
     }
     return have == 1;
 }
@@ -1843,7 +1924,7 @@ static void dt3_trip(dt3_link_t *L, const char *what)
 
 static void dt3_link_close(dt3_link_t *L)
 {
-    if (L->fd >= 0) close(L->fd);
+    if (L->fd >= 0) dt3_sock_close(L->fd);
     L->fd = -1;
     if (L->sec) {
         sodium_free(L->sec);
@@ -1895,9 +1976,13 @@ static int dt3_link_socket(dt3_link_t *L, const mpcp_config_t *cfg,
     }
     L->fd = fd;
     int bufsz = 8 * 1024 * 1024;
+#ifdef SO_RCVBUFFORCE
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &bufsz, sizeof(bufsz)) != 0)
+#endif
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+#ifdef SO_SNDBUFFORCE
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &bufsz, sizeof(bufsz)) != 0)
+#endif
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
 #ifdef IP_MTU_DISCOVER
     int pmtu = IP_PMTUDISC_DONT; /* 1280 B datagrams: never rely on PMTU */
@@ -2534,14 +2619,14 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
         "MX: 2\r\n"
         "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     if (sendto(sock, msearch, strlen(msearch), 0, (struct sockaddr *)&mc, sizeof(mc)) < 0) {
-        close(sock);
+        dt3_sock_close(sock);
         return -1;
     }
     char resp[4096];
     ssize_t n = -1;
     struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
     if (poll(&p, 1, 2500) > 0) n = recv(sock, resp, sizeof(resp) - 1, 0);
-    close(sock);
+    dt3_sock_close(sock);
     if (n <= 0) return -1;
     resp[n] = '\0';
     char *loc = strcasestr(resp, "\nLOCATION:");
@@ -2595,13 +2680,13 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
         r.sin_port = htons(u->port);
         if (s2 < 0 || inet_pton(AF_INET, u->host, &r.sin_addr) != 1 ||
             connect(s2, (struct sockaddr *)&r, sizeof(r)) != 0) {
-            if (s2 >= 0) close(s2);
+            if (s2 >= 0) dt3_sock_close(s2);
             return -1;
         }
         struct sockaddr_in me;
         socklen_t ml = sizeof(me);
         getsockname(s2, (struct sockaddr *)&me, &ml);
-        close(s2);
+        dt3_sock_close(s2);
         inet_ntop(AF_INET, &me.sin_addr, lan_ip, sizeof(lan_ip));
     }
     char args[768], soap_resp[4096];
@@ -2643,7 +2728,85 @@ static void dt3_upnp_unmap(dt3_upnp_t *u)
     u->mapped = false;
 }
 
-/* Print every address the peer could use to reach this socket. */
+#ifdef _WIN32
+/* This host's addresses of one family on interfaces that are up: IPv4
+ * without loopback and link-local, IPv6 global and unique-local ones that
+ * are in use (not deprecated or tentative).  Returns true if a global
+ * (internet) IPv6 address was printed. */
+static bool dt3_print_family(int fam, uint16_t port)
+{
+    ULONG len = 16384;
+    IP_ADAPTER_ADDRESSES *aa = NULL;
+    ULONG r = ERROR_BUFFER_OVERFLOW;
+    for (int tries = 0; tries < 3 && r == ERROR_BUFFER_OVERFLOW; tries++) {
+        free(aa);
+        if (!(aa = malloc(len))) return false;
+        r = GetAdaptersAddresses((ULONG)fam, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                 NULL, aa, &len);
+    }
+    bool global = false;
+    for (IP_ADAPTER_ADDRESSES *a = r == NO_ERROR ? aa : NULL; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        char ifn[128];
+        if (!WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, ifn, sizeof(ifn), NULL, NULL))
+            snprintf(ifn, sizeof(ifn), "%s", a->AdapterName);
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            const struct sockaddr *sa = u->Address.lpSockaddr;
+            if (!sa || sa->sa_family != fam || u->DadState != IpDadStatePreferred) continue;
+            char str[96];
+            if (fam == AF_INET) {
+                const struct sockaddr_in *v4 = (const struct sockaddr_in *)sa;
+                uint32_t ip = ntohl(v4->sin_addr.s_addr);
+                if ((ip >> 24) == 127 || (ip >> 16) == 0xA9FE) continue;
+                inet_ntop(AF_INET, &v4->sin_addr, str, sizeof(str));
+                printf("    LAN       %s:%u  (%s)\n", str, port, ifn);
+                continue;
+            }
+            dt3_addr_t v6;
+            memset(&v6, 0, sizeof(v6));
+            v6.sin6_family = AF_INET6;
+            v6.sin6_port = htons(port);
+            v6.sin6_addr = ((const struct sockaddr_in6 *)sa)->sin6_addr;
+            const uint8_t *b = v6.sin6_addr.s6_addr;
+            bool ula = (b[0] & 0xFEu) == 0xFCu;
+            if (!ula && (b[0] & 0xE0u) != 0x20u) continue; /* link-local, loopback, mapped */
+            dt3_addr_str(&v6, true, str, sizeof(str));
+            if (ula) printf("    LAN       %s  (%s, IPv6)\n", str, ifn);
+            else printf("    INTERNET  %s  (%s, IPv6 - no NAT)\n", str, ifn);
+            global |= !ula;
+        }
+    }
+    free(aa);
+    return global;
+}
+
+static void dt3_print_v4(uint16_t port)
+{
+    (void)dt3_print_family(AF_INET, port);
+}
+
+static bool dt3_print_v6(uint16_t port)
+{
+    return dt3_print_family(AF_INET6, port);
+}
+#else
+/* This host's IPv4 addresses, without loopback and link-local ones. */
+static void dt3_print_v4(uint16_t port)
+{
+    struct ifaddrs *ifap, *ifa;
+    if (getifaddrs(&ifap) != 0) return;
+    for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip = ntohl(sa->sin_addr.s_addr);
+        if ((ip >> 24) == 127 || (ip >> 16) == 0xA9FE) continue;
+        char s[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &sa->sin_addr, s, sizeof(s));
+        printf("    LAN       %s:%u  (%s)\n", s, port, ifa->ifa_name);
+    }
+    freeifaddrs(ifap);
+}
+
 /* This host's IPv6 addresses (/proc/net/if_inet6): global and unique-local,
  * without temporary (privacy), deprecated, tentative or failed ones. */
 static bool dt3_print_v6(uint16_t port)
@@ -2675,6 +2838,7 @@ static bool dt3_print_v6(uint16_t port)
     fclose(f);
     return global;
 }
+#endif
 
 /* RFC 1918 or carrier-grade NAT (RFC 6598) IPv4 address: not reachable
  * from the internet. */
@@ -2690,19 +2854,7 @@ static bool dt3_ipv4_private(const char *s)
 static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
 {
     printf("  Your addresses (give the right one to your peer):\n");
-    struct ifaddrs *ifap, *ifa;
-    if (getifaddrs(&ifap) == 0) {
-        for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-            struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
-            uint32_t ip = ntohl(sa->sin_addr.s_addr);
-            if ((ip >> 24) == 127 || (ip >> 16) == 0xA9FE) continue;
-            char s[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &sa->sin_addr, s, sizeof(s));
-            printf("    LAN       %s:%u  (%s)\n", s, L->local_port, ifa->ifa_name);
-        }
-        freeifaddrs(ifap);
-    }
+    dt3_print_v4(L->local_port);
     if (L->fam == AF_INET6 && dt3_print_v6(L->local_port))
         printf("    (IPv6 needs no port forward. If a router firewall blocks it, both enter\n"
                "     each other's address, or allow UDP %u to this host in the router.)\n",
@@ -2919,7 +3071,7 @@ static int dt3_tar_walk(dt3_in_t *in, const char *abs, const char *rel, int dept
         int lr = snprintf(r, sizeof(r), "%s/%s", rel, names[i]);
         struct stat st;
         if (rc != MPCP_OK || la >= (int)sizeof(a) || lr >= (int)sizeof(r) - 2 ||
-            lstat(a, &st) != 0) {
+            lstat(a, &st) != 0 || dt3_is_reparse(a)) {
             in->skipped++;
         } else if (S_ISDIR(st.st_mode)) {
             rc = dt3_tar_add(in, r, NULL, true, 0, (uint64_t)st.st_mtime);
@@ -2955,8 +3107,11 @@ static int dt3_in_open(dt3_in_t *in, const char *path, char *name, size_t name_c
     in->fd = in->cur_fd = -1;
     char clean[4096];
     snprintf(clean, sizeof(clean), "%s", path);
+#ifdef _WIN32
+    dt_slashes(clean);
+#endif
     size_t cl = strlen(clean);
-    while (cl > 1 && clean[cl - 1] == '/') clean[--cl] = '\0';
+    while (cl > dt3_path_root(clean) + 1 && clean[cl - 1] == '/') clean[--cl] = '\0';
     const char *base = strrchr(clean, '/');
     base = base ? base + 1 : clean;
     struct stat st;
@@ -3199,34 +3354,131 @@ static bool dt3_safe_rel(const char *rel)
         if ((l == 1 && p[0] == '.') || (l == 2 && p[0] == '.' && p[1] == '.')) return false;
         for (size_t i = 0; i < l; i++)
             if ((unsigned char)p[i] < 0x20 || p[i] == '\\') return false;
+#ifdef _WIN32
+        if (dt3_win_bad_name(p, l)) return false;
+#endif
         if (!q) break;
         p = q + 1;
     }
     return true;
 }
 
-/* Open (creating) the parent folder of rel below rootfd; *leaf = last part. */
-static int dt3_open_parent(int rootfd, char *rel, char **leaf)
+/* A folder being extracted into.  POSIX holds it open (openat with
+ * O_NOFOLLOW: a link planted mid-extraction cannot redirect writes).
+ * Windows has no openat and holds the path: dest is new, and an archive
+ * can only make plain files and folders, never links, "..", drive or
+ * stream names (dt3_safe_rel), so a joined path cannot leave it. */
+#ifdef _WIN32
+typedef char *dt3_dir_t;
+#define DT3_DIR_NONE NULL
+
+static dt3_dir_t dt3_dir_root(const char *dest)
 {
-    int fd = dup(rootfd);
+    return strdup(dest);
+}
+
+static char *dt3_dir_join(dt3_dir_t d, const char *name)
+{
+    size_t l = strlen(d) + strlen(name) + 2;
+    char *p = malloc(l);
+    if (p) snprintf(p, l, "%s/%s", d, name);
+    return p;
+}
+
+static int dt3_dir_mkdir(dt3_dir_t d, const char *name)
+{
+    char *p = dt3_dir_join(d, name);
+    int r = p ? mkdir(p, 0700) : -1;
+    free(p);
+    return r;
+}
+
+static dt3_dir_t dt3_dir_sub(dt3_dir_t d, const char *name)
+{
+    char *p = dt3_dir_join(d, name);
+    DWORD a = p ? GetFileAttributesA(p) : INVALID_FILE_ATTRIBUTES;
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+static int dt3_dir_create(dt3_dir_t d, const char *name)
+{
+    char *p = dt3_dir_join(d, name);
+    int fd = p ? open(p, O_WRONLY | O_CREAT | O_EXCL | O_BINARY | O_NOINHERIT, 0644) : -1;
+    if (fd >= 0) dt_mark_of_web(p);
+    free(p);
+    return fd;
+}
+
+static dt3_dir_t dt3_dir_dup(dt3_dir_t d)
+{
+    return strdup(d);
+}
+
+static void dt3_dir_close(dt3_dir_t d)
+{
+    free(d);
+}
+#else
+typedef int dt3_dir_t;
+#define DT3_DIR_NONE (-1)
+
+static dt3_dir_t dt3_dir_root(const char *dest)
+{
+    return open(dest, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int dt3_dir_mkdir(dt3_dir_t d, const char *name)
+{
+    return mkdirat(d, name, 0700);
+}
+
+static dt3_dir_t dt3_dir_sub(dt3_dir_t d, const char *name)
+{
+    return openat(d, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int dt3_dir_create(dt3_dir_t d, const char *name)
+{
+    return openat(d, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+}
+
+static dt3_dir_t dt3_dir_dup(dt3_dir_t d)
+{
+    return dup(d);
+}
+
+static void dt3_dir_close(dt3_dir_t d)
+{
+    if (d >= 0) close(d);
+}
+#endif
+
+/* Open (creating) the parent folder of rel below root; *leaf = last part. */
+static dt3_dir_t dt3_open_parent(dt3_dir_t root, char *rel, char **leaf)
+{
+    dt3_dir_t d = dt3_dir_dup(root);
     char *p = rel;
     for (;;) {
+        if (d == DT3_DIR_NONE) return DT3_DIR_NONE;
         while (*p == '/') p++;
         char *q = strchr(p, '/');
         if (!q || q[1] == '\0') {
             if (q) *q = '\0';
             *leaf = p;
-            return fd;
+            return d;
         }
         *q = '\0';
-        if (mkdirat(fd, p, 0700) != 0 && errno != EEXIST) {
-            close(fd);
-            return -1;
+        if (dt3_dir_mkdir(d, p) != 0 && errno != EEXIST) {
+            dt3_dir_close(d);
+            return DT3_DIR_NONE;
         }
-        int nfd = openat(fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        close(fd);
-        if (nfd < 0) return -1;
-        fd = nfd;
+        dt3_dir_t nd = dt3_dir_sub(d, p);
+        dt3_dir_close(d);
+        d = nd;
         p = q + 1;
     }
 }
@@ -3241,8 +3493,8 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
         close(tfd);
         return MPCP_ERR_IO;
     }
-    int root = open(dest, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (root < 0) {
+    dt3_dir_t root = dt3_dir_root(dest);
+    if (root == DT3_DIR_NONE) {
         close(tfd);
         return MPCP_ERR_IO;
     }
@@ -3305,15 +3557,15 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
             char relbuf[4097];
             snprintf(relbuf, sizeof(relbuf), "%s", rel);
             char *leaf = NULL;
-            int pfd = dt3_open_parent(root, relbuf, &leaf);
-            if (pfd < 0) {
+            dt3_dir_t pd = dt3_open_parent(root, relbuf, &leaf);
+            if (pd == DT3_DIR_NONE) {
                 rc = MPCP_ERR_IO;
                 break;
             }
             if (is_dir) {
-                if (*leaf && mkdirat(pfd, leaf, 0700) != 0 && errno != EEXIST) rc = MPCP_ERR_IO;
+                if (*leaf && dt3_dir_mkdir(pd, leaf) != 0 && errno != EEXIST) rc = MPCP_ERR_IO;
             } else {
-                int ofd = openat(pfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+                int ofd = dt3_dir_create(pd, leaf);
                 if (ofd < 0) {
                     bad++;
                     is_file = false;
@@ -3334,15 +3586,15 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
                 }
                 size = dt3_r512(size) - size; /* only the padding is left */
                 if (size && lseek(tfd, (off_t)size, SEEK_CUR) < 0) rc = MPCP_ERR_IO;
-                close(pfd);
+                dt3_dir_close(pd);
                 continue;
             }
-            close(pfd);
+            dt3_dir_close(pd);
         }
         if (lseek(tfd, (off_t)dt3_r512(size), SEEK_CUR) < 0) rc = MPCP_ERR_IO;
     }
     free(buf);
-    close(root);
+    dt3_dir_close(root);
     close(tfd);
     if (refused) *refused = bad;
     return rc == MPCP_OK ? files : rc;
@@ -4006,6 +4258,9 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         T.tokens += (double)(now - T.token_ns) / 1e9 * pps;
         T.token_ns = now;
         double burst = cfg->slow_mode ? 1.0 : 16.0;
+#ifdef _WIN32
+        if (!cfg->slow_mode && pps * 0.002 > burst) burst = pps * 0.002; /* waits are whole milliseconds */
+#endif
         if (T.tokens > burst) T.tokens = burst;
 
         bool want = false;
@@ -4204,6 +4459,15 @@ static void dt3_sanitize_name(const uint8_t *in, size_t n, char *out, size_t cap
     }
     out[j] = '\0';
     while (out[0] == '.') memmove(out, out + 1, strlen(out));
+#ifdef _WIN32
+    for (char *c = out; *c; c++)
+        if (strchr("<>:\"|?*", *c)) *c = '_';
+    for (size_t l = strlen(out); l > 0 && (out[l - 1] == '.' || out[l - 1] == ' '); l--) out[l - 1] = '\0';
+    if (out[0] && dt3_win_bad_name(out, strlen(out)) && strlen(out) + 2 <= cap) {
+        memmove(out + 1, out, strlen(out) + 1);
+        out[0] = '_'; /* CON, NUL, COM1 ... are devices, not files */
+    }
+#endif
     if (out[0] == '\0') snprintf(out, cap, "received.bin");
 }
 
@@ -4473,6 +4737,9 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     if (fin_status == DT3_FIN_OK) {
                         unlink(marker); /* complete: never resumed */
                         /* locked before the sender is told the file arrived */
+#ifdef _WIN32
+                        dt_mark_of_web(path); /* from another computer: Windows warns before running it */
+#endif
                         if (o->quarantine && fchmod(fd, 0) != 0) fin_status = DT3_FIN_IO;
                     }
                     memcpy(info->hash, got_hash, 32);
@@ -4557,6 +4824,32 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
  * --------------------------------------------------------------------- */
 /* Ctrl-C, kill and a closed terminal all end the session the same orderly
  * way, so keys are wiped and UPnP / firewall openings are undone. */
+#ifdef _WIN32
+typedef int dt3_sigsave_t;
+
+static BOOL WINAPI dt3_on_console(DWORD ev)
+{
+    g_dt3_interrupted = 1;
+    /* closing the window ends the process when this returns: give the
+     * session a moment to wipe keys and remove the UPnP mapping */
+    if (ev == CTRL_CLOSE_EVENT || ev == CTRL_LOGOFF_EVENT || ev == CTRL_SHUTDOWN_EVENT) Sleep(3000);
+    return TRUE;
+}
+
+static void dt3_sigint_install(dt3_sigsave_t *old)
+{
+    *old = 0;
+    g_dt3_interrupted = 0;
+    SetConsoleCtrlHandler(dt3_on_console, TRUE);
+}
+
+static void dt3_sigint_restore(const dt3_sigsave_t *old)
+{
+    (void)old;
+    SetConsoleCtrlHandler(dt3_on_console, FALSE);
+}
+#else
+typedef struct sigaction dt3_sigsave_t;
 static struct sigaction g_dt3_old_term, g_dt3_old_hup;
 
 static void dt3_sigint_install(struct sigaction *old)
@@ -4577,6 +4870,7 @@ static void dt3_sigint_restore(const struct sigaction *old)
     sigaction(SIGTERM, &g_dt3_old_term, NULL);
     sigaction(SIGHUP, &g_dt3_old_hup, NULL);
 }
+#endif
 
 /* Short human-checkable fingerprint of an identity key: "1a2b 3c4d 5e6f 7a8b". */
 static void dt3_id_fp(const uint8_t pk[32], char out[20])
@@ -4681,7 +4975,9 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
              rc == MPCP_OK ? "" : mpcp_strerror((mpcp_err_t)rc), nt);
     char ch[33];
     dt3_log_chain(prev, line, ch);
-    dprintf(fd, "%s chain=%s\n", line, ch);
+    char rec[1500];
+    int rl = snprintf(rec, sizeof(rec), "%s chain=%s\n", line, ch);
+    if (rl > 0 && (size_t)rl < sizeof(rec)) (void)dt3_write_all(fd, (const uint8_t *)rec, (size_t)rl);
     (void)fsync(fd);
     (void)flock(fd, LOCK_UN);
     close(fd);
@@ -4741,7 +5037,8 @@ static bool g_lb_v6 = false; /* self-test: loop back over ::1 */
 
 static void dt3_lo_addr(dt3_addr_t *a, uint16_t port, bool v6)
 {
-    struct in_addr lo = { htonl(INADDR_LOOPBACK) };
+    struct in_addr lo;
+    lo.s_addr = htonl(INADDR_LOOPBACK);
     dt3_addr_v4(a, lo, htons(port));
     if (v6) {
         memset(&a->sin6_addr, 0, 16);
@@ -5021,8 +5318,10 @@ static int dt3_make_tree(const char *root)
     mkdir(p, 0755);
     snprintf(p, sizeof(p), "%s/sub/deeper/this-file-name-is-deliberately-much-longer-than-one-hundred-characters-to-need-a-gnu-long-name-record.dat", root);
     dt3_make_file(p, 1234, false);
+#ifndef _WIN32 /* Windows: making links needs admin rights or developer mode */
     snprintf(p, sizeof(p), "%s/link", root);
     if (symlink("/etc/passwd", p) != 0) return -1;
+#endif
     return 0;
 }
 
@@ -5103,7 +5402,7 @@ static int run_selftest(void)
         l6.sin6_family = AF_INET6;
         l6.sin6_addr = in6addr_loopback;
         bool v6 = t >= 0 && bind(t, (struct sockaddr *)&l6, sizeof(l6)) == 0;
-        if (t >= 0) close(t);
+        if (t >= 0) dt3_sock_close(t);
         if (!v6) {
             printf("  [SKIP] IPv6 loopback (no IPv6 on this machine)\n");
         } else {
@@ -5343,7 +5642,12 @@ static void ut_tar(void)
     dt3_in_t IN;
     char name[256];
     bool ok = dt3_make_tree(tree) == 0 && dt3_in_open(&IN, tree, name, sizeof(name)) == MPCP_OK;
-    UT("tar: folder indexed, symlink skipped", ok && IN.tar && IN.skipped == 1 && !strcmp(name, "tree.tar"));
+#ifdef _WIN32
+    const uint32_t links = 0;
+#else
+    const uint32_t links = 1;
+#endif
+    UT("tar: folder indexed, symlink skipped", ok && IN.tar && IN.skipped == links && !strcmp(name, "tree.tar"));
     /* read the archive in odd-sized pieces, as resume/compression would */
     int fd = ok ? open(tarp, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
     uint64_t off = 0;
@@ -5430,8 +5734,10 @@ static void ut_log(void)
     long bad = 0;
     long n = dt3_log_verify(c.log_file, &bad);
     UT("log: 3 entries, chain intact", n == 3 && bad == 0);
+#ifndef _WIN32
     struct stat st;
     UT("log: file is private (0600)", stat(c.log_file, &st) == 0 && (st.st_mode & 0777) == 0600);
+#endif
     FILE *f = fopen(c.log_file, "r+");
     char line[2048];
     long pos = 0;
@@ -5578,7 +5884,7 @@ static void ut_link(void)
     uint8_t zero[32] = { 0 };
     UT("tripwire: forged-packet flood aborts session", tr == MPCP_ERR_TRIPWIRE && R.tripped);
     UT("tripwire: session keys wiped", memcmp(R.sec->sess_rx, zero, 32) == 0 && !R.have_keys);
-    close(spy);
+    dt3_sock_close(spy);
     dt3_link_close(&S);
     dt3_link_close(&R);
 
@@ -5613,7 +5919,7 @@ static void ut_link(void)
     (void)dt3_rx(&D, 500000000ULL, &pk);
     UT("dial: every address tried, the answering one adopted",
        tried_first && D.have_keys && D.confirmed && ntohs(D.peer.sin6_port) == E.local_port);
-    close(dead);
+    dt3_sock_close(dead);
     dt3_link_close(&D);
     dt3_link_close(&E);
 }
@@ -5736,8 +6042,10 @@ static void ut_config(void)
               mpcp_config_set_in(conf, "profile", "lan") == MPCP_OK;
     UT("config: set replaces, removes, appends; comments kept",
        ok && ut_file_is(conf, "# mine\nport_base = 12345\ntripwire = true\nprofile = lan\n"));
+#ifndef _WIN32
     struct stat st;
     UT("config: written private (0600)", stat(conf, &st) == 0 && (st.st_mode & 0777) == 0600);
+#endif
     UT("config: rejects a value with a newline", mpcp_config_set_in(conf, "x", "a\nb") == MPCP_ERR_PARAM);
 
     mpcp_config_t c;
@@ -5940,13 +6248,24 @@ static void ui_size(uint64_t bytes, char *out, size_t cap)
 
 static void ui_term_size(int *rows, int *cols)
 {
-    struct winsize ws;
     *rows = 24;
     *cols = 80;
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &bi)) {
+        int r = bi.srWindow.Bottom - bi.srWindow.Top + 1, c = bi.srWindow.Right - bi.srWindow.Left + 1;
+        if (r >= 10 && c >= 40) {
+            *rows = r;
+            *cols = c;
+        }
+    }
+#else
+    struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 10 && ws.ws_col >= 40) {
         *rows = ws.ws_row;
         *cols = ws.ws_col;
     }
+#endif
 }
 
 /* A pasted or dragged-in path: 'quoted', "quoted", back\ slashed, or a
@@ -5961,14 +6280,19 @@ static char *ui_unquote(char *s)
     }
     bool uri = !strncmp(s, "file://", 7);
     if (uri) s += 7;
+#ifdef _WIN32
+    if (uri && s[0] == '/' && dt3_path_root(s + 1) == 3) s++; /* file:///C:/x */
+#endif
     char *w = s;
     for (const char *r = s; *r; r++) {
         if (uri && r[0] == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
             char hx[3] = { r[1], r[2], 0 };
             *w++ = (char)strtol(hx, NULL, 16);
             r += 2;
+#ifndef _WIN32 /* on Windows '\\' separates folders */
         } else if (!uri && r[0] == '\\' && r[1]) {
             *w++ = *++r;
+#endif
         } else {
             *w++ = *r;
         }
@@ -6002,6 +6326,55 @@ typedef enum { PICK_FILE,
                PICK_ANY } ui_pick_t;
 
 /* Returns 1 = picked, 0 = cancelled, -2 = no picker window could be shown. */
+#ifdef _WIN32
+/* The standard Windows Open dialog (IFileOpenDialog). */
+static int ui_pick_window(ui_pick_t mode, const char *title, const char *start, char *out, size_t cap)
+{
+    if (!isatty(STDIN_FILENO)) return -2; /* scripted: never pop up windows */
+    HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *dlg = NULL;
+    int rc = -2;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog,
+                                   (void **)&dlg))) {
+        DWORD opts = 0;
+        IFileOpenDialog_GetOptions(dlg, &opts);
+        opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST;
+        if (mode == PICK_DIR) opts |= FOS_PICKFOLDERS;
+        IFileOpenDialog_SetOptions(dlg, opts);
+        wchar_t w[PATH_MAX];
+        if (MultiByteToWideChar(CP_UTF8, 0, title, -1, w, PATH_MAX)) IFileOpenDialog_SetTitle(dlg, w);
+        char st[PATH_MAX];
+        snprintf(st, sizeof(st), "%s", start);
+        for (char *c = st; *c; c++)
+            if (*c == '/') *c = '\\';
+        IShellItem *folder = NULL;
+        if (MultiByteToWideChar(CP_UTF8, 0, st, -1, w, PATH_MAX) &&
+            SUCCEEDED(SHCreateItemFromParsingName(w, NULL, &IID_IShellItem, (void **)&folder))) {
+            IFileOpenDialog_SetFolder(dlg, folder);
+            IShellItem_Release(folder);
+        }
+        printf("  Opening the file picker window...\n");
+        fflush(stdout);
+        HRESULT hr = IFileOpenDialog_Show(dlg, GetConsoleWindow());
+        IShellItem *item = NULL;
+        rc = 0; /* closed or cancelled */
+        if (SUCCEEDED(hr) && SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item))) {
+            PWSTR path = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
+                if (WideCharToMultiByte(CP_UTF8, 0, path, -1, out, (int)cap, NULL, NULL)) {
+                    dt_slashes(out);
+                    rc = 1;
+                }
+                CoTaskMemFree(path);
+            }
+            IShellItem_Release(item);
+        }
+        IFileOpenDialog_Release(dlg);
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return rc;
+}
+#else
 static int ui_pick_window(ui_pick_t mode, const char *title, const char *start, char *out, size_t cap)
 {
     const char *x = getenv("DISPLAY"), *w = getenv("WAYLAND_DISPLAY");
@@ -6047,6 +6420,7 @@ static int ui_pick_window(ui_pick_t mode, const char *title, const char *start, 
     }
     return -2;
 }
+#endif
 
 typedef struct {
     char *name;
@@ -6081,7 +6455,14 @@ static ui_ent_t *ui_list_dir(const char *dir, bool hidden, size_t *count)
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (de->d_name[0] == '.' && !hidden) continue;
         struct stat st;
+#ifdef _WIN32
+        char full[PATH_MAX];
+        if ((size_t)snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >= sizeof(full) ||
+            stat(full, &st) != 0)
+            continue;
+#else
         if (fstatat(dirfd(d), de->d_name, &st, 0) != 0) continue;
+#endif
         if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
         if (n == cap) {
             size_t nc = cap ? cap * 2 : 64;
@@ -6103,7 +6484,8 @@ static ui_ent_t *ui_list_dir(const char *dir, bool hidden, size_t *count)
 
 static bool ui_join(const char *dir, const char *name, char *out, size_t cap)
 {
-    int n = snprintf(out, cap, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", name);
+    size_t l = strlen(dir);
+    int n = snprintf(out, cap, "%s%s%s", dir, l && dir[l - 1] == '/' ? "" : "/", name);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -6175,8 +6557,7 @@ static int ui_pick_terminal(ui_pick_t mode, const char *title, const char *start
         }
         if (!strcmp(c, "0") || !strcmp(c, "..")) {
             char *sl = strrchr(cwd, '/');
-            if (sl == cwd) cwd[1] = '\0';
-            else if (sl) *sl = '\0';
+            if (sl) sl[(size_t)(sl - cwd) < dt3_path_root(cwd) ? 1 : 0] = '\0'; /* never above "/" or "C:/" */
             reload = true;
             continue;
         }
@@ -6201,8 +6582,8 @@ static int ui_pick_terminal(ui_pick_t mode, const char *title, const char *start
             ok = ui_join(cwd, e[k - 1].name, target, sizeof(target));
         } else {
             expand_tilde(c, ex, sizeof(ex));
-            ok = ex[0] == '/' ? (size_t)snprintf(target, sizeof(target), "%s", ex) < sizeof(target)
-                              : ui_join(cwd, ex, target, sizeof(target));
+            ok = dt3_path_root(ex) ? (size_t)snprintf(target, sizeof(target), "%s", ex) < sizeof(target)
+                                   : ui_join(cwd, ex, target, sizeof(target));
         }
         struct stat st;
         char real[PATH_MAX];
@@ -6300,7 +6681,7 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
 /* Socket, addresses, firewall, transfer.  Shared by the menu and the CLI. */
 static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
 {
-    struct sigaction old_sa;
+    dt3_sigsave_t old_sa;
     dt3_sigint_install(&old_sa);
     banner("Network");
     dt3_link_t L;
@@ -6658,10 +7039,24 @@ static void run_settings(mpcp_config_t *cfg)
 
 static void ut_picker(void)
 {
-    char a[] = "  '/tmp/my file.txt' ", b[] = "/tmp/my\\ file.txt", u[] = "file:///tmp/my%20file.txt";
-    UT("picker: quoted, escaped and file:// paths cleaned",
-       !strcmp(ui_unquote(a), "/tmp/my file.txt") && !strcmp(ui_unquote(b), "/tmp/my file.txt") &&
-           !strcmp(ui_unquote(u), "/tmp/my file.txt"));
+    char a[] = "  '/tmp/my file.txt' ", u[] = "file:///tmp/my%20file.txt";
+    UT("picker: quoted and file:// paths cleaned",
+       !strcmp(ui_unquote(a), "/tmp/my file.txt") && !strcmp(ui_unquote(u), "/tmp/my file.txt"));
+#ifdef _WIN32
+    char b[] = "C:\\Users\\me\\my file.txt", w[] = "file:///C:/my%20file.txt", x[64];
+    UT("picker: Windows paths kept, '\\' turned into '/'",
+       !strcmp(expand_tilde(ui_unquote(b), x, sizeof(x)), "C:/Users/me/my file.txt") &&
+           !strcmp(ui_unquote(w), "C:/my file.txt") && dt3_path_root(x) == 3 && dt3_path_root("me/x") == 0);
+    char n1[64], n2[64];
+    dt3_sanitize_name((const uint8_t *)"con.txt", 7, n1, sizeof(n1));
+    dt3_sanitize_name((const uint8_t *)"a:b?.txt. ", 10, n2, sizeof(n2));
+    UT("names: Windows device names and reserved characters made safe",
+       !strcmp(n1, "_con.txt") && !strcmp(n2, "a_b_.txt") && !dt3_safe_rel("dir/aux") && !dt3_safe_rel("c:/x") &&
+           dt3_safe_rel("dir/console.txt"));
+#else
+    char b[] = "/tmp/my\\ file.txt";
+    UT("picker: back\\ slashed paths cleaned", !strcmp(ui_unquote(b), "/tmp/my file.txt"));
+#endif
     char dir[512], p[800];
     if (dt3_tmpdir(dir, sizeof(dir), "utk") != 0) {
         UT("picker: temp dir", false);
@@ -6682,9 +7077,11 @@ static void ut_picker(void)
     e = ui_list_dir(dir, true, &nh);
     ui_ents_free(e, nh);
     UT("picker: folders first, names A-Z ignoring case, hidden on request", order && nh == 4);
+#ifndef _WIN32 /* Windows uses its own Open dialog, no helper programs */
     char exe[1024];
     UT("picker: helper programs found on PATH without a shell", dt3_which("ls", exe, sizeof(exe)) &&
                                                                     !dt3_which("no-such-program-dt", exe, sizeof(exe)));
+#endif
     dt3_rm_rf(dir);
 }
 
@@ -6820,7 +7217,7 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         sodium_memzero(cfg->psk, sizeof(cfg->psk));
         return 1;
     }
-    struct sigaction old_sa;
+    dt3_sigsave_t old_sa;
     dt3_sigint_install(&old_sa);
     dt3_link_t L;
     int rc = dt3_link_open(&L, cfg, !inviter, cfg->port_base);
@@ -6983,7 +7380,7 @@ static int run_server(mpcp_config_t *cfg)
     printf("  Incoming files : %s/inbox/<alias>/  (quarantined, mode 000)\n", cfg->server_dir);
     printf("  To offer files : put them in %s/outbox/<alias>/\n", cfg->server_dir);
     printf("  Log            : %s\n", cfg->log_file);
-    struct sigaction old_sa;
+    dt3_sigsave_t old_sa;
     dt3_sigint_install(&old_sa);
     dt3_upnp_t upnp;
     memset(&upnp, 0, sizeof(upnp));
@@ -7740,17 +8137,29 @@ static int run_menu(void)
     return 0;
 }
 
-int main(int argc, char **argv)
+/* Process set-up shared by the terminal program and the desktop app. */
+static int dt3_process_init(void)
 {
+#ifdef _WIN32
+    dt_platform_init();
+#else
     /* Keys and plaintext never reach a core file or a ptrace-attached
-         process running as the same user. */
+     * process running as the same user. */
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     struct rlimit no_core = { 0, 0 };
     (void)setrlimit(RLIMIT_CORE, &no_core);
+#endif
     if (mpcp_crypto_init() != MPCP_OK) {
         mpcp_perror("init", MPCP_ERR_CRYPTO);
-        return 1;
+        return -1;
     }
+    return 0;
+}
+
+#ifndef DELTA_T_NO_MAIN /* the desktop app (gui/) brings its own main() */
+int main(int argc, char **argv)
+{
+    if (dt3_process_init() != 0) return 1;
     if (argc < 2) return run_menu();
     const char *c = argv[1];
     if (!strcmp(c, "--help") || !strcmp(c, "-h") || !strcmp(c, "help")) {
@@ -7766,3 +8175,4 @@ int main(int argc, char **argv)
     }
     return dt3_cli(argc, argv);
 }
+#endif
