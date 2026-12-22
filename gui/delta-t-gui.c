@@ -15,6 +15,10 @@
 #pragma GCC diagnostic pop
 
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
+#ifndef _WIN32
+#include <utime.h> /* g_utime() is utime() here */
+#endif
 
 #define APP_ID "io.github.powertea2.DeltaT"
 
@@ -178,7 +182,8 @@ enum { OP_NONE,
        OP_PAIR,
        OP_SERVER,
        OP_RELEASE,
-       OP_SELFTEST };
+       OP_SELFTEST,
+       OP_FETCH };
 
 typedef struct {
     int op;
@@ -187,6 +192,9 @@ typedef struct {
     char peer[300];          /* alias or address to dial, "" = wait */
     char contact[ALIAS_LEN]; /* paired contact for the session, "" = code / any */
     bool any;                /* receive from any paired contact */
+    bool all;                /* collect: everything queued, not just the oldest */
+    bool nothing;            /* out: the server had nothing queued */
+    int got;                 /* out: items collected */
     bool inviter;            /* pairing: showed the code */
     dt3_qitem_t item;        /* release */
     dt3_pairing_t P;         /* pairing result */
@@ -220,6 +228,10 @@ static prog_t prog;
 static void refresh_all(void);
 static void start_job(job_t *j);
 static void server_refresh(void);
+static void inbox_refresh(void);
+static void outbox_list(void);
+typedef struct ob_copy ob_copy_t;
+static ob_copy_t *ob_copy; /* a copy into the outbox in progress, NULL when idle */
 
 static void add_class(GtkWidget *w, const char *c)
 {
@@ -415,6 +427,14 @@ static void details_append(const char *s)
     gtk_text_buffer_place_cursor(b, &e2);
 }
 
+static bool addrs_has(const char *item)
+{
+    size_t n = strlen(item);
+    for (const char *p = addrs->str; (p = strstr(p, item)) != NULL; p += n)
+        if ((p == addrs->str || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) return true;
+    return false;
+}
+
 static void out_handle_line(char *l)
 {
     while (*l == ' ' || *l == '\r') l++;
@@ -425,6 +445,16 @@ static void out_handle_line(char *l)
         char *t = l + 3, *e = strstr(t, " -");
         if (e) *e = '\0';
         if (busy_op != OP_NONE) gtk_label_set_text(GTK_LABEL(f_status), t);
+        if (busy_op == OP_SERVER && !strcmp(t, "Waiting")) { /* a session ended: show what changed */
+            g_mutex_lock(&prog_mu);
+            prog.fresh = false; /* its last progress update is old news now */
+            g_mutex_unlock(&prog_mu);
+            gtk_widget_hide(f_bar);
+            gtk_widget_hide(f_rate);
+            inbox_refresh();
+            server_refresh();
+            outbox_list();
+        }
         return;
     }
     bool lan = !strncmp(l, "LAN ", 4), net = !strncmp(l, "INTERNET ", 9);
@@ -433,12 +463,15 @@ static void out_handle_line(char *l)
         while (*a == ' ') a++;
         char addr[128];
         snprintf(addr, sizeof(addr), "%.*s", (int)strcspn(a, " "), a);
-        if (strcmp(addr, "unknown") && strcmp(addr, "(no")) {
+        char *item = g_strdup_printf("%s %s", lan ? "LAN" : "Internet", addr);
+        /* collecting needs none (it dials out), and runs one session per item */
+        if (busy_op != OP_FETCH && !addrs_has(item) && strcmp(addr, "unknown") && strcmp(addr, "(no")) {
             if (addrs->len) g_string_append(addrs, "    ");
-            g_string_append_printf(addrs, "%s %s", lan ? "LAN" : "Internet", addr);
+            g_string_append(addrs, item);
             gtk_label_set_text(GTK_LABEL(f_addrs), addrs->str);
             gtk_widget_show(f_addrs_row);
         }
+        g_free(item);
         return;
     }
     if (!strncmp(l, "Saved to: ", 10)) snprintf(last_saved, sizeof(last_saved), "%s", l + 10);
@@ -579,7 +612,34 @@ static int job_session(job_t *j)
         if (dt3_resolve_peer(j->peer, &s.peer, &ct) != 1) return MPCP_ERR_PARAM;
         if (!s.contact) s.peer_label = j->peer;
     }
-    return ui_run_session(&g_wcfg, &s);
+    int rc = ui_run_session(&g_wcfg, &s);
+    j->nothing = s.nothing;
+    return rc;
+}
+
+/* Collect from a paired contact in server mode: it sends the oldest item
+ * it queued for us, one per session.  With j->all, ask again until it has
+ * nothing left. */
+static int job_fetch(job_t *j)
+{
+    for (;;) {
+        dt3_sess_t s;
+        memset(&s, 0, sizeof(s));
+        s.path = j->path;
+        s.path_is_dir = true;
+        s.timeout_s = 45;
+        mpcp_contact_t *ct = NULL;
+        if (!(s.contact = contact_find(j->contact)) || dt3_resolve_peer(j->contact, &s.peer, &ct) != 1)
+            return MPCP_ERR_PARAM;
+        int rc = ui_run_session(&g_wcfg, &s);
+        if (rc != MPCP_OK) return rc;
+        if (s.nothing) {
+            j->nothing = true;
+            return MPCP_OK;
+        }
+        j->got++;
+        if (!j->all || g_dt3_interrupted || cancel_wanted || j->got >= 10000) return MPCP_OK;
+    }
 }
 
 static int job_pair(job_t *j)
@@ -606,6 +666,7 @@ static gpointer job_thread(gpointer data)
     switch (j->op) {
     case OP_SEND:
     case OP_RECV: j->rc = job_session(j); break;
+    case OP_FETCH: j->rc = job_fetch(j); break;
     case OP_PAIR: j->rc = job_pair(j); break;
     case OP_SERVER: j->rc = run_server(&g_wcfg) == 0 ? MPCP_OK : MPCP_ERR_PARAM; break;
     case OP_RELEASE: j->rc = dt3_release(&g_wcfg, &j->item, j->path); break;
@@ -677,7 +738,7 @@ static void start_job(job_t *j)
     g_dt3_interrupted = 0;
     memset(&prog, 0, sizeof(prog));
     static const char *const what[] = { "", "Sending", "Receiving", "Pairing", "Server running", "Releasing",
-                                        "Self-test" };
+                                        "Self-test", "Collecting" };
     status_set("busy", what[j->op], "Starting...");
     details_append("\n");
     set_busy(j->op);
@@ -702,11 +763,29 @@ static gboolean job_done(gpointer data)
     job_t *j = data;
     int op = j->op;
     bool stopped = cancel_wanted;
+    if (g_dt3_interrupted && !cancel_wanted) quit_after_job = true; /* SIGTERM / SIGHUP stopped the job */
     set_busy(OP_NONE);
     char msg[PATH_MAX + 64];
-    const char *state = NULL;
+    const char *state = NULL, *hint = NULL;
     if (op == OP_SERVER) {
         snprintf(msg, sizeof(msg), "Server stopped");
+    } else if (op == OP_FETCH && j->got && (j->rc != MPCP_OK || stopped)) {
+        if (stopped) snprintf(msg, sizeof(msg), "Stopped after collecting %d", j->got);
+        else snprintf(msg, sizeof(msg), "Collected %d, then failed: %s", j->got, mpcp_strerror((mpcp_err_t)j->rc));
+        if (!stopped) state = "error";
+    } else if (op == OP_FETCH && j->rc == MPCP_OK) {
+        if (j->got)
+            snprintf(msg, sizeof(msg), "Collected %d %s from %s%s", j->got, j->got == 1 ? "item" : "items", j->contact,
+                     j->nothing ? " - nothing more queued" : "");
+        else snprintf(msg, sizeof(msg), "Nothing queued for you on %s", j->contact);
+        if (!j->got) hint = "They add files for you under Server mode > Outbox.";
+    } else if (op == OP_FETCH && j->rc == MPCP_ERR_TIMEOUT && !stopped) {
+        snprintf(msg, sizeof(msg), "No answer from %s", j->contact);
+        hint = "Is Server mode running there? Both sides need each other's current address.";
+        state = "error";
+    } else if (op == OP_RECV && j->rc == MPCP_OK && j->nothing) {
+        snprintf(msg, sizeof(msg), "Nothing queued for you");
+        hint = "The other side runs Server mode and has nothing waiting for you.";
     } else if (j->rc == MPCP_OK) {
         snprintf(msg, sizeof(msg), "%s", op == OP_SEND      ? "Sent"
                                          : op == OP_RECV    ? "Received"
@@ -719,8 +798,8 @@ static gboolean job_done(gpointer data)
         snprintf(msg, sizeof(msg), "Failed: %s", mpcp_strerror((mpcp_err_t)j->rc));
         state = "error";
     }
-    status_set(state, msg, j->rc == MPCP_OK && last_saved[0] ? last_saved : NULL);
-    gtk_widget_set_visible(f_open, j->rc == MPCP_OK && last_saved[0]);
+    status_set(state, msg, hint ? hint : (last_saved[0] && (j->rc == MPCP_OK || j->got)) ? last_saved : NULL);
+    gtk_widget_set_visible(f_open, last_saved[0] && (j->rc == MPCP_OK || j->got));
     if (op == OP_PAIR) pair_finished(j);
     if (j->rc == MPCP_OK && j->code_entry) gtk_entry_set_text(GTK_ENTRY(j->code_entry), "");
     sodium_memzero(j, sizeof(*j));
@@ -728,7 +807,7 @@ static gboolean job_done(gpointer data)
     contacts_load();
     reload_config();
     refresh_all();
-    if (quit_after_job) g_application_quit(g_application_get_default());
+    if (quit_after_job && !ob_copy) g_application_quit(g_application_get_default());
     return G_SOURCE_REMOVE;
 }
 
@@ -1013,18 +1092,31 @@ static void send_refresh(void)
  * Receive
  * --------------------------------------------------------------------- */
 static struct {
-    GtkWidget *from, *code_box, *code, *addr_box, *addr, *dir_btn, *err, *go;
+    GtkWidget *from, *code_box, *code, *addr_box, *addr, *all_box, *all, *dir_btn, *err, *go, *note;
     char dir[PATH_MAX];
 } rcv;
 
-/* From ids: "any", "c:<alias>", "x" (one-time code). */
+/* From ids: "any", "c:<alias>" (wait for them), "f:<alias>" (collect from
+ * their server), "x" (one-time code). */
 static void recv_from_changed(GtkComboBox *cb, gpointer d)
 {
     (void)d;
     const char *id = gtk_combo_box_get_active_id(cb);
-    bool code = id && !strcmp(id, "x");
+    bool code = id && !strcmp(id, "x"), fetch = id && id[0] == 'f';
     gtk_widget_set_visible(rcv.code_box, code);
     gtk_widget_set_visible(rcv.addr_box, code);
+    gtk_widget_set_visible(rcv.all_box, fetch);
+    gtk_button_set_label(GTK_BUTTON(rcv.go), fetch ? "Collect" : "Start receiving");
+    if (fetch) {
+        char *t = g_strdup_printf("Connects to %s, which sends what it queued for you, oldest first. "
+                                  "Its Server mode must be running.",
+                                  id + 2);
+        gtk_label_set_text(GTK_LABEL(rcv.note), t);
+        g_free(t);
+    } else {
+        gtk_label_set_text(GTK_LABEL(rcv.note), "While it waits, your addresses show at the bottom: give the sender "
+                                                "the right one (LAN at home, Internet otherwise).");
+    }
     gtk_label_set_text(GTK_LABEL(rcv.err), "");
 }
 
@@ -1062,6 +1154,14 @@ static void recv_go(GtkButton *b, gpointer d)
             g_strlcpy(j->contact, c->alias, sizeof(j->contact));
             if (c->host[0]) g_strlcpy(j->peer, c->alias, sizeof(j->peer));
         }
+    } else if (id[0] == 'f') {
+        mpcp_contact_t *c = contact_find(id + 2);
+        if (!c || !c->paired || !c->host[0]) why = "That contact is gone, or has no address.";
+        else {
+            j->op = OP_FETCH;
+            j->all = gtk_switch_get_active(GTK_SWITCH(rcv.all));
+            g_strlcpy(j->contact, c->alias, sizeof(j->contact));
+        }
     } else if (g_cfg.auth_mode == MPCP_AUTH_ED25519) {
         why = "The stealth profile only receives from paired contacts.";
     } else {
@@ -1095,7 +1195,8 @@ static void recv_go(GtkButton *b, gpointer d)
 static GtkWidget *build_receive(void)
 {
     GtkWidget *col, *sw = page("Receive",
-                               "Wait for a file from a paired contact, or from anyone who has your one-time code.",
+                               "Wait for a file from a paired contact or from anyone who has your one-time code, "
+                               "or collect what a paired contact's server has queued for you.",
                                &col, NULL);
     GtkWidget *from = card("From");
     rcv.from = gtk_combo_box_text_new();
@@ -1108,6 +1209,12 @@ static GtkWidget *build_receive(void)
     gtk_entry_set_placeholder_text(GTK_ENTRY(rcv.addr), "Optional");
     rcv.addr_box = field("Sender's address", "Only if you are both behind routers without UPnP", rcv.addr);
     gtk_box_pack_start(GTK_BOX(from), rcv.addr_box, FALSE, FALSE, 0);
+    rcv.all = gtk_switch_new();
+    gtk_switch_set_active(GTK_SWITCH(rcv.all), TRUE);
+    gtk_widget_set_halign(rcv.all, GTK_ALIGN_END);
+    busy_track(rcv.all);
+    rcv.all_box = field("Everything queued for me", "Off: only the oldest item", rcv.all);
+    gtk_box_pack_start(GTK_BOX(from), rcv.all_box, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(col), from, FALSE, FALSE, 0);
 
     GtkWidget *where = card("Save to");
@@ -1126,11 +1233,8 @@ static GtkWidget *build_receive(void)
     gtk_box_pack_start(GTK_BOX(act), rcv.err, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(act), rcv.go, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(col), act, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col),
-                       label("While it waits, your addresses show at the bottom: give the sender the right one "
-                             "(LAN at home, Internet otherwise).",
-                             "muted small"),
-                       FALSE, FALSE, 0);
+    rcv.note = label("", "muted small");
+    gtk_box_pack_start(GTK_BOX(col), rcv.note, FALSE, FALSE, 0);
     return sw;
 }
 
@@ -1146,6 +1250,14 @@ static void recv_refresh(void)
     for (int i = 0; i < n; i++) {
         char *cid = g_strconcat("c:", paired[i]->alias, NULL);
         char *txt = g_strconcat("Only ", paired[i]->alias, NULL);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), cid, txt);
+        g_free(cid);
+        g_free(txt);
+    }
+    for (int i = 0; i < n; i++) { /* collecting dials them: needs their address */
+        if (!paired[i]->host[0]) continue;
+        char *cid = g_strconcat("f:", paired[i]->alias, NULL);
+        char *txt = g_strdup_printf("Collect from %s's server", paired[i]->alias);
         gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), cid, txt);
         g_free(cid);
         g_free(txt);
@@ -1693,17 +1805,630 @@ static void server_open(GtkButton *b, gpointer box)
     open_folder(p);
 }
 
+/* ---------------------------------------------------------------------
+ * Outbox: what a paired contact collects from this server (their Receive
+ * page, "Collect from ...").  Queued items are copies, made on a thread of
+ * their own so files can be added while the server runs.
+ * --------------------------------------------------------------------- */
+typedef struct {
+    char name[256];
+    bool dir;
+    uint64_t size;
+    time_t when;
+} ob_item_t;
+
+#define OB_MAX 500
+
+static struct {
+    GtkWidget *card, *who, *list, *add_file, *add_dir, *copy_row, *copy_lbl, *err, *sent;
+    GFileMonitor *mon;
+    char watched[PATH_MAX];
+    guint later;
+    char alias[ALIAS_LEN];
+    ob_item_t *items;
+    int n;
+} ob;
+
+struct ob_copy {
+    GPtrArray *src;     /* paths to queue, '/'-separated */
+    mpcp_config_t cfg;  /* settings snapshot: the log file */
+    char alias[ALIAS_LEN];
+    char dir[PATH_MAX]; /* outbox/<alias> */
+    GThread *thread;
+    GMutex mu; /* guards the fields below */
+    char cur[256];
+    uint64_t done, total;
+    char err[400];
+    bool finished;
+};
+
+static gint ob_copy_stop;
+
+static void ob_dir(const char *alias, char *out, size_t cap)
+{
+    dt3_server_dirs(&g_cfg, alias, "outbox", out, cap);
+}
+
+static void ob_error(const char *text)
+{
+    gtk_label_set_text(GTK_LABEL(ob.err), text ? text : "");
+    gtk_widget_set_visible(ob.err, text && *text);
+}
+
+/* A symbolic link or junction: never followed or copied, and removing one
+ * removes only the link. */
+static bool ob_is_link(const char *path, const GStatBuf *st)
+{
+#ifdef _WIN32
+    (void)st;
+    bool link = false;
+    wchar_t *w = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = w ? FindFirstFileW(w, &fd) : INVALID_HANDLE_VALUE;
+    if (h != INVALID_HANDLE_VALUE) {
+        link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+               (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+        FindClose(h);
+    }
+    g_free(w);
+    return link;
+#else
+    (void)path;
+    return S_ISLNK(st->st_mode);
+#endif
+}
+
+/* Delete a file or a whole folder. */
+static bool ob_rm_tree(const char *path, int depth)
+{
+    GStatBuf st;
+    if (g_lstat(path, &st) != 0) return errno == ENOENT;
+    if (S_ISDIR(st.st_mode) && !ob_is_link(path, &st) && depth < 64) {
+        GDir *d = g_dir_open(path, 0, NULL);
+        if (d) {
+            const char *nm;
+            while ((nm = g_dir_read_name(d)) != NULL) {
+                char *p = g_build_path("/", path, nm, NULL);
+                (void)ob_rm_tree(p, depth + 1);
+                g_free(p);
+            }
+            g_dir_close(d);
+        }
+        return g_rmdir(path) == 0;
+    }
+    return g_remove(path) == 0;
+}
+
+static bool ob_fail(ob_copy_t *c, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+static bool ob_fail(ob_copy_t *c, const char *fmt, ...)
+{
+    g_mutex_lock(&c->mu);
+    if (!c->err[0]) {
+        va_list ap;
+        va_start(ap, fmt);
+        g_vsnprintf(c->err, sizeof(c->err), fmt, ap);
+        va_end(ap);
+    }
+    g_mutex_unlock(&c->mu);
+    return false;
+}
+
+/* Bytes that copying path writes: links and special files are skipped,
+ * as in folder sends. */
+static uint64_t ob_tree_size(const char *path, int depth)
+{
+    GStatBuf st;
+    if (g_stat(path, &st) != 0) return 0;
+    if (S_ISREG(st.st_mode)) return (uint64_t)st.st_size;
+    if (!S_ISDIR(st.st_mode) || depth >= 64) return 0;
+    GDir *d = g_dir_open(path, 0, NULL);
+    if (!d) return 0;
+    uint64_t n = 0;
+    const char *nm;
+    while ((nm = g_dir_read_name(d)) != NULL && !g_atomic_int_get(&ob_copy_stop)) {
+        char *p = g_build_path("/", path, nm, NULL);
+        GStatBuf ls;
+        if (g_lstat(p, &ls) == 0 && !ob_is_link(p, &ls)) n += ob_tree_size(p, depth + 1);
+        g_free(p);
+    }
+    g_dir_close(d);
+    return n;
+}
+
+static bool ob_copy_file(ob_copy_t *c, const char *src, const char *dst)
+{
+    FILE *in = g_fopen(src, "rb");
+    if (!in) return ob_fail(c, "Cannot read %s", src);
+    FILE *out = g_fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return ob_fail(c, "Cannot write into the outbox: %s", g_strerror(errno));
+    }
+    enum { CHUNK = 1 << 20 };
+    char *buf = g_malloc(CHUNK);
+    bool ok = true;
+    size_t n;
+    while (ok && (n = fread(buf, 1, CHUNK, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) ok = ob_fail(c, "Cannot write into the outbox - is the disk full?");
+        g_mutex_lock(&c->mu);
+        c->done += n;
+        g_mutex_unlock(&c->mu);
+        if (g_atomic_int_get(&ob_copy_stop)) ok = false;
+    }
+    if (ok && ferror(in)) ok = ob_fail(c, "Cannot read %s", src);
+    g_free(buf);
+    fclose(in);
+    if (fclose(out) != 0 && ok) ok = ob_fail(c, "Cannot write into the outbox - is the disk full?");
+    return ok;
+}
+
+static bool ob_copy_tree(ob_copy_t *c, const char *src, const char *dst, int depth)
+{
+    GStatBuf st;
+    if (g_stat(src, &st) != 0) return ob_fail(c, "Cannot read %s", src);
+    if (S_ISREG(st.st_mode)) return ob_copy_file(c, src, dst);
+    if (!S_ISDIR(st.st_mode) || depth >= 64) return true;
+    if (g_mkdir(dst, 0755) != 0) return ob_fail(c, "Cannot write into the outbox: %s", g_strerror(errno));
+    GDir *d = g_dir_open(src, 0, NULL);
+    if (!d) return ob_fail(c, "Cannot read %s", src);
+    bool ok = true;
+    const char *nm;
+    while (ok && (nm = g_dir_read_name(d)) != NULL) {
+        char *sp = g_build_path("/", src, nm, NULL), *dp = g_build_path("/", dst, nm, NULL);
+        GStatBuf ls;
+        if (g_lstat(sp, &ls) == 0 && !ob_is_link(sp, &ls)) ok = ob_copy_tree(c, sp, dp, depth + 1);
+        g_free(sp);
+        g_free(dp);
+        if (g_atomic_int_get(&ob_copy_stop)) ok = false;
+    }
+    g_dir_close(d);
+    return ok;
+}
+
+/* Each item is copied under a hidden name (the server skips those), then
+ * renamed into the queue in one step: the server never sends half a copy. */
+static gpointer ob_copy_thread(gpointer data)
+{
+    ob_copy_t *c = data;
+    uint64_t total = 0;
+    for (guint i = 0; i < c->src->len; i++) total += ob_tree_size(g_ptr_array_index(c->src, i), 0);
+    g_mutex_lock(&c->mu);
+    c->total = total;
+    g_mutex_unlock(&c->mu);
+    for (guint i = 0; i < c->src->len && !g_atomic_int_get(&ob_copy_stop); i++) {
+        const char *src = g_ptr_array_index(c->src, i);
+        char *base = g_path_get_basename(src);
+        const char *b = base;
+        while (*b == '.') b++; /* hidden names are never served; receivers drop the dots anyway */
+        if (!*b || strchr(b, '/') || strchr(b, '\\')) b = "file";
+        g_mutex_lock(&c->mu);
+        g_strlcpy(c->cur, b, sizeof(c->cur));
+        uint64_t before = c->done;
+        g_mutex_unlock(&c->mu);
+        char *tmp = g_strdup_printf("%s/.queueing-%s", c->dir, b);
+        (void)ob_rm_tree(tmp, 0); /* left over from an interrupted copy */
+        char dest[PATH_MAX];
+        bool ok = ob_copy_tree(c, src, tmp, 0);
+        if (ok) {
+            dt3_pick_path(c->dir, b, "", "\x01", dest, sizeof(dest));
+            if (g_rename(tmp, dest) != 0) ok = ob_fail(c, "Cannot add %s to the outbox: %s", b, g_strerror(errno));
+        }
+        if (ok) {
+            (void)g_utime(dest, NULL); /* the queue goes by time: last in, last out */
+            dt3_xfer_t x;
+            memset(&x, 0, sizeof(x));
+            const char *dn = strrchr(dest, '/');
+            g_strlcpy(x.name, dn ? dn + 1 : dest, sizeof(x.name));
+            g_mutex_lock(&c->mu);
+            x.size = c->done - before;
+            g_mutex_unlock(&c->mu);
+            x.tar = g_file_test(dest, G_FILE_TEST_IS_DIR);
+            dt3_log(&c->cfg, "QUEUE", c->alias, NULL, NULL, &x, MPCP_OK, "added to the outbox");
+        } else {
+            (void)ob_rm_tree(tmp, 0);
+        }
+        g_free(tmp);
+        g_free(base);
+        if (!ok) break;
+    }
+    g_mutex_lock(&c->mu);
+    c->finished = true;
+    g_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void ob_set_copying(bool on)
+{
+    gtk_widget_set_visible(ob.copy_row, on);
+    gtk_widget_set_sensitive(ob.who, !on);
+    gtk_widget_set_sensitive(ob.add_file, !on && ob.alias[0]);
+    gtk_widget_set_sensitive(ob.add_dir, !on && ob.alias[0]);
+}
+
+static gboolean ob_copy_tick(gpointer d)
+{
+    (void)d;
+    ob_copy_t *c = ob_copy;
+    char err[400], *t;
+    g_mutex_lock(&c->mu);
+    bool fin = c->finished;
+    int pct = c->total ? (int)(c->done * 100 / c->total) : 0;
+    if (c->cur[0]) t = g_strdup_printf("Copying %s into the outbox...  %d%%", c->cur, pct > 100 ? 100 : pct);
+    else t = g_strdup("Preparing...");
+    g_strlcpy(err, c->err, sizeof(err));
+    g_mutex_unlock(&c->mu);
+    gtk_label_set_text(GTK_LABEL(ob.copy_lbl), t);
+    g_free(t);
+    if (!fin) return G_SOURCE_CONTINUE;
+    g_thread_join(c->thread);
+    g_ptr_array_unref(c->src);
+    g_mutex_clear(&c->mu);
+    g_free(c);
+    ob_copy = NULL;
+    ob_error(g_atomic_int_get(&ob_copy_stop) ? "" : err);
+    ob_set_copying(false);
+    outbox_list();
+    server_refresh();
+    if (quit_after_job && busy_op == OP_NONE) g_application_quit(g_application_get_default());
+    return G_SOURCE_REMOVE;
+}
+
+/* a lies inside b, or is b. */
+static bool ob_inside(const char *a, const char *b)
+{
+    size_t n = strlen(b);
+#ifdef _WIN32
+    bool same = g_ascii_strncasecmp(a, b, n) == 0;
+#else
+    bool same = strncmp(a, b, n) == 0;
+#endif
+    return same && (a[n] == '\0' || a[n] == '/' || (n && b[n - 1] == '/'));
+}
+
+/* Queue copies of paths (taken over) for the selected contact. */
+static void ob_queue(GPtrArray *paths)
+{
+    const char *why = NULL;
+    char dir[PATH_MAX], rd[PATH_MAX], rs[PATH_MAX];
+    if (!ob.alias[0]) why = "Pair a device first.";
+    else if (ob_copy) why = "Wait until the copy in progress is done.";
+    else {
+        ob_dir(ob.alias, dir, sizeof(dir));
+        if (!realpath(dir, rd)) g_strlcpy(rd, dir, sizeof(rd));
+        for (guint i = 0; i < paths->len && !why; i++) {
+            char *p = g_ptr_array_index(paths, i);
+#ifdef _WIN32
+            dt_slashes(p);
+#endif
+            if (!realpath(p, rs)) why = "Cannot read that.";
+            else if (ob_inside(rd, rs)) why = "That folder holds the outbox itself.";
+            else if (ob_inside(rs, rd)) why = "That is in the outbox already.";
+        }
+    }
+    ob_error(why ? why : "");
+    if (why || !paths->len) {
+        g_ptr_array_unref(paths);
+        return;
+    }
+    ob_copy_t *c = g_new0(ob_copy_t, 1);
+    c->src = paths;
+    c->cfg = g_cfg;
+    g_strlcpy(c->alias, ob.alias, sizeof(c->alias));
+    g_strlcpy(c->dir, dir, sizeof(c->dir));
+    g_mutex_init(&c->mu);
+    g_atomic_int_set(&ob_copy_stop, 0);
+    ob_copy = c;
+    gtk_label_set_text(GTK_LABEL(ob.copy_lbl), "Preparing...");
+    ob_set_copying(true);
+    c->thread = g_thread_new("outbox", ob_copy_thread, c);
+    g_timeout_add(200, ob_copy_tick, NULL);
+}
+
+static void ob_add(GtkButton *b, gpointer folder)
+{
+    (void)b;
+    GtkFileChooserNative *n = gtk_file_chooser_native_new(
+        folder ? "Add folders to the outbox" : "Add files to the outbox", GTK_WINDOW(win),
+        folder ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN, "_Add", "_Cancel");
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(n), TRUE);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(n), g_get_home_dir());
+    GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(n)) == GTK_RESPONSE_ACCEPT) {
+        GSList *l = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(n));
+        for (GSList *i = l; i; i = i->next) g_ptr_array_add(paths, i->data);
+        g_slist_free(l);
+    }
+    g_object_unref(n);
+    ob_queue(paths);
+}
+
+static void ob_drop(GtkWidget *w, GdkDragContext *ctx, gint x, gint y, GtkSelectionData *data, guint info,
+                    guint time, gpointer d)
+{
+    (void)w;
+    (void)x;
+    (void)y;
+    (void)info;
+    (void)d;
+    char **uris = gtk_selection_data_get_uris(data);
+    GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+    for (char **u = uris; u && *u; u++) {
+        char *p = g_filename_from_uri(*u, NULL, NULL);
+        if (p) g_ptr_array_add(paths, p);
+    }
+    g_strfreev(uris);
+    gtk_drag_finish(ctx, TRUE, FALSE, time);
+    ob_queue(paths);
+}
+
+static void ob_stop(GtkButton *b, gpointer d)
+{
+    (void)b;
+    (void)d;
+    g_atomic_int_set(&ob_copy_stop, 1);
+}
+
+static void ob_open(GtkButton *b, gpointer d)
+{
+    (void)b;
+    (void)d;
+    if (!ob.alias[0]) return;
+    char dir[PATH_MAX];
+    ob_dir(ob.alias, dir, sizeof(dir));
+    open_folder(dir);
+}
+
+static void ob_remove(GtkButton *b, gpointer d)
+{
+    (void)b;
+    int i = GPOINTER_TO_INT(d);
+    if (i < 0 || i >= ob.n) return;
+    ob_item_t it = ob.items[i]; /* the list can be rebuilt while the dialog is open */
+    char alias[ALIAS_LEN], dir[PATH_MAX], q[400];
+    g_strlcpy(alias, ob.alias, sizeof(alias));
+    ob_dir(alias, dir, sizeof(dir));
+    char *path = g_build_path("/", dir, it.name, NULL);
+    snprintf(q, sizeof(q), "Remove %s from the outbox?", it.name);
+    char *t = g_strdup_printf("%s will not get it. It goes to the Trash.", alias);
+    bool yes = confirm(q, t, "Remove", true);
+    g_free(t);
+    if (yes) {
+        GFile *f = g_file_new_for_path(path);
+        bool gone = g_file_trash(f, NULL, NULL);
+        g_object_unref(f);
+        if (!gone && g_file_test(path, G_FILE_TEST_EXISTS) &&
+            confirm("Delete it for good?", "It cannot go to the Trash here.", "Delete", true))
+            gone = ob_rm_tree(path, 0);
+        if (gone) {
+            dt3_xfer_t x;
+            memset(&x, 0, sizeof(x));
+            g_strlcpy(x.name, it.name, sizeof(x.name));
+            x.size = it.dir ? 0 : it.size;
+            dt3_log(&g_cfg, "UNQUEUE", alias, NULL, NULL, &x, MPCP_OK, "removed from the outbox");
+            ob_error("");
+        } else if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            ob_error("Could not remove it. It may be on its way to them right now.");
+        }
+    }
+    g_free(path);
+    outbox_list();
+    server_refresh();
+}
+
+static int ob_cmp(const void *a, const void *b)
+{
+    const ob_item_t *x = a, *y = b;
+    if (x->when != y->when) return x->when < y->when ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+/* One contact's queue in the order the server sends it: the same choice
+ * as dt3_outbox_next().  items may be NULL to count only; *sent counts what
+ * was collected already. */
+static int ob_scan(const char *dir, ob_item_t *items, int cap, int *sent)
+{
+    int n = 0;
+    if (sent) *sent = 0;
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return 0;
+    const char *nm;
+    while ((nm = g_dir_read_name(d)) != NULL) {
+        size_t l = strlen(nm);
+        char *p = g_build_path("/", dir, nm, NULL);
+        GStatBuf st;
+        bool ok = g_lstat(p, &st) == 0 && !ob_is_link(p, &st);
+        if (ok && !strcmp(nm, "sent")) {
+            GDir *s = sent ? g_dir_open(p, 0, NULL) : NULL;
+            for (const char *e; s && (e = g_dir_read_name(s)) != NULL;) *sent += e[0] != '.';
+            if (s) g_dir_close(s);
+        } else if (ok && nm[0] != '.' && !(l > 7 && !strcmp(nm + l - 7, ".dtpart")) &&
+                   (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) && n < cap) {
+            if (items) {
+                g_strlcpy(items[n].name, nm, sizeof(items[n].name));
+                items[n].dir = S_ISDIR(st.st_mode);
+                items[n].size = (uint64_t)st.st_size;
+                items[n].when = (time_t)st.st_mtime;
+            }
+            n++;
+        }
+        g_free(p);
+    }
+    g_dir_close(d);
+    if (items) qsort(items, (size_t)n, sizeof(*items), ob_cmp);
+    return n;
+}
+
+static void outbox_list(void)
+{
+    if (!ob.list) return;
+    clear_list(ob.list);
+    int sent = 0;
+    ob.n = 0;
+    if (ob.alias[0]) {
+        char dir[PATH_MAX];
+        ob_dir(ob.alias, dir, sizeof(dir));
+        ob.n = ob_scan(dir, ob.items, OB_MAX, &sent);
+    }
+    if (!ob.alias[0]) list_empty(ob.list, "Pair a device first: only paired contacts with an address can collect.");
+    else if (ob.n == 0) list_empty(ob.list, "Nothing queued. Add files, or drop them here.");
+    for (int i = 0; i < ob.n; i++) {
+        const ob_item_t *it = &ob.items[i];
+        GtkWidget *row = gtk_list_box_row_new(), *h = hbox(12), *txt = vbox(3), *top = hbox(8);
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+        GtkWidget *nm = label(it->name, "strong");
+        gtk_label_set_ellipsize(GTK_LABEL(nm), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_line_wrap(GTK_LABEL(nm), FALSE);
+        gtk_box_pack_start(GTK_BOX(top), nm, FALSE, FALSE, 0);
+        if (i == 0) gtk_box_pack_start(GTK_BOX(top), badge("next", NULL), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(txt), top, FALSE, FALSE, 0);
+        char sz[32] = "folder", line[160];
+        if (!it->dir) human_size(it->size, sz, sizeof(sz));
+        GDateTime *dt = g_date_time_new_from_unix_local((gint64)it->when);
+        char *f = dt ? g_date_time_format(dt, "%Y-%m-%d %H:%M") : NULL;
+        snprintf(line, sizeof(line), "%s  ·  added %s", sz, f ? f : "");
+        g_free(f);
+        if (dt) g_date_time_unref(dt);
+        gtk_box_pack_start(GTK_BOX(txt), label(line, "muted small"), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
+        GtkWidget *rm = button("Remove", "flat", G_CALLBACK(ob_remove), GINT_TO_POINTER(i));
+        gtk_widget_set_valign(rm, GTK_ALIGN_CENTER);
+        gtk_box_pack_end(GTK_BOX(h), rm, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(row), h);
+        gtk_list_box_insert(GTK_LIST_BOX(ob.list), row, -1);
+    }
+    gtk_widget_show_all(ob.list);
+    char *t = sent ? g_strdup_printf("%d already collected (kept in sent/)", sent) : g_strdup("");
+    gtk_label_set_text(GTK_LABEL(ob.sent), t);
+    g_free(t);
+}
+
+static gboolean ob_later(gpointer d)
+{
+    (void)d;
+    ob.later = 0;
+    outbox_list();
+    server_refresh();
+    return G_SOURCE_REMOVE;
+}
+
+/* Something changed in the watched outbox: the server sent an item, or
+ * files were added in a file manager.  Hidden names are copies in
+ * progress; only their final rename matters. */
+static void ob_changed(GFileMonitor *m, GFile *f, GFile *other, GFileMonitorEvent ev, gpointer d)
+{
+    (void)m;
+    (void)ev;
+    (void)d;
+    char *a = f ? g_file_get_basename(f) : NULL, *b = other ? g_file_get_basename(other) : NULL;
+    bool hidden = (!a || a[0] == '.') && (!b || b[0] == '.');
+    g_free(a);
+    g_free(b);
+    if (!hidden && !ob.later) ob.later = g_timeout_add(300, ob_later, NULL);
+}
+
+static void ob_watch(void)
+{
+    char dir[PATH_MAX] = "";
+    if (ob.alias[0]) ob_dir(ob.alias, dir, sizeof(dir));
+    if (ob.mon && !strcmp(dir, ob.watched)) return;
+    if (ob.mon) {
+        g_file_monitor_cancel(ob.mon);
+        g_object_unref(ob.mon);
+        ob.mon = NULL;
+    }
+    g_strlcpy(ob.watched, dir, sizeof(ob.watched));
+    if (!dir[0]) return;
+    GFile *f = g_file_new_for_path(dir);
+    ob.mon = g_file_monitor_directory(f, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+    g_object_unref(f);
+    if (ob.mon) g_signal_connect(ob.mon, "changed", G_CALLBACK(ob_changed), NULL);
+}
+
+static void ob_who_changed(GtkComboBox *cb, gpointer d)
+{
+    (void)d;
+    const char *id = gtk_combo_box_get_active_id(cb);
+    g_strlcpy(ob.alias, id ? id : "", sizeof(ob.alias));
+    ob_error("");
+    ob_set_copying(ob_copy != NULL);
+    ob_watch();
+    outbox_list();
+}
+
+/* The contact choice: paired contacts may have changed. */
+static void outbox_refresh(void)
+{
+    char keep[ALIAS_LEN];
+    g_strlcpy(keep, ob.alias, sizeof(keep));
+    g_signal_handlers_block_by_func(ob.who, ob_who_changed, NULL);
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(ob.who));
+    mpcp_contact_t *list[MAX_CONTACTS];
+    int n = dt3_paired_list(list, true);
+    for (int i = 0; i < n; i++) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ob.who), list[i]->alias, list[i]->alias);
+    if (!keep[0] || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(ob.who), keep))
+        gtk_combo_box_set_active(GTK_COMBO_BOX(ob.who), n ? 0 : -1);
+    g_signal_handlers_unblock_by_func(ob.who, ob_who_changed, NULL);
+    ob_who_changed(GTK_COMBO_BOX(ob.who), NULL);
+}
+
+static GtkWidget *build_outbox(void)
+{
+    ob.items = g_new0(ob_item_t, OB_MAX);
+    ob.card = card("Outbox");
+    gtk_box_pack_start(GTK_BOX(ob.card),
+                       label("Files waiting for a contact. They collect them on their Receive page, oldest first; "
+                             "collected files move to sent/.",
+                             "muted small"),
+                       FALSE, FALSE, 0);
+    GtkWidget *bar = hbox(8);
+    ob.who = gtk_combo_box_text_new();
+    g_signal_connect(ob.who, "changed", G_CALLBACK(ob_who_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(bar), label("For", "strong"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), ob.who, FALSE, FALSE, 0);
+    ob.add_dir = button("Add folder...", NULL, G_CALLBACK(ob_add), GINT_TO_POINTER(1));
+    ob.add_file = button("Add files...", NULL, G_CALLBACK(ob_add), NULL);
+    gtk_box_pack_end(GTK_BOX(bar), ob.add_dir, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(bar), ob.add_file, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ob.card), bar, FALSE, FALSE, 0);
+    ob.list = item_list();
+    gtk_box_pack_start(GTK_BOX(ob.card), ob.list, FALSE, FALSE, 0);
+    ob.copy_row = hbox(10);
+    ob.copy_lbl = label("", "small");
+    GtkWidget *stop = button("Stop", "flat", G_CALLBACK(ob_stop), NULL);
+    gtk_box_pack_start(GTK_BOX(ob.copy_row), ob.copy_lbl, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(ob.copy_row), stop, FALSE, FALSE, 0);
+    gtk_widget_show(ob.copy_lbl);
+    gtk_widget_show(stop);
+    gtk_widget_set_no_show_all(ob.copy_row, TRUE);
+    gtk_box_pack_start(GTK_BOX(ob.card), ob.copy_row, FALSE, FALSE, 0);
+    ob.err = label("", "error");
+    gtk_widget_set_no_show_all(ob.err, TRUE);
+    gtk_box_pack_start(GTK_BOX(ob.card), ob.err, FALSE, FALSE, 0);
+    GtkWidget *foot = hbox(8);
+    ob.sent = label("", "muted small");
+    gtk_box_pack_start(GTK_BOX(foot), ob.sent, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(foot), button("Open folder", "flat", G_CALLBACK(ob_open), NULL), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ob.card), foot, FALSE, FALSE, 0);
+    static GtkTargetEntry targets[] = { { (char *)"text/uri-list", 0, 0 } };
+    gtk_drag_dest_set(ob.card, GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_COPY);
+    g_signal_connect(ob.card, "drag-data-received", G_CALLBACK(ob_drop), NULL);
+    return ob.card;
+}
+
 static GtkWidget *build_server(void)
 {
-    GtkWidget *col, *sw = page("Server mode",
-                               "Leave this device running to receive from, and serve files to, your paired contacts. "
-                               "Only paired contacts get in, and only from their stored address. Everything received "
-                               "stays locked in the Inbox until you release it.",
-                               &col, NULL);
+    GtkWidget *col, *end, *sw = page("Server mode",
+                                     "Leave this device running to receive from, and serve files to, your paired "
+                                     "contacts. Only paired contacts get in, and only from their stored address. "
+                                     "Everything received stays locked in the Inbox until you release it.",
+                                     &col, &end);
+    sv_go = button("Start server", "suggested-action", G_CALLBACK(server_toggle), NULL);
+    gtk_box_pack_start(GTK_BOX(end), sv_go, FALSE, FALSE, 0);
     GtkWidget *who = card("Accepted contacts");
     sv_list = vbox(6);
     gtk_box_pack_start(GTK_BOX(who), sv_list, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(col), who, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), build_outbox(), FALSE, FALSE, 0);
     GtkWidget *fold = card("Folders");
     sv_dirs = label("", "muted small");
     gtk_label_set_selectable(GTK_LABEL(sv_dirs), TRUE);
@@ -1714,9 +2439,6 @@ static GtkWidget *build_server(void)
                        0);
     gtk_box_pack_start(GTK_BOX(fold), row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(col), fold, FALSE, FALSE, 0);
-    sv_go = button("Start server", "suggested-action", G_CALLBACK(server_toggle), NULL);
-    gtk_widget_set_halign(sv_go, GTK_ALIGN_END);
-    gtk_box_pack_start(GTK_BOX(col), sv_go, FALSE, FALSE, 0);
     return sw;
 }
 
@@ -1728,17 +2450,20 @@ static void server_refresh(void)
     if (n == 0) gtk_box_pack_start(GTK_BOX(sv_list), label("None yet: pair a device under Contacts.", "muted"), FALSE,
                                    FALSE, 0);
     for (int i = 0; i < n; i++) {
-        char hp[160];
+        char hp[160], dir[PATH_MAX];
         dt3_hostport(list[i]->host, list[i]->port, hp, sizeof(hp));
-        char *t = g_strdup_printf("%s  -  %s", list[i]->alias, hp);
+        ob_dir(list[i]->alias, dir, sizeof(dir));
+        int q = ob_scan(dir, NULL, OB_MAX, NULL);
+        char *t = q ? g_strdup_printf("%s  -  %s  ·  %d queued", list[i]->alias, hp, q)
+                    : g_strdup_printf("%s  -  %s", list[i]->alias, hp);
         gtk_box_pack_start(GTK_BOX(sv_list), label(t, NULL), FALSE, FALSE, 0);
         g_free(t);
     }
     gtk_widget_show_all(sv_list);
     char d[1400];
     snprintf(d, sizeof(d),
-             "Received files: %s/inbox/<name>/  (locked)\nTo offer files to a contact, put them in "
-             "%s/outbox/<name>/ - they fetch the oldest first.",
+             "Received files: %s/inbox/<name>/  (locked)\nQueued files: %s/outbox/<name>/  (what the Outbox "
+             "above shows; anything you put there yourself is served too)",
              g_cfg.server_dir, g_cfg.server_dir);
     gtk_label_set_text(GTK_LABEL(sv_dirs), d);
     gtk_button_set_label(GTK_BUTTON(sv_go), busy_op == OP_SERVER ? "Stop server" : "Start server");
@@ -1930,8 +2655,13 @@ static void log_refresh(void)
         log_field(l, "addr", addr, sizeof(addr));
         char title[500];
         const char *nm = name[0] ? name : "(nothing)";
-        if (!strcmp(what, "SEND")) snprintf(title, sizeof(title), "Sent %s to %s", nm, peer);
+        bool nothing = strstr(note, "nothing queued") != NULL;
+        if (!strcmp(what, "SEND") && nothing) snprintf(title, sizeof(title), "Nothing queued when %s asked", peer);
+        else if (!strcmp(what, "RECV") && nothing) snprintf(title, sizeof(title), "Nothing queued for you on %s", peer);
+        else if (!strcmp(what, "SEND")) snprintf(title, sizeof(title), "Sent %s to %s", nm, peer);
         else if (!strcmp(what, "RECV")) snprintf(title, sizeof(title), "Received %s from %s", nm, peer);
+        else if (!strcmp(what, "QUEUE")) snprintf(title, sizeof(title), "Queued %s for %s", nm, peer);
+        else if (!strcmp(what, "UNQUEUE")) snprintf(title, sizeof(title), "Took %s out of %s's queue", nm, peer);
         else if (!strcmp(what, "PAIR")) snprintf(title, sizeof(title), "Paired with %s", strcmp(peer, "-") ? peer : addr);
         else if (!strcmp(what, "RELEASE")) snprintf(title, sizeof(title), "Released %s (from %s)", nm, peer);
         else if (!strcmp(what, "DELETE")) snprintf(title, sizeof(title), "Deleted %s from quarantine", nm);
@@ -2178,6 +2908,7 @@ static void refresh_all(void)
         inbox_refresh();
     }
     server_refresh();
+    outbox_refresh();
     log_refresh();
     settings_sync();
     char t[200];
@@ -2230,11 +2961,17 @@ static gboolean on_close(GtkWidget *w, GdkEvent *e, gpointer d)
     (void)w;
     (void)e;
     (void)d;
-    if (busy_op == OP_NONE) return FALSE;
-    if (!confirm(busy_op == OP_SERVER ? "Stop the server and quit?" : "Stop the transfer and quit?",
-                 "A partial download is kept and resumes next time.", "Quit", true))
+    if (busy_op == OP_NONE && !ob_copy) return FALSE;
+    if (busy_op == OP_NONE) {
+        if (!confirm("Stop copying into the outbox and quit?", "Nothing half-copied is left in the queue.", "Quit",
+                     true))
+            return TRUE;
+    } else if (!confirm(busy_op == OP_SERVER ? "Stop the server and quit?" : "Stop the transfer and quit?",
+                        "A partial download is kept and resumes next time.", "Quit", true)) {
         return TRUE;
-    quit_after_job = true;
+    }
+    quit_after_job = true; /* once the job and the copy have both stopped */
+    g_atomic_int_set(&ob_copy_stop, 1);
     on_cancel(NULL, NULL);
     gtk_widget_hide(win);
     return TRUE;

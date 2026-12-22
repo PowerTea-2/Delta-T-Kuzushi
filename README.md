@@ -142,8 +142,10 @@ Start **Delta-T** from your app launcher or the Start menu.
 
 - **Send.** Drop a file or folder on the window, or choose one. Pick a paired contact, or *Someone else* and type their address, then press **Send**. *Someone else* also needs a one-time code: press **New** and pass the code on.
 - **Receive.** Press **Start receiving**. By default it accepts any paired contact. For anyone else, choose *Someone with a one-time code* and agree on a code. The addresses to give the sender appear at the bottom of the window.
+- **Collect from a server.** On *Receive*, choose *Collect from &lt;name&gt;'s server* and press **Collect**. It fetches what that paired contact queued for you in its Server mode, oldest first: everything, or with the switch off only the oldest item. The bottom bar says when nothing is queued, or when the server does not answer.
 - **Contacts.** **Pair a device** walks both sides through pairing: one shows a code, the other types it, and both compare the safety code. **Add address** stores an address you send to with codes.
-- **Server mode, Inbox, Activity, Settings.** These match the terminal menu, described below. *Activity* shows the transaction log and can verify its chain.
+- **Server mode.** **Start server** in the top corner. Under *Outbox*, pick a contact and use **Add files...**, **Add folder...**, or drop files on the card: copies are queued for that contact, even while the server runs. The list shows what goes next. **Remove** takes an item out of the queue (it goes to the Trash). Everything you received appears under *Inbox*.
+- **Inbox, Activity, Settings.** These match the terminal menu, described below. *Activity* shows the transaction log, including what you queued and removed, and can verify its chain.
 
 The bar at the bottom shows progress, speed and time left, with **Cancel**. A cancelled transfer resumes when you run it again. **Details** shows the full technical output.
 
@@ -262,8 +264,8 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 - **Releasing a file.** Use *Inbox & log* or `./delta-t inbox --release N`:
   - files are moved to `~/Delta-T/released/<alias>/` with mode 0600, never executable;
   - folders are unpacked there with the same safe extraction.
-- **A contact fetches from you.** Put files or folders in `~/Delta-T/outbox/<alias>/`.
-  - When that contact runs `recv --from <server alias>`, it gets the oldest item.
+- **A contact fetches from you.** Put files or folders in `~/Delta-T/outbox/<alias>/`, or add them under *Outbox* in the desktop app.
+  - When that contact runs `recv --from <server alias>`, it gets the oldest item. In the desktop app, *Receive → Collect from &lt;name&gt;'s server* gets all of them.
   - The item then moves to `outbox/<alias>/sent/`.
   - An empty outbox answers "nothing queued".
 - **Reachability.** The server must be reachable:

@@ -6123,6 +6123,7 @@ typedef struct {
     const char *peer_label;  /* PSK session: alias / address shown  */
     dt3_peer_t peer;         /* n = 0: wait for the peer           */
     uint32_t timeout_s;      /* handshake, 0 = wait until Ctrl-C    */
+    bool nothing;            /* out: a server had nothing queued    */
     mpcp_contact_t *cands[MAX_CONTACTS];
 } dt3_sess_t;
 
@@ -6195,6 +6196,7 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
             rc = dt3_recv_file(L, &o, &x);
         }
     }
+    s->nothing = rc == MPCP_OK && x.nothing;
     if (rc == MPCP_OK && !x.nothing) {
         if (g_ui_colour) printf("  %s" GLYPH_OK " %s%s", C_LIME, s->is_sender ? "Transfer complete." : "Saved to: ", C_RESET);
         else printf("  %s", s->is_sender ? "Transfer complete." : "Saved to: ");
