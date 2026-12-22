@@ -154,9 +154,9 @@ static const char *const app_css =
 typedef struct {
     double r, g, b;
 } rgb_t;
-#define RGB(h) { ((h) >> 16 & 255) / 255.0, ((h) >> 8 & 255) / 255.0, ((h) & 255) / 255.0 }
-static const rgb_t C_AI = RGB(0x141b2e), C_SEAM = RGB(0x2d3957), C_KINARI = RGB(0xece5d6),
-                   C_KIHADA = RGB(0xedb146), C_SHU = RGB(0xef5d47), C_ICON = RGB(0x182139);
+#define HEX_RGB(h) { ((h) >> 16 & 255) / 255.0, ((h) >> 8 & 255) / 255.0, ((h) & 255) / 255.0 }
+static const rgb_t C_AI = HEX_RGB(0x141b2e), C_SEAM = HEX_RGB(0x2d3957), C_KINARI = HEX_RGB(0xece5d6),
+                   C_KIHADA = HEX_RGB(0xedb146), C_SHU = HEX_RGB(0xef5d47), C_ICON = HEX_RGB(0x182139);
 
 static void set_rgb(cairo_t *cr, rgb_t c, double a)
 {

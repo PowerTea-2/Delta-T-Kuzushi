@@ -45,9 +45,12 @@ for r in "r1 r1w" "r2 r2w"; do set -- $r
     ip netns exec "$1" ip6tables -A FORWARD -i "$2" -p ipv6-icmp -j ACCEPT
     ip netns exec "$1" ip6tables -A FORWARD -i "$2" -j DROP
 done
-sleep 1
-ip netns exec a ping -6 -c1 -W2 2001:db8:1::2 >/dev/null && ip netns exec h1 ping -6 -c1 -W2 2001:db8:b::20 >/dev/null \
-    && echo "topology ok" || { echo "topology broken"; exit 1; }
+# links and neighbour discovery can take a moment on a busy runner
+topo_ok() {
+    ip netns exec a ping -6 -c1 -W1 2001:db8:1::2 >/dev/null && ip netns exec h1 ping -6 -c1 -W1 2001:db8:b::20 >/dev/null
+}
+for _ in 1 2 3 4 5 6 7 8 9 10; do topo_ok && break; sleep 1; done
+topo_ok && echo "topology ok" || { echo "topology broken"; exit 1; }
 
 # ---------------------------------------------------------------- helpers
 for h in A B H1 H2; do mkdir -p "$W/$h/.config/mpcp" "$W/$h/in"; printf 'nat_mode = direct\n' > "$W/$h/.config/mpcp/mpcp.conf"; done
