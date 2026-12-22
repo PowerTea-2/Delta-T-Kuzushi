@@ -3,7 +3,7 @@
 // The engine is Delta-T.c itself, compiled in: same protocol, files, contacts,
 // settings and log as the terminal program.  Network work runs on one worker
 // thread; what the engine prints is shown under "Details", its progress
-// drives the bar at the bottom.
+// drives the wire at the bottom.
 //
 // Build: make gui   (see the Makefile)
 #define DELTA_T_NO_MAIN
@@ -23,122 +23,172 @@
 #define APP_ID "io.github.powertea2.DeltaT"
 
 /* ---------------------------------------------------------------------
- * Look: dark, quiet, one accent colour
+ * Look.  Indigo-dyed cotton: the ground is ai (indigo); text and the main
+ * buttons are kinari (unbleached cotton).  Gold (kihada) marks what is live
+ * or proven: a paired contact, data moving, keyboard focus.  Vermilion (shu)
+ * marks faults.  Success is the normal state and needs no colour.
  * --------------------------------------------------------------------- */
-/* Monospace that looks right on both systems (Pango falls through the list). */
-#define MONO "\"Cascadia Mono\", Consolas, \"DejaVu Sans Mono\", monospace"
+/* Fixed-width text only where people compare characters: addresses,
+ * identities, codes.  Pango falls through the list. */
+#define MONO "\"Cascadia Mono\", \"JetBrains Mono\", Consolas, \"DejaVu Sans Mono\", monospace"
 
 static const char *const app_css =
-    "@define-color bg #0f1115;\n"
-    "@define-color side #121519;\n"
-    "@define-color card #161a20;\n"
-    "@define-color line #232831;\n"
-    "@define-color fg #e6e9ef;\n"
-    "@define-color muted #8b93a1;\n"
-    "@define-color accent #5ee6a0;\n"
-    "@define-color danger #ff6b6b;\n"
-    "window, .background { background-color: @bg; color: @fg; }\n"
-    "headerbar { background: @side; border: none; border-bottom: 1px solid @line; box-shadow: none;"
-    "  min-height: 42px; padding: 0 6px; }\n"
-    "headerbar .title { font-weight: 600; }\n"
-    "headerbar button { background: transparent; border-color: transparent; padding: 4px; }\n"
-    "headerbar button:hover { background: alpha(@fg, 0.07); }\n"
-    ".sidebar { background: @side; border-right: 1px solid @line; }\n"
-    ".sidebar list { background: transparent; }\n"
-    ".sidebar row { padding: 9px 14px; margin: 1px 10px; border-radius: 8px; color: @muted; }\n"
-    ".sidebar row:hover { background: alpha(@fg, 0.04); color: @fg; }\n"
-    ".sidebar row:selected { background: alpha(@accent, 0.12); color: @accent; }\n"
-    ".sidebar row:focus, list.items row:focus { outline-style: none; outline-width: 0; }\n"
-    ".brand { font-size: 16px; font-weight: 700; }\n"
-    ".h1 { font-size: 22px; font-weight: 700; }\n"
-    ".muted { color: @muted; }\n"
-    ".small { font-size: 12px; }\n"
+    "@define-color ai #141b2e;\n"
+    "@define-color ai_mid #1a2338;\n"
+    "@define-color ai_lift #232e49;\n"
+    "@define-color seam #2d3957;\n"
+    "@define-color kinari #ece5d6;\n"
+    "@define-color nezumi #8d96ae;\n"
+    "@define-color kihada #edb146;\n"
+    "@define-color shu #ef5d47;\n"
+    "window, .background { background-color: @ai; color: @kinari; }\n"
+    "decoration { border-radius: 9px 9px 0 0; box-shadow: 0 4px 14px 2px alpha(black, 0.5), 0 0 0 1px @seam; }\n"
+    "window.solid-csd decoration { border-radius: 0; box-shadow: none; border: 1px solid @seam; margin: 0;"
+    "  background-color: @ai; }\n"
+    "window.maximized decoration, window.tiled decoration { border-radius: 0; }\n"
+    "headerbar { background: @ai; background-image: none; border: none; border-bottom: 1px solid @seam;"
+    "  box-shadow: none; min-height: 42px; padding: 0 6px 0 14px; }\n"
+    "headerbar:backdrop { background: @ai; }\n"
+    "headerbar button.titlebutton { color: @nezumi; background: transparent; border: none; box-shadow: none;"
+    "  padding: 4px; }\n"
+    "headerbar button.titlebutton:hover { color: @kinari; background: alpha(@kinari, 0.07); }\n"
+    ".brand { font-weight: 800; font-size: 14px; }\n"
+    "stackswitcher button { background: transparent; border: none; border-radius: 0; box-shadow: none;"
+    "  color: @nezumi; font-weight: 600; padding: 0 13px; margin: 0; min-height: 41px; }\n"
+    "stackswitcher button:hover { color: @kinari; background: transparent; }\n"
+    "stackswitcher button:checked { color: @kinari; background: transparent; box-shadow: inset 0 -2px @kihada; }\n"
+    "stackswitcher button:backdrop { color: alpha(@nezumi, 0.8); }\n"
+    "stackswitcher button:checked:backdrop { color: alpha(@kinari, 0.8); }\n"
+    ".view-title, .h1 { font-size: 19px; font-weight: 700; }\n"
+    ".person { font-size: 21px; font-weight: 700; }\n"
+    ".muted { color: @nezumi; }\n"
+    ".small { font-size: 11.5px; }\n"
     ".strong { font-weight: 600; }\n"
-    ".card { background: @card; border: 1px solid @line; border-radius: 12px; padding: 18px; }\n"
-    ".card-title { font-weight: 700; font-size: 11px; color: @muted; }\n"
-    ".dropzone { border: 2px dashed #2c333e; border-radius: 12px; padding: 26px; background: alpha(@fg, 0.015); }\n"
-    ".dropzone.hover { border-color: @accent; background: alpha(@accent, 0.06); }\n"
-    "button { background: #1c2129; color: @fg; border: 1px solid @line; border-radius: 8px; padding: 6px 14px;"
-    "  box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; background-image: none; }\n"
-    "button:hover { background: #232934; }\n"
-    "button:active, button:checked { background: #191d24; }\n"
-    "button:disabled { color: alpha(@fg, 0.35); background: #171b21; }\n"
-    "button.suggested-action { background: @accent; color: #08120d; border-color: @accent; font-weight: 700;"
-    "  padding: 8px 22px; }\n"
-    "button.suggested-action:hover { background: shade(@accent, 1.08); }\n"
-    "button.suggested-action:disabled { background: alpha(@accent, 0.22); color: alpha(#08120d, 0.7);"
+    ".mono, .code { font-family: " MONO "; }\n"
+    ".mono { font-size: 12px; }\n"
+    ".num { font-feature-settings: \"tnum\"; }\n"
+    ".tile { background: @ai_mid; border: 1px solid @seam; border-radius: 10px; padding: 14px 16px; }\n"
+    ".tile-title { font-weight: 700; font-size: 13px; }\n"
+    ".listframe { background: @ai_mid; border: 1px solid @seam; border-radius: 10px; }\n"
+    ".dropzone { border: 1px dashed alpha(@nezumi, 0.5); border-radius: 8px; padding: 12px 14px;"
+    "  background: alpha(@ai, 0.6); }\n"
+    ".dropzone.hover { border-color: @kihada; background: alpha(@kihada, 0.07); }\n"
+    ".people { background: @ai_mid; border-right: 1px solid @seam; }\n"
+    ".people list { background: transparent; }\n"
+    ".people row { padding: 7px 10px; margin: 1px 8px; border-radius: 7px; color: @kinari; }\n"
+    ".people row:hover { background: alpha(@kinari, 0.04); }\n"
+    ".people row:selected { background: @ai_lift; color: @kinari; }\n"
+    ".people row:selected .muted { color: alpha(@kinari, 0.72); }\n"
+    ".seal { min-width: 9px; min-height: 9px; border-radius: 2px; background: @kihada; }\n"
+    ".seal.open, .seal.code { background: transparent; border: 1.5px solid @nezumi; min-width: 6px;"
+    "  min-height: 6px; }\n"
+    ".seal.code { border-style: dashed; }\n"
+    ".count { color: @kihada; font-weight: 700; font-size: 11.5px; }\n"
+    ".badge { border-radius: 4px; padding: 0 6px; font-size: 11px; font-weight: 700;"
+    "  background: alpha(@kihada, 0.14); color: @kihada; }\n"
+    ".state { font-weight: 800; font-size: 14px; color: @nezumi; }\n"
+    ".state.on { color: @kihada; }\n"
+    "button { background: @ai_lift; background-image: none; color: @kinari; border: 1px solid @seam;"
+    "  border-radius: 7px; padding: 4px 12px; min-height: 20px; box-shadow: none; text-shadow: none;"
+    "  -gtk-icon-shadow: none; }\n"
+    "button:hover { background: shade(@ai_lift, 1.18); }\n"
+    "button:active, button:checked { background: shade(@ai_lift, 0.88); }\n"
+    "button:disabled { color: alpha(@kinari, 0.32); background: alpha(@ai_lift, 0.45);"
+    "  border-color: alpha(@seam, 0.5); }\n"
+    "button.suggested-action { background: @kinari; color: @ai; border-color: @kinari; font-weight: 700;"
+    "  padding: 4px 18px; }\n"
+    "button.suggested-action:hover { background: #fffaf0; }\n"
+    "button.suggested-action:disabled { background: alpha(@kinari, 0.14); color: alpha(@kinari, 0.4);"
     "  border-color: transparent; }\n"
-    "button.destructive-action { background: transparent; color: @danger; border-color: alpha(@danger, 0.35); }\n"
-    "button.destructive-action:hover { background: alpha(@danger, 0.1); }\n"
-    "button.flat { background: transparent; border-color: transparent; }\n"
-    "button.flat:hover { background: alpha(@fg, 0.06); }\n"
-    "entry { background: #0f1217; color: @fg; border: 1px solid #2a313c; border-radius: 8px; padding: 4px 10px;"
-    "  min-height: 26px; box-shadow: none; caret-color: @accent; }\n"
-    "entry:focus { border-color: @accent; }\n"
-    "selection { background: alpha(@accent, 0.35); color: @fg; }\n"
-    "combobox button { padding: 4px 10px; min-height: 26px; }\n"
-    "menu, .menu, .context-menu { background: @card; border: 1px solid @line; padding: 4px; }\n"
-    "menuitem { padding: 6px 10px; border-radius: 6px; }\n"
-    "menuitem:hover { background: alpha(@accent, 0.15); color: @fg; }\n"
-    "spinbutton { background: #0f1217; color: @fg; border: 1px solid #2a313c; border-radius: 8px;"
-    "  caret-color: @accent; }\n"
-    "spinbutton:focus { border-color: @accent; }\n"
-    "spinbutton entry { border: none; background: transparent; color: @fg; min-width: 64px; }\n"
-    "spinbutton button { color: @muted; }\n"
-    "spinbutton button { border: none; background: transparent; border-radius: 0; }\n"
-    "switch { background: #2a313c; border: none; border-radius: 14px; min-width: 40px; min-height: 22px; }\n"
-    "switch:checked { background: @accent; }\n"
-    "switch slider { background: #e6e9ef; border: none; border-radius: 50%; min-width: 18px; min-height: 18px;"
+    "button.destructive-action { background: transparent; color: @shu; border-color: alpha(@shu, 0.45); }\n"
+    "button.destructive-action:hover { background: alpha(@shu, 0.1); }\n"
+    "button.flat { background: transparent; border-color: transparent; color: @nezumi; }\n"
+    "button.flat:hover { background: alpha(@kinari, 0.06); color: @kinari; }\n"
+    "button.flat:disabled { background: transparent; color: alpha(@nezumi, 0.4); }\n"
+    "button.small { padding: 0 8px; min-height: 18px; font-size: 11.5px; }\n"
+    "button.flat:checked { background: alpha(@kinari, 0.08); color: @kinari; }\n"
+    ".details-pane { border-top: 1px solid @seam; }\n"
+    "button:focus, switch:focus, stackswitcher button:focus { outline-color: alpha(@kihada, 0.85);"
+    "  outline-style: solid; outline-width: 2px; outline-offset: 1px; }\n"
+    "row:focus { outline-color: alpha(@kihada, 0.7); outline-style: solid; outline-width: 1px;"
+    "  outline-offset: -2px; }\n"
+    "entry, spinbutton { background: @ai; color: @kinari; border: 1px solid @seam; border-radius: 7px;"
+    "  box-shadow: none; caret-color: @kihada; }\n"
+    "entry { padding: 3px 10px; min-height: 26px; }\n"
+    "entry:focus, spinbutton:focus { border-color: @kihada; }\n"
+    "entry:disabled, spinbutton:disabled { color: alpha(@kinari, 0.4); background: alpha(@ai, 0.5); }\n"
+    "spinbutton entry { border: none; background: transparent; min-width: 56px; }\n"
+    "spinbutton button { border: none; background: transparent; color: @nezumi; border-radius: 0; }\n"
+    "spinbutton button:hover { color: @kinari; }\n"
+    "selection, entry selection, label selection { background: alpha(@kihada, 0.35); color: @kinari; }\n"
+    "combobox button { padding: 3px 10px; min-height: 22px; }\n"
+    "menu, .menu, .context-menu { background: @ai_mid; border: 1px solid @seam; padding: 4px; }\n"
+    "menuitem { padding: 6px 12px; border-radius: 6px; color: @kinari; }\n"
+    "menuitem:hover { background: @ai_lift; }\n"
+    "switch { background: @seam; border: none; border-radius: 12px; min-width: 34px; min-height: 18px; }\n"
+    "switch:checked { background: @kihada; }\n"
+    "switch slider { background: @kinari; border: none; border-radius: 50%; min-width: 14px; min-height: 14px;"
     "  margin: 2px; box-shadow: none; }\n"
-    "progressbar trough { background: #1d222a; border: none; border-radius: 2px; min-height: 4px; }\n"
-    "progressbar progress { background-image: linear-gradient(to right, #7cf2b4, #2fbfa0); border: none;"
-    "  border-radius: 2px; min-height: 4px; }\n"
-    ".footer { background: @side; border-top: 1px solid @line; padding: 8px 16px; }\n"
-    ".details, .details text { background: #0b0d10; color: #aab2bf; font-family: " MONO "; font-size: 11px; }\n"
-    ".code { font-family: " MONO "; color: @accent; }\n"
-    ".bigcode { font-family: " MONO "; font-size: 24px; font-weight: 700; color: @accent; }\n"
-    ".badge { border-radius: 10px; padding: 1px 8px; font-size: 11px; background: alpha(@accent, 0.12); color: @accent; }\n"
-    ".badge.dim { background: alpha(@fg, 0.06); color: @muted; }\n"
-    ".badge.fail { background: alpha(@danger, 0.12); color: @danger; }\n"
-    "list.items { background: transparent; }\n"
-    "list.items row { background: @card; color: @fg; border: 1px solid @line; border-radius: 10px;"
-    "  margin-bottom: 8px; padding: 12px 14px; }\n"
-    "list.items row:hover { background: #191e25; }\n"
-    ".dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @muted; }\n"
-    ".dot.busy { background: @accent; }\n"
-    ".dot.error { background: @danger; }\n"
-    ".error { color: @danger; }\n"
-    ".ok { color: @accent; }\n"
+    "progressbar.wire trough { background: transparent; border: none; border-radius: 0; min-height: 2px; }\n"
+    "progressbar.wire progress { background: @kihada; background-image: none; border: none; border-radius: 0;"
+    "  min-height: 2px; }\n"
+    ".footer { background: @ai_mid; border-top: 1px solid @seam; }\n"
+    ".footer-row { padding: 5px 10px 5px 14px; }\n"
+    ".details, .details text { background: #0f1526; color: #a9b3c9; font-family: " MONO "; font-size: 11px; }\n"
+    ".bigcode { font-family: " MONO "; font-size: 22px; font-weight: 700; color: @kihada; }\n"
+    "list { background: transparent; color: @kinari; }\n"
+    "list row { color: @kinari; }\n"
+    "list.rows row { background: transparent; padding: 8px 14px; border-bottom: 1px solid alpha(@seam, 0.55); }\n"
+    "list.rows row:hover { background: alpha(@kinari, 0.025); }\n"
+    ".tag { font-size: 11px; font-weight: 700; color: @shu; }\n"
+    ".error { color: @shu; }\n"
+    ".ok { color: @kihada; }\n"
     "scrollbar { background: transparent; border: none; }\n"
-    "scrollbar slider { background: #2a313c; border: none; border-radius: 6px; min-width: 6px; min-height: 24px; }\n"
-    "tooltip { background: @card; color: @fg; border: 1px solid @line; }\n"
-    "separator { background: @line; }\n";
+    "scrollbar slider { background: alpha(@nezumi, 0.35); border: none; border-radius: 6px; min-width: 5px;"
+    "  min-height: 24px; }\n"
+    "scrollbar slider:hover { background: alpha(@nezumi, 0.6); }\n"
+    "tooltip, tooltip.background { background: @ai_lift; color: @kinari; border: 1px solid @seam; }\n"
+    "separator { background: @seam; min-height: 1px; min-width: 1px; }\n";
 
-/* The app icon (same drawing as packaging/icons/delta-t.svg). */
-static void draw_logo(cairo_t *cr, double size)
+/* The same colours for drawing. */
+typedef struct {
+    double r, g, b;
+} rgb_t;
+#define RGB(h) { ((h) >> 16 & 255) / 255.0, ((h) >> 8 & 255) / 255.0, ((h) & 255) / 255.0 }
+static const rgb_t C_AI = RGB(0x141b2e), C_SEAM = RGB(0x2d3957), C_KINARI = RGB(0xece5d6),
+                   C_KIHADA = RGB(0xedb146), C_SHU = RGB(0xef5d47), C_ICON = RGB(0x182139);
+
+static void set_rgb(cairo_t *cr, rgb_t c, double a)
 {
-    cairo_save(cr);
-    cairo_scale(cr, size / 256.0, size / 256.0);
-    double x = 8, y = 8, w = 240, h = 240, r = 56;
+    cairo_set_source_rgba(cr, c.r, c.g, c.b, a);
+}
+
+static void rounded(cairo_t *cr, double x, double y, double w, double h, double r)
+{
     cairo_new_sub_path(cr);
     cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
     cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
     cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
     cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
     cairo_close_path(cr);
-    cairo_pattern_t *bg = cairo_pattern_create_linear(0, 0, 0, 256);
-    cairo_pattern_add_color_stop_rgb(bg, 0, 0x1a / 255.0, 0x1f / 255.0, 0x27 / 255.0);
-    cairo_pattern_add_color_stop_rgb(bg, 1, 0x0c / 255.0, 0x0e / 255.0, 0x12 / 255.0);
-    cairo_set_source(cr, bg);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgb(cr, 0x2a / 255.0, 0x31 / 255.0, 0x3c / 255.0);
-    cairo_set_line_width(cr, 1.5);
-    cairo_stroke(cr);
-    cairo_pattern_destroy(bg);
-    cairo_pattern_t *ac = cairo_pattern_create_linear(0, 0, 256, 256);
-    cairo_pattern_add_color_stop_rgb(ac, 0, 0x7c / 255.0, 0xf2 / 255.0, 0xb4 / 255.0);
-    cairo_pattern_add_color_stop_rgb(ac, 1, 0x2f / 255.0, 0xbf / 255.0, 0xa0 / 255.0);
-    cairo_set_source(cr, ac);
+}
+
+/* The delta: an outlined triangle around a solid one (as in
+ * packaging/icons/delta-t.svg).  tile: on the app icon's rounded square. */
+static void draw_logo(cairo_t *cr, double size, bool tile)
+{
+    cairo_save(cr);
+    cairo_scale(cr, size / 256.0, size / 256.0);
+    if (tile) {
+        rounded(cr, 8, 8, 240, 240, 56);
+        set_rgb(cr, C_ICON, 1);
+        cairo_fill(cr);
+        rounded(cr, 8.75, 8.75, 238.5, 238.5, 55.25);
+        set_rgb(cr, C_SEAM, 1);
+        cairo_set_line_width(cr, 1.5);
+        cairo_stroke(cr);
+    }
+    set_rgb(cr, C_KIHADA, 1);
     cairo_move_to(cr, 128, 58);
     cairo_line_to(cr, 198, 186);
     cairo_line_to(cr, 58, 186);
@@ -151,7 +201,6 @@ static void draw_logo(cairo_t *cr, double size)
     cairo_line_to(cr, 104, 166);
     cairo_close_path(cr);
     cairo_fill(cr);
-    cairo_pattern_destroy(ac);
     cairo_restore(cr);
 }
 
@@ -159,19 +208,20 @@ static GdkPixbuf *logo_pixbuf(int size)
 {
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t *cr = cairo_create(s);
-    draw_logo(cr, size);
+    draw_logo(cr, size, true);
     cairo_destroy(cr);
     GdkPixbuf *pb = gdk_pixbuf_get_from_surface(s, 0, 0, size, size);
     cairo_surface_destroy(s);
     return pb;
 }
 
-static gboolean on_logo_draw(GtkWidget *w, cairo_t *cr, gpointer d)
+static gboolean on_mark_draw(GtkWidget *w, cairo_t *cr, gpointer d)
 {
     (void)d;
-    draw_logo(cr, gtk_widget_get_allocated_width(w));
+    draw_logo(cr, gtk_widget_get_allocated_width(w), false);
     return FALSE;
 }
+
 
 /* ---------------------------------------------------------------------
  * State
@@ -202,7 +252,7 @@ typedef struct {
     GtkWidget *code_entry;   /* one-time code to clear once used */
 } job_t;
 
-static GtkWidget *win, *stack, *nav;
+static GtkWidget *win, *stack;
 static mpcp_config_t g_cfg;  /* settings as saved */
 static mpcp_config_t g_wcfg; /* the running job's copy (holds the one-time code) */
 static int busy_op = OP_NONE;
@@ -211,9 +261,29 @@ static GPtrArray *busy_widgets; /* made insensitive while a job runs */
 static char last_saved[PATH_MAX];
 
 /* footer */
-static GtkWidget *f_dot, *f_status, *f_detail, *f_bar, *f_rate, *f_cancel, *f_open, *f_addrs, *f_addrs_row;
+static GtkWidget *f_wire, *f_status, *f_detail, *f_bar, *f_rate, *f_info, *f_cancel, *f_open, *f_addrs, *f_addrs_row;
 static GtkWidget *details_rev, *details_view;
 static GString *out_line, *addrs;
+
+/* People: the contacts column and the selected person's page */
+static struct {
+    GtkWidget *list, *any, *pair, *me;
+    GtkWidget *name, *seal, *state, *addr_k, *addr, *id_k, *id, *edit, *remove, *hist;
+    char alias[ALIAS_LEN]; /* the selected contact; "" = someone with a one-time code */
+    bool syncing;          /* the list is being rebuilt */
+    bool chosen;           /* a row was picked: keep it */
+} pp;
+
+static struct {
+    GtkWidget *drop, *empty, *chosen, *name, *info, *addr_box, *addr, *code_box, *code, *noaddr, *err, *go;
+    char path[PATH_MAX];
+} snd;
+
+static struct {
+    GtkWidget *dir_btn, *code_box, *code, *addr_box, *addr, *collect_box, *all, *collect, *wait, *err;
+    char dir[PATH_MAX];
+    bool picked; /* chosen here; otherwise the download folder from Settings */
+} rcv;
 
 /* progress, written by the engine thread */
 typedef struct {
@@ -230,6 +300,12 @@ static void start_job(job_t *j);
 static void server_refresh(void);
 static void inbox_refresh(void);
 static void outbox_list(void);
+static void history_fill(void);
+static int queued_for(const char *alias);
+static void contact_edit(GtkButton *b, gpointer d);
+static void contact_remove(GtkButton *b, gpointer d);
+static void contact_add(GtkButton *b, gpointer d);
+static void pair_open(GtkButton *b, gpointer d);
 typedef struct ob_copy ob_copy_t;
 static ob_copy_t *ob_copy; /* a copy into the outbox in progress, NULL when idle */
 
@@ -253,18 +329,23 @@ static void label_text(GtkWidget *l, const char *s)
     g_free(v);
 }
 
+/* cls: style classes, separated by spaces. */
+static void add_classes(GtkWidget *w, const char *cls)
+{
+    if (!cls) return;
+    char **v = g_strsplit(cls, " ", -1);
+    for (char **t = v; *t; t++)
+        if (**t) add_class(w, *t);
+    g_strfreev(v);
+}
+
 static GtkWidget *label(const char *text, const char *cls)
 {
     GtkWidget *l = gtk_label_new(NULL);
     if (text) label_text(l, text);
     gtk_label_set_xalign(GTK_LABEL(l), 0);
     gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
-    if (cls) {
-        char **v = g_strsplit(cls, " ", -1);
-        for (char **t = v; *t; t++)
-            if (**t) add_class(l, *t);
-        g_strfreev(v);
-    }
+    add_classes(l, cls);
     return l;
 }
 
@@ -281,64 +362,87 @@ static GtkWidget *hbox(int spacing)
 static GtkWidget *button(const char *text, const char *cls, GCallback cb, gpointer data)
 {
     GtkWidget *b = gtk_button_new_with_label(text);
-    if (cls) add_class(b, cls);
+    add_classes(b, cls);
     if (cb) g_signal_connect(b, "clicked", cb, data);
     return b;
 }
 
+/* A panel of related controls, titled in sentence case. */
 static GtkWidget *card(const char *title)
 {
-    GtkWidget *c = vbox(12);
-    add_class(c, "card");
-    if (title) {
-        char *up = g_utf8_strup(title, -1);
-        gtk_box_pack_start(GTK_BOX(c), label(up, "card-title"), FALSE, FALSE, 0);
-        g_free(up);
-    }
+    GtkWidget *c = vbox(10);
+    add_class(c, "tile");
+    if (title) gtk_box_pack_start(GTK_BOX(c), label(title, "tile-title"), FALSE, FALSE, 0);
     return c;
 }
 
-/* A labelled control: name (and a hint below it) on the left. */
+/* A short name before a control, on one line. */
+static GtkWidget *line(const char *name, GtkWidget *control)
+{
+    GtkWidget *row = hbox(10), *n = label(name, "muted small");
+    gtk_label_set_line_wrap(GTK_LABEL(n), FALSE);
+    gtk_label_set_width_chars(GTK_LABEL(n), 11);
+    gtk_box_pack_start(GTK_BOX(row), n, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), control, TRUE, TRUE, 0);
+    return row;
+}
+
+/* A setting: its name and what it does on the left, the control on the
+ * right.  Switches and numbers keep their size; the rest take the room. */
 static GtkWidget *field(const char *name, const char *hint, GtkWidget *control)
 {
-    GtkWidget *row = hbox(16), *left = vbox(2);
-    GtkWidget *n = label(name, "strong");
-    gtk_box_pack_start(GTK_BOX(left), n, FALSE, FALSE, 0);
+    GtkWidget *row = hbox(14), *left = vbox(1);
+    gtk_box_pack_start(GTK_BOX(left), label(name, "strong"), FALSE, FALSE, 0);
     if (hint) {
         GtkWidget *h = label(hint, "muted small");
         gtk_label_set_max_width_chars(GTK_LABEL(h), 30);
         gtk_box_pack_start(GTK_BOX(left), h, FALSE, FALSE, 0);
     }
-    gtk_widget_set_size_request(left, 190, -1);
-    gtk_box_pack_start(GTK_BOX(row), left, FALSE, FALSE, 0);
+    bool compact = GTK_IS_SWITCH(control) || GTK_IS_SPIN_BUTTON(control);
+    if (!compact) gtk_widget_set_size_request(left, 150, -1);
+    gtk_box_pack_start(GTK_BOX(row), left, compact, compact, 0);
     gtk_widget_set_valign(control, GTK_ALIGN_CENTER);
-    gtk_box_pack_start(GTK_BOX(row), control, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(row), control, !compact, !compact, 0);
     return row;
 }
 
-/* A page: title, intro, content column; scrolls when the window is small. */
+/* A view: its title, one line on what it is for, actions on the right. */
 static GtkWidget *page(const char *title, const char *intro, GtkWidget **content, GtkWidget **header_end)
 {
-    GtkWidget *col = vbox(18);
-    gtk_widget_set_margin_start(col, 32);
-    gtk_widget_set_margin_end(col, 32);
-    gtk_widget_set_margin_top(col, 26);
-    gtk_widget_set_margin_bottom(col, 26);
-    GtkWidget *head = hbox(8);
-    gtk_box_pack_start(GTK_BOX(head), label(title, "h1"), TRUE, TRUE, 0);
+    GtkWidget *col = vbox(14);
+    gtk_widget_set_margin_start(col, 22);
+    gtk_widget_set_margin_end(col, 22);
+    gtk_widget_set_margin_top(col, 16);
+    gtk_widget_set_margin_bottom(col, 18);
+    GtkWidget *head = hbox(16), *tt = vbox(2);
+    gtk_box_pack_start(GTK_BOX(tt), label(title, "view-title"), FALSE, FALSE, 0);
+    if (intro) {
+        GtkWidget *i = label(intro, "muted small");
+        gtk_label_set_max_width_chars(GTK_LABEL(i), 110);
+        gtk_box_pack_start(GTK_BOX(tt), i, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(head), tt, TRUE, TRUE, 0);
     if (header_end) {
         *header_end = hbox(8);
+        gtk_widget_set_valign(*header_end, GTK_ALIGN_CENTER);
         gtk_box_pack_end(GTK_BOX(head), *header_end, FALSE, FALSE, 0);
     }
-    GtkWidget *top = vbox(4);
-    gtk_box_pack_start(GTK_BOX(top), head, FALSE, FALSE, 0);
-    if (intro) gtk_box_pack_start(GTK_BOX(top), label(intro, "muted"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), top, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), head, FALSE, FALSE, 0);
     *content = col;
-    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_container_add(GTK_CONTAINER(sw), col);
-    return sw;
+    return col;
+}
+
+/* A button whose text may be long (a name, a path): cut, not widened.  A
+ * path is cut in the middle and starts at the left.  gtk_button_set_label()
+ * can replace the label, so it is set up again each time. */
+static void button_text(GtkWidget *b, const char *text, PangoEllipsizeMode mode, int max_chars)
+{
+    gtk_button_set_label(GTK_BUTTON(b), text);
+    GtkWidget *l = gtk_bin_get_child(GTK_BIN(b));
+    if (!GTK_IS_LABEL(l)) return;
+    gtk_label_set_ellipsize(GTK_LABEL(l), mode);
+    gtk_label_set_max_width_chars(GTK_LABEL(l), max_chars);
+    if (mode == PANGO_ELLIPSIZE_MIDDLE) gtk_label_set_xalign(GTK_LABEL(l), 0);
 }
 
 static void busy_track(GtkWidget *w)
@@ -414,12 +518,108 @@ static void human_size(uint64_t b, char *out, size_t cap)
 static int orig_out = -1;
 static int out_pipe[2] = { -1, -1 };
 
+/* ---------------------------------------------------------------------
+ * The wire: a row of identical cells in the footer, as every datagram
+ * Delta-T sends is the same size and looks the same.  Dim when idle; one
+ * cell sweeps while it waits for the other side; cells flicker at random
+ * while data flows (data and decoys cannot be told apart); vermilion after
+ * a failure.
+ * --------------------------------------------------------------------- */
+enum { WIRE_IDLE,
+       WIRE_WAIT,
+       WIRE_LIVE,
+       WIRE_DONE,
+       WIRE_FAIL };
+#define WIRE_CELLS 12
+#define WIRE_CW 5.0
+#define WIRE_GAP 2.0
+
+static struct {
+    int state;
+    guint timer, step;
+    gint64 since;
+    bool on[WIRE_CELLS];
+} wire;
+
+/* The desktop's choice: no animations means none here either. */
+static bool animations_on(void)
+{
+    gboolean on = TRUE;
+    g_object_get(gtk_settings_get_default(), "gtk-enable-animations", &on, NULL);
+    return on;
+}
+
+static gboolean wire_tick(gpointer d)
+{
+    (void)d;
+    wire.step++;
+    if (wire.state == WIRE_LIVE)
+        for (int i = 0; i < WIRE_CELLS; i++) wire.on[i] = g_random_int_range(0, 100) < 45;
+    if (wire.state == WIRE_DONE && g_get_monotonic_time() - wire.since > 1500000) wire.state = WIRE_IDLE;
+    if (f_wire) gtk_widget_queue_draw(f_wire);
+    bool moving = (wire.state == WIRE_WAIT || wire.state == WIRE_LIVE) && animations_on();
+    if (moving || wire.state == WIRE_DONE) return G_SOURCE_CONTINUE;
+    wire.timer = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void wire_set(int state)
+{
+    if (state == wire.state) return;
+    wire.state = state;
+    wire.since = g_get_monotonic_time();
+    wire.step = 0;
+    for (int i = 0; i < WIRE_CELLS; i++) wire.on[i] = i % 3 == 0;
+    if (state != WIRE_IDLE && state != WIRE_FAIL && !wire.timer) wire.timer = g_timeout_add(90, wire_tick, NULL);
+    if (f_wire) gtk_widget_queue_draw(f_wire);
+}
+
+static gboolean on_wire_draw(GtkWidget *w, cairo_t *cr, gpointer d)
+{
+    (void)d;
+    const double ch = 12;
+    double y = (gtk_widget_get_allocated_height(w) - ch) / 2;
+    bool moving = animations_on();
+    int head = moving ? (int)(wire.step % (WIRE_CELLS + 5)) : 0;
+    for (int i = 0; i < WIRE_CELLS; i++) {
+        double x = i * (WIRE_CW + WIRE_GAP), a = 0;
+        rgb_t c = C_KIHADA;
+        switch (wire.state) {
+        case WIRE_WAIT:
+            if (head - i >= 0 && head - i < 4) a = 1.0 - (head - i) * 0.28;
+            break;
+        case WIRE_LIVE: a = (moving ? wire.on[i] : i % 2 == 0) ? 1 : 0; break;
+        case WIRE_DONE: a = 1; break;
+        case WIRE_FAIL:
+            c = C_SHU;
+            a = 1;
+            break;
+        default: break;
+        }
+        set_rgb(cr, C_SEAM, 1);
+        cairo_rectangle(cr, x, y, WIRE_CW, ch);
+        cairo_fill(cr);
+        if (a > 0) {
+            set_rgb(cr, c, a);
+            cairo_rectangle(cr, x, y, WIRE_CW, ch);
+            cairo_fill(cr);
+        }
+    }
+    return FALSE;
+}
+
+/* The footer's status: what is happening, and a detail after it.
+ * state: "busy" (waiting for the other side), "error" or NULL. */
 static void status_set(const char *state, const char *text, const char *detail)
 {
-    GtkStyleContext *c = gtk_widget_get_style_context(f_dot);
-    gtk_style_context_remove_class(c, "busy");
+    GtkStyleContext *c = gtk_widget_get_style_context(f_status);
     gtk_style_context_remove_class(c, "error");
-    if (state) gtk_style_context_add_class(c, state);
+    if (state && !strcmp(state, "error")) {
+        gtk_style_context_add_class(c, "error");
+        wire_set(WIRE_FAIL);
+    } else if (state && !strcmp(state, "busy")) {
+        wire_set(WIRE_WAIT);
+    }
     if (text) label_text(f_status, text);
     if (detail) label_text(f_detail, detail);
 }
@@ -467,8 +667,9 @@ static void out_handle_line(char *l)
             g_mutex_lock(&prog_mu);
             prog.fresh = false; /* its last progress update is old news now */
             g_mutex_unlock(&prog_mu);
-            gtk_widget_hide(f_bar);
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(f_bar), 0);
             gtk_widget_hide(f_rate);
+            wire_set(WIRE_WAIT);
             inbox_refresh();
             server_refresh();
             outbox_list();
@@ -592,23 +793,23 @@ static gboolean progress_tick(gpointer d)
     g_mutex_unlock(&prog_mu);
     if (!fresh) return G_SOURCE_CONTINUE;
     double frac = p.total ? (double)p.done / (double)p.total : 1.0;
-    gtk_widget_show(f_bar);
-    gtk_widget_show(f_rate);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(f_bar), frac > 1.0 ? 1.0 : frac);
-    char a[32], b[32], r[160];
+    gtk_widget_show(f_rate);
+    char a[32], b[32], r[160], rs[32];
     human_size(p.done, a, sizeof(a));
     human_size(p.total, b, sizeof(b));
     double rate = p.rate;
-    char rs[32];
     human_size((uint64_t)rate, rs, sizeof(rs));
     if (p.final || p.total <= p.done || rate <= 0) {
         snprintf(r, sizeof(r), "%s of %s", a, b);
     } else {
         unsigned left = (unsigned)((double)(p.total - p.done) / rate);
-        snprintf(r, sizeof(r), "%s of %s  ·  %s/s  ·  %u:%02u left", a, b, rs, left / 60, left % 60);
+        snprintf(r, sizeof(r), "%s of %s     %s/s     %u:%02u left", a, b, rs, left / 60, left % 60);
     }
     label_text(f_rate, r);
     label_text(f_status, p.sending ? "Sending" : "Receiving");
+    if (busy_op != OP_SERVER) gtk_widget_hide(f_addrs_row); /* connected: no longer needed */
+    wire_set(WIRE_LIVE);
     return G_SOURCE_CONTINUE;
 }
 
@@ -709,8 +910,9 @@ static void set_busy(int op)
     for (guint i = 0; i < busy_widgets->len; i++)
         gtk_widget_set_sensitive(g_ptr_array_index(busy_widgets, i), op == OP_NONE);
     gtk_widget_set_visible(f_cancel, op != OP_NONE);
+    gtk_widget_set_visible(f_info, op == OP_NONE);
     if (op == OP_NONE) {
-        gtk_widget_hide(f_bar);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(f_bar), 0);
         gtk_widget_hide(f_rate);
         label_text(f_rate, "");
     }
@@ -818,6 +1020,7 @@ static gboolean job_done(gpointer data)
         state = "error";
     }
     status_set(state, msg, hint ? hint : (last_saved[0] && (j->rc == MPCP_OK || j->got)) ? last_saved : NULL);
+    if (!state) wire_set((j->rc == MPCP_OK || j->got) && !stopped && op != OP_SERVER ? WIRE_DONE : WIRE_IDLE);
     gtk_widget_set_visible(f_open, last_saved[0] && (j->rc == MPCP_OK || j->got));
     if (op == OP_PAIR) pair_finished(j);
     if (j->rc == MPCP_OK && j->code_entry) gtk_entry_set_text(GTK_ENTRY(j->code_entry), "");
@@ -863,26 +1066,283 @@ static void copy_entry(GtkButton *b, gpointer entry)
     copy_text(gtk_entry_get_text(GTK_ENTRY(entry)));
 }
 
-/* Code entry with New code / Copy buttons. */
-static GtkWidget *code_row(GtkWidget **entry)
+/* A one-time code in a tile: its name and actions above, the entry below. */
+static GtkWidget *code_field(GtkWidget **entry)
 {
-    GtkWidget *row = hbox(8);
+    GtkWidget *f = vbox(4), *top = hbox(4);
+    GtkWidget *n = label("One-time code", "muted small");
+    gtk_label_set_line_wrap(GTK_LABEL(n), FALSE);
+    gtk_box_pack_start(GTK_BOX(top), n, TRUE, TRUE, 0);
     *entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(*entry), "e.g. orbit-velvet-...  (8 words)");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(*entry), "Type the code you were given, or press New");
+    gtk_widget_set_tooltip_text(*entry, "Eight words, e.g. orbit-velvet-... Both sides type the same code.");
+    gtk_entry_set_width_chars(GTK_ENTRY(*entry), 8);
     add_class(*entry, "code");
-    gtk_box_pack_start(GTK_BOX(row), *entry, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(row), button("New", NULL, G_CALLBACK(new_code), *entry), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), button("Copy", NULL, G_CALLBACK(copy_entry), *entry), FALSE, FALSE, 0);
-    return row;
+    gtk_box_pack_end(GTK_BOX(top), button("Copy", "flat small", G_CALLBACK(copy_entry), *entry), FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top), button("New", "flat small", G_CALLBACK(new_code), *entry), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(f), top, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(f), *entry, FALSE, FALSE, 0);
+    return f;
 }
 
 /* ---------------------------------------------------------------------
- * Send
+ * The transaction log, read for Activity, each person's history and the
+ * server's refused connections
  * --------------------------------------------------------------------- */
-static struct {
-    GtkWidget *drop, *empty, *chosen, *name, *info, *to, *code_box, *addr, *code, *err, *go;
-    char path[PATH_MAX];
-} snd;
+typedef struct {
+    char what[16], peer[80], name[300], status[120], note[200], addr[80];
+    uint64_t size;
+    gint64 when; /* Unix time; 0 = unreadable */
+} lg_entry_t;
+
+static GArray *lg_cache; /* newest first */
+
+/* key="quoted" or key=token from a log line. */
+static void log_field(const char *line, const char *key, char *out, size_t cap)
+{
+    out[0] = '\0';
+    char k[32];
+    snprintf(k, sizeof(k), " %s=", key);
+    const char *p = strstr(line, k);
+    if (!p) return;
+    p += strlen(k);
+    size_t n;
+    if (*p == '"') {
+        p++;
+        const char *e = strchr(p, '"');
+        n = e ? (size_t)(e - p) : strlen(p);
+    } else {
+        n = strcspn(p, " ");
+    }
+    snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), p);
+}
+
+static void log_load(void)
+{
+    if (!lg_cache) lg_cache = g_array_new(FALSE, TRUE, sizeof(lg_entry_t));
+    g_array_set_size(lg_cache, 0);
+    FILE *f = fopen(g_cfg.log_file, "r");
+    if (!f) return;
+    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0]) g_ptr_array_add(lines, g_strdup(line));
+        if (lines->len > 1100) g_ptr_array_remove_range(lines, 0, 100);
+    }
+    fclose(f);
+    for (guint i = lines->len; i-- > 0;) {
+        const char *l = g_ptr_array_index(lines, i);
+        lg_entry_t e;
+        memset(&e, 0, sizeof(e));
+        char ts[40] = "", size[32];
+        if (sscanf(l, "%39s %15s", ts, e.what) != 2) continue;
+        log_field(l, "peer", e.peer, sizeof(e.peer));
+        log_field(l, "name", e.name, sizeof(e.name));
+        log_field(l, "status", e.status, sizeof(e.status));
+        log_field(l, "note", e.note, sizeof(e.note));
+        log_field(l, "addr", e.addr, sizeof(e.addr));
+        log_field(l, "size", size, sizeof(size));
+        e.size = strtoull(size, NULL, 10);
+        GDateTime *dt = g_date_time_new_from_iso8601(ts, NULL);
+        if (dt) {
+            e.when = g_date_time_to_unix(dt);
+            g_date_time_unref(dt);
+        }
+        g_array_append_val(lg_cache, e);
+    }
+    g_ptr_array_unref(lines);
+}
+
+/* As short as it can be: 14:32 today, Mon 14:32 this week, 21 Dec. */
+static void when_text(gint64 t, char *out, size_t cap)
+{
+    snprintf(out, cap, "-");
+    GDateTime *d = t ? g_date_time_new_from_unix_local(t) : NULL, *now = g_date_time_new_now_local();
+    if (d && now) {
+        const char *fmt = "%e %b %Y";
+        if (g_date_time_get_year(d) == g_date_time_get_year(now)) {
+            int dd = g_date_time_get_day_of_year(now) - g_date_time_get_day_of_year(d);
+            fmt = dd == 0 ? "%H:%M" : dd > 0 && dd < 6 ? "%a %H:%M" : "%e %b";
+        }
+        char *s = g_date_time_format(d, fmt);
+        if (s) snprintf(out, cap, "%s", s[0] == ' ' ? s + 1 : s);
+        g_free(s);
+    }
+    if (d) g_date_time_unref(d);
+    if (now) g_date_time_unref(now);
+}
+
+/* What an entry says, in words; with_peer: name the other side. */
+static void log_title(const lg_entry_t *e, bool with_peer, char *t, size_t cap)
+{
+    const char *nm = e->name[0] ? e->name : "(nothing)", *who = strcmp(e->peer, "-") ? e->peer : e->addr;
+    const char *w = e->what;
+    bool nothing = strstr(e->note, "nothing queued") != NULL;
+    if (!strcmp(w, "SEND") && nothing) {
+        if (with_peer) snprintf(t, cap, "Nothing queued when %s asked", who);
+        else snprintf(t, cap, "Nothing queued when they asked");
+    } else if (!strcmp(w, "RECV") && nothing) {
+        if (with_peer) snprintf(t, cap, "Nothing queued for you on %s", who);
+        else snprintf(t, cap, "Nothing queued for you on their server");
+    } else if (!strcmp(w, "SEND")) {
+        if (with_peer) snprintf(t, cap, "Sent %s to %s", nm, who);
+        else snprintf(t, cap, "Sent %s", nm);
+    } else if (!strcmp(w, "RECV")) {
+        if (with_peer) snprintf(t, cap, "Received %s from %s", nm, who);
+        else snprintf(t, cap, "Received %s", nm);
+    } else if (!strcmp(w, "QUEUE")) {
+        if (with_peer) snprintf(t, cap, "Queued %s for %s", nm, who);
+        else snprintf(t, cap, "Queued %s on your server", nm);
+    } else if (!strcmp(w, "UNQUEUE")) {
+        if (with_peer) snprintf(t, cap, "Took %s out of %s's queue", nm, who);
+        else snprintf(t, cap, "Took %s out of their queue", nm);
+    } else if (!strcmp(w, "PAIR")) {
+        if (with_peer) snprintf(t, cap, "Paired with %s", who);
+        else snprintf(t, cap, "Paired");
+    } else if (!strcmp(w, "RELEASE")) {
+        if (with_peer) snprintf(t, cap, "Released %s from %s", nm, who);
+        else snprintf(t, cap, "Released %s from quarantine", nm);
+    } else if (!strcmp(w, "DELETE")) {
+        snprintf(t, cap, "Deleted %s from quarantine", nm);
+    } else if (!strcmp(w, "REJECT")) {
+        snprintf(t, cap, "Refused a connection from %s", e->addr);
+    } else if (!strcmp(w, "TAMPER")) {
+        if (with_peer) snprintf(t, cap, "Blocked meddling during the session with %s", who);
+        else snprintf(t, cap, "Blocked meddling during a session");
+    } else {
+        snprintf(t, cap, "%s %s", w, nm);
+    }
+}
+
+static GtkWidget *cell(const char *text, const char *cls, int chars, float xalign)
+{
+    GtkWidget *l = label(text, cls);
+    gtk_label_set_line_wrap(GTK_LABEL(l), FALSE);
+    gtk_label_set_width_chars(GTK_LABEL(l), chars);
+    gtk_label_set_xalign(GTK_LABEL(l), xalign);
+    gtk_widget_set_valign(l, GTK_ALIGN_START);
+    return l;
+}
+
+/* One entry on one line: when, what, size, and a tag when it failed. */
+static GtkWidget *log_row(const lg_entry_t *e, bool with_peer)
+{
+    char title[500], when[48], sz[32] = "", tip[400];
+    log_title(e, with_peer, title, sizeof(title));
+    when_text(e->when, when, sizeof(when));
+    if (e->size) human_size(e->size, sz, sizeof(sz));
+    bool tamper = !strcmp(e->what, "TAMPER"), ok = !strcmp(e->status, "OK") && !tamper;
+    GtkWidget *row = gtk_list_box_row_new(), *h = hbox(14), *mid = vbox(2);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    GtkWidget *w = cell(when, "muted small num", 10, 0);
+    gtk_widget_set_margin_top(w, 1);
+    gtk_box_pack_start(GTK_BOX(h), w, FALSE, FALSE, 0);
+    GtkWidget *t = label(title, NULL);
+    gtk_label_set_line_wrap(GTK_LABEL(t), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(t), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_box_pack_start(GTK_BOX(mid), t, FALSE, FALSE, 0);
+    const char *why = tamper ? e->note : e->status + (strncmp(e->status, "FAIL:", 5) ? 0 : 5);
+    if (!ok && *why) gtk_box_pack_start(GTK_BOX(mid), label(why, "error small"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(h), mid, TRUE, TRUE, 0);
+    GtkWidget *s = cell(sz, "muted small num", 9, 1);
+    gtk_widget_set_margin_top(s, 1);
+    gtk_box_pack_start(GTK_BOX(h), s, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(h), cell(ok ? "" : tamper ? "Alert" : "Failed", "tag", 6, 1), FALSE, FALSE, 0);
+    snprintf(tip, sizeof(tip), "%s%s%s", e->note, e->note[0] && strcmp(e->addr, "-") ? "\n" : "",
+             strcmp(e->addr, "-") ? e->addr : "");
+    if (tip[0]) {
+        char *v = utf8_shown(tip);
+        gtk_widget_set_tooltip_text(row, v);
+        g_free(v);
+    }
+    gtk_container_add(GTK_CONTAINER(row), h);
+    return row;
+}
+
+static GtkWidget *badge(const char *text, const char *extra)
+{
+    GtkWidget *b = label(text, "badge");
+    if (extra) add_class(b, extra);
+    gtk_label_set_line_wrap(GTK_LABEL(b), FALSE);
+    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    return b;
+}
+
+static void clear_list(GtkWidget *list)
+{
+    GList *ch = gtk_container_get_children(GTK_CONTAINER(list));
+    for (GList *l = ch; l; l = l->next) gtk_widget_destroy(l->data);
+    g_list_free(ch);
+}
+
+static GtkWidget *item_list(void)
+{
+    GtkWidget *l = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(l), GTK_SELECTION_NONE);
+    add_class(l, "rows");
+    return l;
+}
+
+/* An empty list says what will appear in it, and how, in the middle of the
+ * room it has.  (The list's placeholder: shown while it has no rows.) */
+static void list_empty(GtkWidget *list, const char *text)
+{
+    GtkWidget *ph = g_object_get_data(G_OBJECT(list), "empty");
+    if (!ph) {
+        ph = label("", "muted");
+        gtk_label_set_xalign(GTK_LABEL(ph), 0.5);
+        gtk_label_set_justify(GTK_LABEL(ph), GTK_JUSTIFY_CENTER);
+        gtk_label_set_max_width_chars(GTK_LABEL(ph), 54);
+        gtk_widget_set_halign(ph, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(ph, GTK_ALIGN_CENTER);
+        gtk_widget_set_margin_start(ph, 18);
+        gtk_widget_set_margin_end(ph, 18);
+        gtk_widget_set_margin_top(ph, 14);
+        gtk_widget_set_margin_bottom(ph, 14);
+        gtk_widget_show(ph);
+        gtk_list_box_set_placeholder(GTK_LIST_BOX(list), ph);
+        g_object_set_data(G_OBJECT(list), "empty", ph);
+    }
+    label_text(ph, text);
+}
+
+/* What is wrong with what was asked, under the form; gone when nothing is. */
+static void say(GtkWidget *l, const char *text)
+{
+    label_text(l, text ? text : "");
+    gtk_widget_set_visible(l, text && *text);
+}
+
+/* A list that takes the room left, scrolling when full. */
+static GtkWidget *list_scroll(GtkWidget **list)
+{
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    *list = item_list();
+    gtk_container_add(GTK_CONTAINER(sw), *list);
+    gtk_widget_set_vexpand(sw, TRUE);
+    return sw;
+}
+
+static GtkWidget *list_frame(GtkWidget **list)
+{
+    GtkWidget *f = vbox(0);
+    add_class(f, "listframe");
+    gtk_box_pack_start(GTK_BOX(f), list_scroll(list), TRUE, TRUE, 0);
+    gtk_widget_set_vexpand(f, TRUE);
+    return f;
+}
+
+/* ---------------------------------------------------------------------
+ * People.  The column lists contacts, and one row for anyone else (with a
+ * one-time code).  The selected person's page sends to them, waits for
+ * them, collects from their server and shows what passed between you.
+ * --------------------------------------------------------------------- */
+static mpcp_contact_t *person(void)
+{
+    return pp.alias[0] ? contact_find(pp.alias) : NULL;
+}
 
 static void send_set_path(const char *p)
 {
@@ -894,16 +1354,17 @@ static void send_set_path(const char *p)
 #endif
     char *base = g_path_get_basename(snd.path), info[PATH_MAX + 64], sz[32];
     label_text(snd.name, base);
-    if (S_ISDIR(st.st_mode)) snprintf(info, sizeof(info), "Folder  ·  %s  (packed, unpacked safely on arrival)", snd.path);
+    if (S_ISDIR(st.st_mode)) snprintf(info, sizeof(info), "Folder     %s", snd.path);
     else {
         human_size((uint64_t)st.st_size, sz, sizeof(sz));
-        snprintf(info, sizeof(info), "%s  ·  %s", sz, snd.path);
+        snprintf(info, sizeof(info), "%s     %s", sz, snd.path);
     }
     label_text(snd.info, info);
     g_free(base);
     gtk_widget_hide(snd.empty);
     gtk_widget_show(snd.chosen);
-    gtk_stack_set_visible_child_name(GTK_STACK(stack), "send");
+    say(snd.err, NULL);
+    gtk_stack_set_visible_child_name(GTK_STACK(stack), "people");
 }
 
 static void send_pick(GtkButton *b, gpointer folder)
@@ -924,18 +1385,6 @@ static void send_clear(GtkButton *b, gpointer d)
     gtk_widget_show(snd.empty);
 }
 
-/* Recipient ids: "c:<alias>" (contact) or "x" (someone else, with a code). */
-static void send_to_changed(GtkComboBox *cb, gpointer d)
-{
-    (void)d;
-    const char *id = gtk_combo_box_get_active_id(cb);
-    mpcp_contact_t *c = id && id[0] == 'c' ? contact_find(id + 2) : NULL;
-    bool code = !c || !c->paired;
-    gtk_widget_set_visible(snd.code_box, code);
-    gtk_widget_set_visible(gtk_widget_get_parent(snd.addr), !c);
-    label_text(snd.err, "");
-}
-
 static void send_go(GtkButton *b, gpointer d)
 {
     (void)b;
@@ -943,10 +1392,10 @@ static void send_go(GtkButton *b, gpointer d)
     const char *why = NULL;
     job_t *j = g_new0(job_t, 1);
     j->op = OP_SEND;
-    const char *id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(snd.to));
-    mpcp_contact_t *c = id && id[0] == 'c' ? contact_find(id + 2) : NULL;
+    mpcp_contact_t *c = person();
     if (!snd.path[0]) why = "Choose a file or folder first.";
     else if (access(snd.path, R_OK) != 0) why = "That file cannot be read.";
+    else if (c && !c->host[0]) why = "No address is stored for them: add one with Edit.";
     else if (c) {
         g_strlcpy(j->peer, c->alias, sizeof(j->peer));
         if (c->paired) g_strlcpy(j->contact, c->alias, sizeof(j->contact));
@@ -954,7 +1403,7 @@ static void send_go(GtkButton *b, gpointer d)
         char *a = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(snd.addr))));
         snprintf(j->peer, sizeof(j->peer), "%s", a);
         g_free(a);
-        if (!j->peer[0]) why = "Enter the receiver's address (IP or hostname, e.g. 192.168.1.20).";
+        if (!j->peer[0]) why = "Enter their address: an IP or hostname, e.g. 192.168.1.20.";
     }
     if (!why && !j->contact[0]) {
         if (g_cfg.auth_mode == MPCP_AUTH_ED25519) why = "The stealth profile only sends to paired contacts.";
@@ -968,8 +1417,10 @@ static void send_go(GtkButton *b, gpointer d)
             sodium_memzero(code, sizeof(code));
         }
     }
-    label_text(snd.err, why ? why : "");
+    say(snd.err, why);
     if (why) {
+        sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
+        g_cfg.psk_len = 0;
         g_free(j);
         return;
     }
@@ -977,6 +1428,108 @@ static void send_go(GtkButton *b, gpointer d)
     start_job(j);
     sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
     g_cfg.psk_len = 0;
+}
+
+static void recv_dir_label(void)
+{
+    const char *home = g_get_home_dir();
+    size_t n = home ? strlen(home) : 0;
+    char shown[PATH_MAX + 2];
+#ifndef _WIN32
+    if (n > 1 && !strncmp(rcv.dir, home, n) && (rcv.dir[n] == '/' || !rcv.dir[n]))
+        snprintf(shown, sizeof(shown), "~%s", rcv.dir + n);
+    else
+#endif
+        snprintf(shown, sizeof(shown), "%s", rcv.dir);
+    (void)n;
+    button_text(rcv.dir_btn, shown, PANGO_ELLIPSIZE_MIDDLE, 30);
+}
+
+static void recv_pick_dir(GtkButton *b, gpointer d)
+{
+    (void)b;
+    (void)d;
+    char *p = choose(GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "Where to save", rcv.dir);
+    if (p) {
+        snprintf(rcv.dir, sizeof(rcv.dir), "%s", p);
+        rcv.picked = true;
+        recv_dir_label();
+    }
+    g_free(p);
+}
+
+static bool recv_dir_ok(const char **why)
+{
+    struct stat st;
+    if (stat(rcv.dir, &st) != 0 && mkdir_p(rcv.dir) != MPCP_OK) *why = "Cannot create the folder to save in.";
+    else if (access(rcv.dir, W_OK) != 0) *why = "No permission to save in that folder.";
+    else return true;
+    return false;
+}
+
+/* Wait for the selected person, or (any) for whichever paired contact
+ * sends first. */
+static void recv_go(GtkButton *b, gpointer any)
+{
+    (void)b;
+    const char *why = NULL;
+    job_t *j = g_new0(job_t, 1);
+    j->op = OP_RECV;
+    mpcp_contact_t *c = person();
+    if (any) {
+        j->any = true;
+    } else if (c && c->paired) {
+        g_strlcpy(j->contact, c->alias, sizeof(j->contact));
+        if (c->host[0]) g_strlcpy(j->peer, c->alias, sizeof(j->peer));
+    } else if (g_cfg.auth_mode == MPCP_AUTH_ED25519) {
+        why = "The stealth profile only receives from paired contacts.";
+    } else {
+        char code[256];
+        if (code_ok(GTK_ENTRY(rcv.code), code, sizeof(code), &why)) {
+            snprintf(g_cfg.psk, sizeof(g_cfg.psk), "%s", code);
+            g_cfg.psk_len = strlen(code);
+            j->code_entry = rcv.code;
+        }
+        sodium_memzero(code, sizeof(code));
+        if (c) {
+            g_strlcpy(j->peer, c->alias, sizeof(j->peer));
+        } else {
+            char *a = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(rcv.addr))));
+            snprintf(j->peer, sizeof(j->peer), "%s", a);
+            g_free(a);
+        }
+    }
+    if (!why) (void)recv_dir_ok(&why);
+    say(rcv.err, why);
+    if (why) {
+        sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
+        g_cfg.psk_len = 0;
+        g_free(j);
+        return;
+    }
+    snprintf(j->path, sizeof(j->path), "%s", rcv.dir);
+    start_job(j);
+    sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
+    g_cfg.psk_len = 0;
+}
+
+/* Collect what the selected contact's server queued for us. */
+static void recv_collect(GtkButton *b, gpointer d)
+{
+    (void)b;
+    (void)d;
+    const char *why = NULL;
+    mpcp_contact_t *c = person();
+    if (!c || !c->paired || !c->host[0]) why = "Collecting needs a paired contact with an address.";
+    else (void)recv_dir_ok(&why);
+    say(rcv.err, why);
+    if (why) return;
+    job_t *j = g_new0(job_t, 1);
+    j->op = OP_FETCH;
+    j->all = gtk_switch_get_active(GTK_SWITCH(rcv.all));
+    g_strlcpy(j->contact, c->alias, sizeof(j->contact));
+    snprintf(j->path, sizeof(j->path), "%s", rcv.dir);
+    start_job(j);
 }
 
 static void on_drop(GtkWidget *w, GdkDragContext *ctx, gint x, gint y, GtkSelectionData *data, guint info,
@@ -995,6 +1548,7 @@ static void on_drop(GtkWidget *w, GdkDragContext *ctx, gint x, gint y, GtkSelect
     }
     g_strfreev(uris);
     gtk_drag_finish(ctx, TRUE, FALSE, time);
+    gtk_style_context_remove_class(gtk_widget_get_style_context(snd.drop), "hover");
 }
 
 static gboolean on_drag_motion(GtkWidget *w, GdkDragContext *c, gint x, gint y, guint t, gpointer d)
@@ -1018,30 +1572,204 @@ static void on_drag_leave(GtkWidget *w, GdkDragContext *c, guint t, gpointer d)
     gtk_style_context_remove_class(gtk_widget_get_style_context(snd.drop), "hover");
 }
 
-static GtkWidget *build_send(void)
+static bool lg_is_transfer(const lg_entry_t *e)
 {
-    GtkWidget *col, *sw = page("Send", "Straight to the other device, end-to-end encrypted. Nothing is stored on a server.",
-                               &col, NULL);
-    GtkWidget *what = card("What");
-    snd.drop = vbox(10);
+    return !strcmp(e->what, "SEND") || !strcmp(e->what, "RECV");
+}
+
+/* What passed between you and the selected person, newest first. */
+static void history_fill(void)
+{
+    if (!pp.hist) return;
+    clear_list(pp.hist);
+    mpcp_contact_t *c = person();
+    int shown = 0;
+    for (guint i = 0; lg_cache && i < lg_cache->len && shown < 200; i++) {
+        const lg_entry_t *e = &g_array_index(lg_cache, lg_entry_t, i);
+        bool theirs = c ? !strcmp(e->peer, c->alias) : lg_is_transfer(e) && !contact_find(e->peer);
+        if (!theirs) continue;
+        gtk_list_box_insert(GTK_LIST_BOX(pp.hist), log_row(e, !c), -1);
+        shown++;
+    }
+    if (!shown)
+        list_empty(pp.hist, c ? "Nothing sent or received between you yet."
+                              : "Transfers made with a one-time code are listed here.");
+    gtk_widget_show_all(pp.hist);
+}
+
+/* Fill the page for the selected person. */
+static void person_show(void)
+{
+    mpcp_contact_t *c = person();
+    if (!c) pp.alias[0] = '\0';
+    bool paired = c && c->paired, reach = c && c->host[0];
+    char hp[160] = "none stored", fp[20] = "", t[ALIAS_LEN + 64];
+    if (reach) dt3_hostport(c->host, c->port, hp, sizeof(hp));
+    if (paired) dt3_id_fp(c->pk, fp);
+    label_text(pp.name, c ? c->alias : "Someone with a code");
+    GtkStyleContext *sc = gtk_widget_get_style_context(pp.seal);
+    gtk_style_context_remove_class(sc, "open");
+    gtk_style_context_remove_class(sc, "code");
+    if (!paired) gtk_style_context_add_class(sc, c ? "open" : "code");
+    label_text(pp.state, paired ? "Paired" : c ? "Address only" : "Not in your contacts: both sides type the same one-time code");
+    gtk_widget_set_tooltip_text(pp.state, paired ? "No code needed: its identity key is checked on every transfer"
+                                          : c   ? "Each transfer needs a one-time code. Pair to stop needing one."
+                                                : NULL);
+    label_text(pp.addr, hp);
+    label_text(pp.id, fp);
+    gtk_widget_set_visible(pp.addr_k, c != NULL);
+    gtk_widget_set_visible(pp.addr, c != NULL);
+    gtk_widget_set_visible(pp.id_k, paired);
+    gtk_widget_set_visible(pp.id, paired);
+    gtk_widget_set_visible(pp.edit, c != NULL);
+    gtk_widget_set_visible(pp.remove, c != NULL);
+
+    gtk_widget_set_visible(snd.addr_box, !c);
+    gtk_widget_set_visible(snd.code_box, !paired);
+    gtk_widget_set_visible(snd.noaddr, c && !reach);
+    gtk_button_set_label(GTK_BUTTON(snd.go), paired ? "Send" : "Send with code");
+    gtk_widget_set_visible(rcv.code_box, !paired);
+    gtk_widget_set_visible(rcv.addr_box, !c);
+    if (paired) snprintf(t, sizeof(t), "Wait for %s", c->alias);
+    else snprintf(t, sizeof(t), "Wait with code");
+    button_text(rcv.wait, t, PANGO_ELLIPSIZE_END, 22);
+    gtk_widget_set_visible(rcv.collect_box, paired && reach);
+    gtk_widget_set_visible(rcv.collect, paired && reach);
+    if (paired && reach) {
+        snprintf(t, sizeof(t), "Ask %s's server for what it queued for you", c->alias);
+        gtk_widget_set_tooltip_text(rcv.collect, t);
+    }
+    say(snd.err, NULL);
+    say(rcv.err, NULL);
+    history_fill();
+}
+
+static GtkWidget *people_row(const char *alias, const char *title, const char *sub, const char *seal, int queued)
+{
+    GtkWidget *row = gtk_list_box_row_new(), *h = hbox(10), *txt = vbox(1), *s = hbox(0);
+    add_class(s, "seal");
+    if (seal) add_class(s, seal);
+    gtk_widget_set_valign(s, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(h), s, FALSE, FALSE, 0);
+    GtkWidget *t = label(title, "strong"), *u = label(sub, "muted small");
+    for (int i = 0; i < 2; i++) {
+        gtk_label_set_line_wrap(GTK_LABEL(i ? u : t), FALSE);
+        gtk_label_set_ellipsize(GTK_LABEL(i ? u : t), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(txt), i ? u : t, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
+    if (queued > 0) {
+        char n[16], tip[64];
+        snprintf(n, sizeof(n), "%d", queued);
+        snprintf(tip, sizeof(tip), "%d waiting for them on your server", queued);
+        GtkWidget *q = label(n, "count");
+        gtk_widget_set_tooltip_text(q, tip);
+        gtk_box_pack_end(GTK_BOX(h), q, FALSE, FALSE, 0);
+    }
+    g_object_set_data_full(G_OBJECT(row), "alias", g_strdup(alias), g_free);
+    gtk_container_add(GTK_CONTAINER(row), h);
+    return row;
+}
+
+/* Rebuild the column (contacts may have changed), keep the selection. */
+static void people_fill(void)
+{
+    pp.syncing = true;
+    clear_list(pp.list);
+    if (!pp.chosen && !pp.alias[0] && contact_count) {
+        const mpcp_contact_t *first = &contacts[0];
+        for (int i = contact_count; i-- > 0;)
+            if (contacts[i].paired) first = &contacts[i];
+        g_strlcpy(pp.alias, first->alias, sizeof(pp.alias));
+    }
+    if (!person()) pp.alias[0] = '\0';
+    GtkWidget *sel = NULL;
+    for (int i = 0; i < contact_count; i++) {
+        const mpcp_contact_t *c = &contacts[i];
+        char hp[160] = "No address";
+        if (c->host[0]) dt3_hostport(c->host, c->port, hp, sizeof(hp));
+        GtkWidget *r = people_row(c->alias, c->alias, hp, c->paired ? NULL : "open",
+                                  c->paired && c->host[0] ? queued_for(c->alias) : 0);
+        gtk_list_box_insert(GTK_LIST_BOX(pp.list), r, -1);
+        if (!strcmp(c->alias, pp.alias)) sel = r;
+    }
+    GtkWidget *r = people_row("", "Someone with a code", "Not in your contacts", "code", 0);
+    gtk_list_box_insert(GTK_LIST_BOX(pp.list), r, -1);
+    if (!sel) sel = r;
+    gtk_widget_show_all(pp.list);
+    gtk_list_box_select_row(GTK_LIST_BOX(pp.list), GTK_LIST_BOX_ROW(sel));
+    pp.syncing = false;
+
+    mpcp_contact_t *tmp[MAX_CONTACTS];
+    gtk_widget_set_visible(pp.any, dt3_paired_list(tmp, false) > 0);
+    GtkStyleContext *pc = gtk_widget_get_style_context(pp.pair);
+    if (contact_count) gtk_style_context_remove_class(pc, "suggested-action");
+    else gtk_style_context_add_class(pc, "suggested-action");
+    uint8_t sk[64], pk[32];
+    if (dt3_identity(&g_cfg, sk, pk) == MPCP_OK) {
+        char fp[20];
+        dt3_id_fp(pk, fp);
+        label_text(pp.me, fp);
+    }
+    sodium_memzero(sk, sizeof(sk));
+    if (!rcv.picked) {
+        snprintf(rcv.dir, sizeof(rcv.dir), "%s", g_cfg.download_dir);
+        recv_dir_label();
+    }
+    person_show();
+}
+
+static void on_person(GtkListBox *lb, GtkListBoxRow *row, gpointer d)
+{
+    (void)lb;
+    (void)d;
+    if (pp.syncing || !row) return;
+    const char *a = g_object_get_data(G_OBJECT(row), "alias");
+    g_strlcpy(pp.alias, a ? a : "", sizeof(pp.alias));
+    pp.chosen = true;
+    person_show();
+}
+
+static void person_edit(GtkButton *b, gpointer d)
+{
+    (void)d;
+    char a[ALIAS_LEN];
+    g_strlcpy(a, pp.alias, sizeof(a));
+    if (a[0]) contact_edit(b, a);
+}
+
+static void person_remove(GtkButton *b, gpointer d)
+{
+    (void)d;
+    char a[ALIAS_LEN];
+    g_strlcpy(a, pp.alias, sizeof(a));
+    if (a[0]) contact_remove(b, a);
+}
+
+static GtkWidget *build_send_tile(void)
+{
+    GtkWidget *t = card("Send");
+    snd.drop = vbox(8);
     add_class(snd.drop, "dropzone");
     snd.empty = vbox(10);
-    GtkWidget *hint = label("Drop a file or folder here", "strong");
-    gtk_widget_set_halign(hint, GTK_ALIGN_CENTER);
+    GtkWidget *hint = label("Drop a file or folder here", "muted");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.5);
     gtk_box_pack_start(GTK_BOX(snd.empty), hint, FALSE, FALSE, 0);
     GtkWidget *picks = hbox(8);
     gtk_widget_set_halign(picks, GTK_ALIGN_CENTER);
-    GtkWidget *bf = button("Choose file...", NULL, G_CALLBACK(send_pick), NULL);
-    GtkWidget *bd = button("Choose folder...", NULL, G_CALLBACK(send_pick), GINT_TO_POINTER(1));
-    gtk_box_pack_start(GTK_BOX(picks), bf, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(picks), bd, FALSE, FALSE, 0);
+    GtkWidget *bf = button("Choose file", NULL, G_CALLBACK(send_pick), NULL);
+    GtkWidget *bd = button("Choose folder", NULL, G_CALLBACK(send_pick), GINT_TO_POINTER(1));
     busy_track(bf);
     busy_track(bd);
+    gtk_box_pack_start(GTK_BOX(picks), bf, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(picks), bd, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(snd.empty), picks, FALSE, FALSE, 0);
     snd.chosen = hbox(12);
-    GtkWidget *txt = vbox(3);
+    GtkWidget *txt = vbox(2);
     snd.name = label("", "strong");
-    snd.info = label("", "muted small");
+    gtk_label_set_line_wrap(GTK_LABEL(snd.name), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(snd.name), PANGO_ELLIPSIZE_MIDDLE);
+    snd.info = label("", "muted small num");
     gtk_label_set_ellipsize(GTK_LABEL(snd.info), PANGO_ELLIPSIZE_MIDDLE);
     gtk_label_set_line_wrap(GTK_LABEL(snd.info), FALSE);
     gtk_box_pack_start(GTK_BOX(txt), snd.name, FALSE, FALSE, 0);
@@ -1051,250 +1779,183 @@ static GtkWidget *build_send(void)
     gtk_widget_set_valign(chg, GTK_ALIGN_CENTER);
     busy_track(chg);
     gtk_box_pack_end(GTK_BOX(snd.chosen), chg, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(snd.drop), snd.empty, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(snd.drop), snd.chosen, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(what), snd.drop, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), what, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(snd.drop), snd.empty, TRUE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(snd.drop), snd.chosen, TRUE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(t), snd.drop, TRUE, TRUE, 0);
 
-    GtkWidget *to = card("To");
-    snd.to = gtk_combo_box_text_new();
-    g_signal_connect(snd.to, "changed", G_CALLBACK(send_to_changed), NULL);
-    gtk_box_pack_start(GTK_BOX(to), field("Recipient", "Paired contacts need no code", snd.to), FALSE, FALSE, 0);
     snd.addr = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(snd.addr), "IP or hostname, e.g. 192.168.1.20 or [2001:db8::7]:10000");
-    gtk_box_pack_start(GTK_BOX(to), field("Address", "The receiver's IP or hostname", snd.addr), FALSE, FALSE, 0);
-    GtkWidget *cr;
-    snd.code_box = field("One-time code", "Same on both sides - share it in person or over a secure messenger",
-                         (cr = code_row(&snd.code)));
-    gtk_box_pack_start(GTK_BOX(to), snd.code_box, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), to, FALSE, FALSE, 0);
+    gtk_entry_set_width_chars(GTK_ENTRY(snd.addr), 8);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(snd.addr), "IP or hostname, e.g. 192.168.1.20");
+    snd.addr_box = line("Their address", snd.addr);
+    gtk_box_pack_start(GTK_BOX(t), snd.addr_box, FALSE, FALSE, 0);
+    snd.code_box = code_field(&snd.code);
+    gtk_box_pack_start(GTK_BOX(t), snd.code_box, FALSE, FALSE, 0);
+    snd.noaddr = label("No address is stored for them. Add one with Edit, above.", "muted small");
+    gtk_box_pack_start(GTK_BOX(t), snd.noaddr, FALSE, FALSE, 0);
 
-    GtkWidget *act = hbox(12);
-    snd.err = label("", "error");
+    GtkWidget *act = hbox(10);
     snd.go = button("Send", "suggested-action", G_CALLBACK(send_go), NULL);
     busy_track(snd.go);
-    gtk_box_pack_start(GTK_BOX(act), snd.err, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(act), snd.go, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), act, FALSE, FALSE, 0);
-
-    static GtkTargetEntry targets[] = { { (char *)"text/uri-list", 0, 0 } };
-    gtk_drag_dest_set(sw, GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_COPY);
-    g_signal_connect(sw, "drag-data-received", G_CALLBACK(on_drop), NULL);
-    g_signal_connect(sw, "drag-motion", G_CALLBACK(on_drag_motion), NULL);
-    g_signal_connect(sw, "drag-leave", G_CALLBACK(on_drag_leave), NULL);
-    return sw;
+    gtk_box_pack_end(GTK_BOX(t), act, FALSE, FALSE, 0);
+    snd.err = label("", "error small");
+    gtk_widget_set_no_show_all(snd.err, TRUE);
+    gtk_box_pack_end(GTK_BOX(t), snd.err, FALSE, FALSE, 0);
+    return t;
 }
 
-static void send_refresh(void)
+static GtkWidget *build_recv_tile(void)
 {
-    char keep[ALIAS_LEN + 4] = "";
-    const char *id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(snd.to));
-    if (id) snprintf(keep, sizeof(keep), "%s", id);
-    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(snd.to));
-    for (int i = 0; i < contact_count; i++) {
-        if (!contacts[i].host[0]) continue;
-        const mpcp_contact_t *c = &contacts[i];
-        char hp[160];
-        dt3_hostport(c->host, c->port, hp, sizeof(hp));
-        char *cid = g_strconcat("c:", c->alias, NULL);
-        char *txt = g_strdup_printf("%s  -  %s%s", c->alias, hp, c->paired ? "" : "  (needs a code)");
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd.to), cid, txt);
-        g_free(cid);
-        g_free(txt);
-    }
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd.to), "x", "Someone else (one-time code)");
-    if (!keep[0] || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(snd.to), keep))
-        gtk_combo_box_set_active(GTK_COMBO_BOX(snd.to), 0);
-}
-
-/* ---------------------------------------------------------------------
- * Receive
- * --------------------------------------------------------------------- */
-static struct {
-    GtkWidget *from, *code_box, *code, *addr_box, *addr, *all_box, *all, *dir_btn, *err, *go, *note;
-    char dir[PATH_MAX];
-} rcv;
-
-/* From ids: "any", "c:<alias>" (wait for them), "f:<alias>" (collect from
- * their server), "x" (one-time code). */
-static void recv_from_changed(GtkComboBox *cb, gpointer d)
-{
-    (void)d;
-    const char *id = gtk_combo_box_get_active_id(cb);
-    bool code = id && !strcmp(id, "x"), fetch = id && id[0] == 'f';
-    gtk_widget_set_visible(rcv.code_box, code);
-    gtk_widget_set_visible(rcv.addr_box, code);
-    gtk_widget_set_visible(rcv.all_box, fetch);
-    gtk_button_set_label(GTK_BUTTON(rcv.go), fetch ? "Collect" : "Start receiving");
-    if (fetch) {
-        char *t = g_strdup_printf("Connects to %s, which sends what it queued for you, oldest first. "
-                                  "Its Server mode must be running.",
-                                  id + 2);
-        label_text(rcv.note, t);
-        g_free(t);
-    } else {
-        label_text(rcv.note, "While it waits, your addresses show at the bottom: give the sender "
-                                                "the right one (LAN at home, Internet otherwise).");
-    }
-    label_text(rcv.err, "");
-}
-
-static void recv_dir_label(void)
-{
-    gtk_button_set_label(GTK_BUTTON(rcv.dir_btn), rcv.dir);
-}
-
-static void recv_pick_dir(GtkButton *b, gpointer d)
-{
-    (void)b;
-    (void)d;
-    char *p = choose(GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "Where to save", rcv.dir);
-    if (p) {
-        snprintf(rcv.dir, sizeof(rcv.dir), "%s", p);
-        recv_dir_label();
-    }
-    g_free(p);
-}
-
-static void recv_go(GtkButton *b, gpointer d)
-{
-    (void)b;
-    (void)d;
-    const char *why = NULL;
-    job_t *j = g_new0(job_t, 1);
-    j->op = OP_RECV;
-    const char *id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(rcv.from));
-    if (!id) why = "Choose who to receive from.";
-    else if (!strcmp(id, "any")) j->any = true;
-    else if (id[0] == 'c') {
-        mpcp_contact_t *c = contact_find(id + 2);
-        if (!c) why = "That contact is gone.";
-        else {
-            g_strlcpy(j->contact, c->alias, sizeof(j->contact));
-            if (c->host[0]) g_strlcpy(j->peer, c->alias, sizeof(j->peer));
-        }
-    } else if (id[0] == 'f') {
-        mpcp_contact_t *c = contact_find(id + 2);
-        if (!c || !c->paired || !c->host[0]) why = "That contact is gone, or has no address.";
-        else {
-            j->op = OP_FETCH;
-            j->all = gtk_switch_get_active(GTK_SWITCH(rcv.all));
-            g_strlcpy(j->contact, c->alias, sizeof(j->contact));
-        }
-    } else if (g_cfg.auth_mode == MPCP_AUTH_ED25519) {
-        why = "The stealth profile only receives from paired contacts.";
-    } else {
-        char code[256];
-        if (code_ok(GTK_ENTRY(rcv.code), code, sizeof(code), &why)) {
-            snprintf(g_cfg.psk, sizeof(g_cfg.psk), "%s", code);
-            g_cfg.psk_len = strlen(code);
-            j->code_entry = rcv.code;
-        }
-        sodium_memzero(code, sizeof(code));
-        char *a = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(rcv.addr))));
-        snprintf(j->peer, sizeof(j->peer), "%s", a);
-        g_free(a);
-    }
-    struct stat st;
-    if (!why && stat(rcv.dir, &st) != 0 && mkdir_p(rcv.dir) != MPCP_OK) why = "Cannot create that folder.";
-    else if (!why && access(rcv.dir, W_OK) != 0) why = "No permission to save in that folder.";
-    label_text(rcv.err, why ? why : "");
-    if (why) {
-        sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
-        g_cfg.psk_len = 0;
-        g_free(j);
-        return;
-    }
-    snprintf(j->path, sizeof(j->path), "%s", rcv.dir);
-    start_job(j);
-    sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
-    g_cfg.psk_len = 0;
-}
-
-static GtkWidget *build_receive(void)
-{
-    GtkWidget *col, *sw = page("Receive",
-                               "Wait for a file from a paired contact or from anyone who has your one-time code, "
-                               "or collect what a paired contact's server has queued for you.",
-                               &col, NULL);
-    GtkWidget *from = card("From");
-    rcv.from = gtk_combo_box_text_new();
-    g_signal_connect(rcv.from, "changed", G_CALLBACK(recv_from_changed), NULL);
-    gtk_box_pack_start(GTK_BOX(from), field("Sender", NULL, rcv.from), FALSE, FALSE, 0);
-    rcv.code_box = field("One-time code", "Make one for the sender, or type theirs",
-                         code_row(&rcv.code));
-    gtk_box_pack_start(GTK_BOX(from), rcv.code_box, FALSE, FALSE, 0);
+    GtkWidget *t = card("Receive");
+    rcv.dir_btn = button("", NULL, G_CALLBACK(recv_pick_dir), NULL);
+    gtk_widget_set_tooltip_text(rcv.dir_btn, "Folders arrive unpacked. Nothing already there is overwritten.");
+    busy_track(rcv.dir_btn);
+    gtk_box_pack_start(GTK_BOX(t), line("Save in", rcv.dir_btn), FALSE, FALSE, 0);
+    rcv.code_box = code_field(&rcv.code);
+    gtk_box_pack_start(GTK_BOX(t), rcv.code_box, FALSE, FALSE, 0);
     rcv.addr = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(rcv.addr), "Optional");
-    rcv.addr_box = field("Sender's address", "Only if you are both behind routers without UPnP", rcv.addr);
-    gtk_box_pack_start(GTK_BOX(from), rcv.addr_box, FALSE, FALSE, 0);
+    gtk_entry_set_width_chars(GTK_ENTRY(rcv.addr), 8);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(rcv.addr), "Optional: if both of you are behind routers");
+    rcv.addr_box = line("Their address", rcv.addr);
+    gtk_box_pack_start(GTK_BOX(t), rcv.addr_box, FALSE, FALSE, 0);
+    rcv.collect_box = hbox(8);
     rcv.all = gtk_switch_new();
     gtk_switch_set_active(GTK_SWITCH(rcv.all), TRUE);
-    gtk_widget_set_halign(rcv.all, GTK_ALIGN_END);
+    gtk_widget_set_valign(rcv.all, GTK_ALIGN_CENTER);
     busy_track(rcv.all);
-    rcv.all_box = field("Everything queued for me", "Off: only the oldest item", rcv.all);
-    gtk_box_pack_start(GTK_BOX(from), rcv.all_box, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), from, FALSE, FALSE, 0);
+    GtkWidget *al = label("Collect everything queued, not only the oldest", "muted small");
+    gtk_box_pack_start(GTK_BOX(rcv.collect_box), rcv.all, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rcv.collect_box), al, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(t), rcv.collect_box, FALSE, FALSE, 0);
 
-    GtkWidget *where = card("Save to");
-    rcv.dir_btn = button("", NULL, G_CALLBACK(recv_pick_dir), NULL);
-    gtk_label_set_ellipsize(GTK_LABEL(gtk_bin_get_child(GTK_BIN(rcv.dir_btn))), PANGO_ELLIPSIZE_MIDDLE);
-    busy_track(rcv.dir_btn);
-    gtk_box_pack_start(GTK_BOX(where), field("Folder", "Folders arrive unpacked; nothing is ever overwritten",
-                                             rcv.dir_btn),
-                       FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), where, FALSE, FALSE, 0);
-
-    GtkWidget *act = hbox(12);
-    rcv.err = label("", "error");
-    rcv.go = button("Start receiving", "suggested-action", G_CALLBACK(recv_go), NULL);
-    busy_track(rcv.go);
-    gtk_box_pack_start(GTK_BOX(act), rcv.err, TRUE, TRUE, 0);
-    gtk_box_pack_end(GTK_BOX(act), rcv.go, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), act, FALSE, FALSE, 0);
-    rcv.note = label("", "muted small");
-    gtk_box_pack_start(GTK_BOX(col), rcv.note, FALSE, FALSE, 0);
-    return sw;
+    GtkWidget *act = hbox(8);
+    rcv.wait = button("Wait", "suggested-action", G_CALLBACK(recv_go), NULL);
+    rcv.collect = button("Collect", NULL, G_CALLBACK(recv_collect), NULL);
+    busy_track(rcv.wait);
+    busy_track(rcv.collect);
+    gtk_box_pack_end(GTK_BOX(act), rcv.wait, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(act), rcv.collect, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(t), act, FALSE, FALSE, 0);
+    rcv.err = label("", "error small");
+    gtk_widget_set_no_show_all(rcv.err, TRUE);
+    gtk_box_pack_end(GTK_BOX(t), rcv.err, FALSE, FALSE, 0);
+    return t;
 }
 
-static void recv_refresh(void)
+static GtkWidget *build_people(void)
 {
-    char keep[ALIAS_LEN + 4] = "";
-    const char *id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(rcv.from));
-    if (id) snprintf(keep, sizeof(keep), "%s", id);
-    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(rcv.from));
-    mpcp_contact_t *paired[MAX_CONTACTS];
-    int n = dt3_paired_list(paired, false);
-    if (n) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), "any", "Any paired contact");
-    for (int i = 0; i < n; i++) {
-        char *cid = g_strconcat("c:", paired[i]->alias, NULL);
-        char *txt = g_strconcat("Only ", paired[i]->alias, NULL);
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), cid, txt);
-        g_free(cid);
-        g_free(txt);
+    GtkWidget *root = hbox(0);
+
+    GtkWidget *col = vbox(0);
+    add_class(col, "people");
+    gtk_widget_set_size_request(col, 232, -1);
+    pp.any = button("Wait for any contact", NULL, G_CALLBACK(recv_go), GINT_TO_POINTER(1));
+    gtk_widget_set_tooltip_text(pp.any, "Receive from whichever paired contact sends first");
+    gtk_widget_set_margin_start(pp.any, 10);
+    gtk_widget_set_margin_end(pp.any, 10);
+    gtk_widget_set_margin_top(pp.any, 12);
+    gtk_widget_set_margin_bottom(pp.any, 6);
+    busy_track(pp.any);
+    gtk_box_pack_start(GTK_BOX(col), pp.any, FALSE, FALSE, 0);
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    pp.list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(pp.list), GTK_SELECTION_BROWSE);
+    g_signal_connect(pp.list, "row-selected", G_CALLBACK(on_person), NULL);
+    gtk_widget_set_margin_top(pp.list, 6);
+    gtk_container_add(GTK_CONTAINER(sw), pp.list);
+    gtk_box_pack_start(GTK_BOX(col), sw, TRUE, TRUE, 0);
+    GtkWidget *acts = hbox(6);
+    gtk_widget_set_margin_start(acts, 10);
+    gtk_widget_set_margin_end(acts, 10);
+    gtk_widget_set_margin_bottom(acts, 12);
+    pp.pair = button("Pair a device", NULL, G_CALLBACK(pair_open), NULL);
+    gtk_widget_set_tooltip_text(pp.pair, "Pair once with a code; after that, transfers between you need none");
+    GtkWidget *add = button("Add address", "flat small", G_CALLBACK(contact_add), NULL);
+    busy_track(pp.pair);
+    busy_track(add);
+    gtk_box_pack_start(GTK_BOX(acts), pp.pair, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(acts), add, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), acts, FALSE, FALSE, 0);
+    GtkWidget *me = vbox(1);
+    gtk_widget_set_margin_start(me, 16);
+    gtk_widget_set_margin_bottom(me, 14);
+    gtk_box_pack_start(GTK_BOX(me), label("This device", "muted small"), FALSE, FALSE, 0);
+    pp.me = label("", "mono small");
+    gtk_label_set_selectable(GTK_LABEL(pp.me), TRUE);
+    gtk_widget_set_can_focus(pp.me, FALSE);
+    gtk_widget_set_tooltip_text(pp.me, "Your identity. Paired contacts see the same on their side.");
+    gtk_box_pack_start(GTK_BOX(me), pp.me, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), me, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), col, FALSE, FALSE, 0);
+
+    GtkWidget *pane = vbox(14);
+    gtk_widget_set_margin_start(pane, 22);
+    gtk_widget_set_margin_end(pane, 22);
+    gtk_widget_set_margin_top(pane, 14);
+    gtk_widget_set_margin_bottom(pane, 18);
+    GtkWidget *head = vbox(4), *top = hbox(8);
+    pp.name = label("", "person");
+    gtk_label_set_line_wrap(GTK_LABEL(pp.name), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(pp.name), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(top), pp.name, TRUE, TRUE, 0);
+    pp.remove = button("Remove", "flat", G_CALLBACK(person_remove), NULL);
+    pp.edit = button("Edit", "flat", G_CALLBACK(person_edit), NULL);
+    busy_track(pp.remove);
+    busy_track(pp.edit);
+    gtk_widget_set_valign(pp.remove, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(pp.edit, GTK_ALIGN_CENTER);
+    gtk_box_pack_end(GTK_BOX(top), pp.remove, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top), pp.edit, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(head), top, FALSE, FALSE, 0);
+    GtkWidget *meta = hbox(8);
+    pp.seal = hbox(0);
+    add_class(pp.seal, "seal");
+    gtk_widget_set_valign(pp.seal, GTK_ALIGN_CENTER);
+    pp.state = label("", "small strong");
+    gtk_label_set_line_wrap(GTK_LABEL(pp.state), FALSE);
+    pp.addr_k = label("Address", "muted small");
+    pp.addr = label("", "mono");
+    pp.id_k = label("Identity", "muted small");
+    pp.id = label("", "mono");
+    gtk_box_pack_start(GTK_BOX(meta), pp.seal, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(meta), pp.state, FALSE, FALSE, 0);
+    GtkWidget *kv[] = { pp.addr_k, pp.addr, pp.id_k, pp.id };
+    for (size_t i = 0; i < G_N_ELEMENTS(kv); i++) {
+        gtk_label_set_line_wrap(GTK_LABEL(kv[i]), FALSE);
+        if (i % 2) {
+            gtk_label_set_selectable(GTK_LABEL(kv[i]), TRUE);
+            gtk_widget_set_can_focus(kv[i], FALSE);
+        }
+        gtk_widget_set_margin_start(kv[i], i % 2 ? 0 : 14);
+        gtk_box_pack_start(GTK_BOX(meta), kv[i], FALSE, FALSE, 0);
     }
-    for (int i = 0; i < n; i++) { /* collecting dials them: needs their address */
-        if (!paired[i]->host[0]) continue;
-        char *cid = g_strconcat("f:", paired[i]->alias, NULL);
-        char *txt = g_strdup_printf("Collect from %s's server", paired[i]->alias);
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), cid, txt);
-        g_free(cid);
-        g_free(txt);
-    }
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rcv.from), "x", "Someone with a one-time code");
-    if (!keep[0] || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(rcv.from), keep))
-        gtk_combo_box_set_active(GTK_COMBO_BOX(rcv.from), 0);
-    if (!rcv.dir[0]) {
-        snprintf(rcv.dir, sizeof(rcv.dir), "%s", g_cfg.download_dir);
-        recv_dir_label();
-    }
+    gtk_box_pack_start(GTK_BOX(head), meta, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pane), head, FALSE, FALSE, 0);
+
+    GtkWidget *tiles = hbox(14);
+    gtk_box_set_homogeneous(GTK_BOX(tiles), TRUE);
+    gtk_box_pack_start(GTK_BOX(tiles), build_send_tile(), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(tiles), build_recv_tile(), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(pane), tiles, FALSE, FALSE, 0);
+
+    GtkWidget *hl = label("History", "tile-title");
+    gtk_widget_set_margin_top(hl, 4);
+    gtk_box_pack_start(GTK_BOX(pane), hl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pane), list_frame(&pp.hist), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(root), pane, TRUE, TRUE, 0);
+
+    static GtkTargetEntry targets[] = { { (char *)"text/uri-list", 0, 0 } };
+    gtk_drag_dest_set(pane, GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_COPY);
+    g_signal_connect(pane, "drag-data-received", G_CALLBACK(on_drop), NULL);
+    g_signal_connect(pane, "drag-motion", G_CALLBACK(on_drag_motion), NULL);
+    g_signal_connect(pane, "drag-leave", G_CALLBACK(on_drag_leave), NULL);
+    return root;
 }
 
 /* ---------------------------------------------------------------------
  * Contacts and pairing
  * --------------------------------------------------------------------- */
-static GtkWidget *ct_list, *ct_ident;
-
 static bool ask_two(const char *title, const char *l1, char *v1, size_t c1, const char *l2, char *v2, size_t c2,
                     const char *ok)
 {
@@ -1352,6 +2013,7 @@ static void contact_edit(GtkButton *b, gpointer d)
         if (ok) {
             if (!addr[0]) tmp.host[0] = '\0';
             snprintf(tmp.alias, sizeof(tmp.alias), "%s", name);
+            if (!strcmp(pp.alias, c->alias)) g_strlcpy(pp.alias, name, sizeof(pp.alias));
             *c = tmp;
             sodium_memzero(&tmp, sizeof(tmp));
             if (contacts_save() != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", NULL);
@@ -1397,6 +2059,8 @@ static void contact_add(GtkButton *b, gpointer d)
             dt3_contact_set_addr(&c, addr, 10000)) {
             snprintf(c.alias, sizeof(c.alias), "%s", name);
             contacts[contact_count++] = c;
+            g_strlcpy(pp.alias, name, sizeof(pp.alias));
+            pp.chosen = true;
             if (contacts_save() != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", NULL);
             break;
         }
@@ -1527,6 +2191,8 @@ static void pair_save(GtkButton *b, gpointer d)
         char m[200];
         snprintf(m, sizeof(m), "Paired with %s", name);
         status_set(NULL, m, "Transfers between you now need no code.");
+        g_strlcpy(pp.alias, name, sizeof(pp.alias));
+        pp.chosen = true;
         pair_close();
         contacts_load();
         refresh_all();
@@ -1693,109 +2359,9 @@ static void pair_open(GtkButton *b, gpointer d)
     gtk_stack_set_visible_child_name(GTK_STACK(pr.stack), "choose");
 }
 
-static GtkWidget *badge(const char *text, const char *extra)
-{
-    GtkWidget *b = label(text, "badge");
-    if (extra) add_class(b, extra);
-    gtk_label_set_line_wrap(GTK_LABEL(b), FALSE);
-    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
-    return b;
-}
-
-static void clear_list(GtkWidget *list)
-{
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(list));
-    for (GList *l = ch; l; l = l->next) gtk_widget_destroy(l->data);
-    g_list_free(ch);
-}
-
-static GtkWidget *item_list(void)
-{
-    GtkWidget *l = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(l), GTK_SELECTION_NONE);
-    add_class(l, "items");
-    return l;
-}
-
-static void list_empty(GtkWidget *list, const char *text)
-{
-    GtkWidget *row = gtk_list_box_row_new();
-    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-    gtk_container_add(GTK_CONTAINER(row), label(text, "muted"));
-    gtk_list_box_insert(GTK_LIST_BOX(list), row, -1);
-}
-
-static GtkWidget *build_contacts(void)
-{
-    GtkWidget *col, *end, *sw = page("Contacts", NULL, &col, &end);
-    GtkWidget *add = button("Add address", NULL, G_CALLBACK(contact_add), NULL);
-    GtkWidget *pair = button("Pair a device", "suggested-action", G_CALLBACK(pair_open), NULL);
-    busy_track(add);
-    busy_track(pair);
-    gtk_box_pack_start(GTK_BOX(end), add, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(end), pair, FALSE, FALSE, 0);
-    ct_ident = label("", "muted");
-    gtk_label_set_selectable(GTK_LABEL(ct_ident), TRUE);
-    gtk_box_pack_start(GTK_BOX(col), ct_ident, FALSE, FALSE, 0);
-    ct_list = item_list();
-    busy_track(ct_list);
-    gtk_box_pack_start(GTK_BOX(col), ct_list, FALSE, FALSE, 0);
-    return sw;
-}
-
-static void contacts_refresh(void)
-{
-    uint8_t sk[64], pk[32];
-    char t[160];
-    if (dt3_identity(&g_cfg, sk, pk) == MPCP_OK) {
-        char fp[20];
-        dt3_id_fp(pk, fp);
-        snprintf(t, sizeof(t), "This device's identity: %s  -  paired contacts see the same on their side.", fp);
-        label_text(ct_ident, t);
-    }
-    sodium_memzero(sk, sizeof(sk));
-    clear_list(ct_list);
-    if (contact_count == 0)
-        list_empty(ct_list, "No contacts yet. Pair a device once, then send to it without codes.");
-    for (int i = 0; i < contact_count; i++) {
-        mpcp_contact_t *c = &contacts[i];
-        GtkWidget *row = gtk_list_box_row_new(), *h = hbox(12), *txt = vbox(3), *top = hbox(8);
-        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-        gtk_box_pack_start(GTK_BOX(top), label(c->alias, "strong"), FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(top), c->paired ? badge("paired", NULL) : badge("address only", "dim"), FALSE, FALSE,
-                           0);
-        gtk_box_pack_start(GTK_BOX(txt), top, FALSE, FALSE, 0);
-        char hp[160] = "no address", fp[20], line[240];
-        if (c->host[0]) dt3_hostport(c->host, c->port, hp, sizeof(hp));
-        if (c->paired) {
-            dt3_id_fp(c->pk, fp);
-            snprintf(line, sizeof(line), "%s  ·  identity %s", hp, fp);
-        } else {
-            snprintf(line, sizeof(line), "%s  ·  needs a one-time code", hp);
-        }
-        GtkWidget *l = label(line, "muted small");
-        gtk_label_set_selectable(GTK_LABEL(l), TRUE);
-        gtk_box_pack_start(GTK_BOX(txt), l, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
-        char *alias = g_strdup(c->alias);
-        GtkWidget *rm = button("Remove", "flat", G_CALLBACK(contact_remove), alias);
-        GtkWidget *ed = button("Edit", "flat", G_CALLBACK(contact_edit), alias);
-        g_object_set_data_full(G_OBJECT(row), "alias", alias, g_free);
-        gtk_widget_set_valign(rm, GTK_ALIGN_CENTER);
-        gtk_widget_set_valign(ed, GTK_ALIGN_CENTER);
-        gtk_box_pack_end(GTK_BOX(h), rm, FALSE, FALSE, 0);
-        gtk_box_pack_end(GTK_BOX(h), ed, FALSE, FALSE, 0);
-        gtk_container_add(GTK_CONTAINER(row), h);
-        gtk_list_box_insert(GTK_LIST_BOX(ct_list), row, -1);
-    }
-    gtk_widget_show_all(ct_list);
-}
-
 /* ---------------------------------------------------------------------
  * Server mode
  * --------------------------------------------------------------------- */
-static GtkWidget *sv_list, *sv_go, *sv_dirs;
-
 static void server_toggle(GtkButton *b, gpointer d)
 {
     (void)b;
@@ -1807,7 +2373,7 @@ static void server_toggle(GtkButton *b, gpointer d)
     mpcp_contact_t *list[MAX_CONTACTS];
     if (dt3_paired_list(list, true) == 0) {
         message(GTK_MESSAGE_INFO, "Pair a device first",
-                "Server mode only accepts paired contacts, from the address stored for them.");
+                "The server only lets in paired contacts, from the address stored for them.");
         return;
     }
     job_t *j = g_new0(job_t, 1);
@@ -2394,23 +2960,20 @@ static GtkWidget *build_outbox(void)
 {
     ob.items = g_new0(ob_item_t, OB_MAX);
     ob.card = card("Outbox");
-    gtk_box_pack_start(GTK_BOX(ob.card),
-                       label("Files waiting for a contact. They collect them on their Receive page, oldest first; "
-                             "collected files move to sent/.",
-                             "muted small"),
-                       FALSE, FALSE, 0);
+    GtkWidget *note = label("What a contact collects from you, oldest first. Collected items move to sent/.",
+                            "muted small");
+    gtk_box_pack_start(GTK_BOX(ob.card), note, FALSE, FALSE, 0);
     GtkWidget *bar = hbox(8);
     ob.who = gtk_combo_box_text_new();
     g_signal_connect(ob.who, "changed", G_CALLBACK(ob_who_changed), NULL);
-    gtk_box_pack_start(GTK_BOX(bar), label("For", "strong"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), label("For", "muted small"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), ob.who, FALSE, FALSE, 0);
-    ob.add_dir = button("Add folder...", NULL, G_CALLBACK(ob_add), GINT_TO_POINTER(1));
-    ob.add_file = button("Add files...", NULL, G_CALLBACK(ob_add), NULL);
+    ob.add_dir = button("Add folder", NULL, G_CALLBACK(ob_add), GINT_TO_POINTER(1));
+    ob.add_file = button("Add files", NULL, G_CALLBACK(ob_add), NULL);
     gtk_box_pack_end(GTK_BOX(bar), ob.add_dir, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), ob.add_file, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ob.card), bar, FALSE, FALSE, 0);
-    ob.list = item_list();
-    gtk_box_pack_start(GTK_BOX(ob.card), ob.list, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ob.card), list_scroll(&ob.list), TRUE, TRUE, 0);
     ob.copy_row = hbox(10);
     ob.copy_lbl = label("", "small");
     GtkWidget *stop = button("Stop", "flat", G_CALLBACK(ob_stop), NULL);
@@ -2420,7 +2983,7 @@ static GtkWidget *build_outbox(void)
     gtk_widget_show(stop);
     gtk_widget_set_no_show_all(ob.copy_row, TRUE);
     gtk_box_pack_start(GTK_BOX(ob.card), ob.copy_row, FALSE, FALSE, 0);
-    ob.err = label("", "error");
+    ob.err = label("", "error small");
     gtk_widget_set_no_show_all(ob.err, TRUE);
     gtk_box_pack_start(GTK_BOX(ob.card), ob.err, FALSE, FALSE, 0);
     GtkWidget *foot = hbox(8);
@@ -2434,31 +2997,43 @@ static GtkWidget *build_outbox(void)
     return ob.card;
 }
 
+/* How many items wait in a contact's outbox (without creating it). */
+static int queued_for(const char *alias)
+{
+    char *dir = g_build_filename(g_cfg.server_dir, "outbox", alias, NULL);
+    int n = ob_scan(dir, NULL, OB_MAX, NULL);
+    g_free(dir);
+    return n;
+}
+
+static GtkWidget *sv_list, *sv_go, *sv_state, *sv_refused;
+
 static GtkWidget *build_server(void)
 {
-    GtkWidget *col, *end, *sw = page("Server mode",
-                                     "Leave this device running to receive from, and serve files to, your paired "
-                                     "contacts. Only paired contacts get in, and only from their stored address. "
-                                     "Everything received stays locked in the Inbox until you release it.",
-                                     &col, &end);
+    GtkWidget *col, *end, *v = page("Server",
+                                    "Leave this device running: paired contacts can push files to it and collect what "
+                                    "you queue for them. Nobody else gets in, and contacts only from their stored "
+                                    "address. What arrives stays locked in the Inbox until you release it.",
+                                    &col, &end);
+    sv_state = label("Off", "state");
+    gtk_label_set_line_wrap(GTK_LABEL(sv_state), FALSE);
     sv_go = button("Start server", "suggested-action", G_CALLBACK(server_toggle), NULL);
+    gtk_box_pack_start(GTK_BOX(end), sv_state, FALSE, FALSE, 6);
     gtk_box_pack_start(GTK_BOX(end), sv_go, FALSE, FALSE, 0);
-    GtkWidget *who = card("Accepted contacts");
-    sv_list = vbox(6);
+    GtkWidget *cols = hbox(14);
+    gtk_box_set_homogeneous(GTK_BOX(cols), TRUE);
+    GtkWidget *left = vbox(14);
+    GtkWidget *who = card("Who can connect");
+    sv_list = vbox(8);
     gtk_box_pack_start(GTK_BOX(who), sv_list, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), who, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), build_outbox(), FALSE, FALSE, 0);
-    GtkWidget *fold = card("Folders");
-    sv_dirs = label("", "muted small");
-    gtk_label_set_selectable(GTK_LABEL(sv_dirs), TRUE);
-    gtk_box_pack_start(GTK_BOX(fold), sv_dirs, FALSE, FALSE, 0);
-    GtkWidget *row = hbox(8);
-    gtk_box_pack_start(GTK_BOX(row), button("Open inbox folder", NULL, G_CALLBACK(server_open), "inbox"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), button("Open outbox folder", NULL, G_CALLBACK(server_open), "outbox"), FALSE, FALSE,
-                       0);
-    gtk_box_pack_start(GTK_BOX(fold), row, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), fold, FALSE, FALSE, 0);
-    return sw;
+    gtk_box_pack_start(GTK_BOX(left), who, FALSE, FALSE, 0);
+    GtkWidget *ref = card("Turned away");
+    gtk_box_pack_start(GTK_BOX(ref), list_scroll(&sv_refused), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(left), ref, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cols), left, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cols), build_outbox(), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(col), cols, TRUE, TRUE, 0);
+    return v;
 }
 
 static void server_refresh(void)
@@ -2466,27 +3041,53 @@ static void server_refresh(void)
     clear_list(sv_list);
     mpcp_contact_t *list[MAX_CONTACTS];
     int n = dt3_paired_list(list, true);
-    if (n == 0) gtk_box_pack_start(GTK_BOX(sv_list), label("None yet: pair a device under Contacts.", "muted"), FALSE,
-                                   FALSE, 0);
+    if (n == 0)
+        gtk_box_pack_start(GTK_BOX(sv_list),
+                           label("Nobody yet. Pair a device on the People page, with its address.", "muted small"),
+                           FALSE, FALSE, 0);
     for (int i = 0; i < n; i++) {
-        char hp[160], dir[PATH_MAX];
+        char hp[160];
         dt3_hostport(list[i]->host, list[i]->port, hp, sizeof(hp));
-        ob_dir(list[i]->alias, dir, sizeof(dir));
-        int q = ob_scan(dir, NULL, OB_MAX, NULL);
-        char *t = q ? g_strdup_printf("%s  -  %s  ·  %d queued", list[i]->alias, hp, q)
-                    : g_strdup_printf("%s  -  %s", list[i]->alias, hp);
-        gtk_box_pack_start(GTK_BOX(sv_list), label(t, NULL), FALSE, FALSE, 0);
-        g_free(t);
+        int q = queued_for(list[i]->alias);
+        GtkWidget *row = hbox(10), *s = hbox(0);
+        add_class(s, "seal");
+        gtk_widget_set_valign(s, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(GTK_BOX(row), s, FALSE, FALSE, 0);
+        GtkWidget *a = label(list[i]->alias, "strong");
+        gtk_label_set_line_wrap(GTK_LABEL(a), FALSE);
+        gtk_label_set_ellipsize(GTK_LABEL(a), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(row), a, FALSE, FALSE, 0);
+        GtkWidget *h = label(hp, "mono muted");
+        gtk_label_set_line_wrap(GTK_LABEL(h), FALSE);
+        gtk_label_set_ellipsize(GTK_LABEL(h), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(row), h, TRUE, TRUE, 0);
+        if (q) {
+            char t[32];
+            snprintf(t, sizeof(t), "%d queued", q);
+            gtk_box_pack_end(GTK_BOX(row), label(t, "count"), FALSE, FALSE, 0);
+        }
+        gtk_box_pack_start(GTK_BOX(sv_list), row, FALSE, FALSE, 0);
     }
     gtk_widget_show_all(sv_list);
-    char d[1400];
-    snprintf(d, sizeof(d),
-             "Received files: %s/inbox/<name>/  (locked)\nQueued files: %s/outbox/<name>/  (what the Outbox "
-             "above shows; anything you put there yourself is served too)",
-             g_cfg.server_dir, g_cfg.server_dir);
-    label_text(sv_dirs, d);
-    gtk_button_set_label(GTK_BUTTON(sv_go), busy_op == OP_SERVER ? "Stop server" : "Start server");
-    gtk_widget_set_sensitive(sv_go, busy_op == OP_NONE || busy_op == OP_SERVER);
+    clear_list(sv_refused);
+    int shown = 0;
+    for (guint i = 0; lg_cache && i < lg_cache->len && shown < 100; i++) {
+        const lg_entry_t *e = &g_array_index(lg_cache, lg_entry_t, i);
+        if (strcmp(e->what, "REJECT") && strcmp(e->what, "TAMPER")) continue;
+        gtk_list_box_insert(GTK_LIST_BOX(sv_refused), log_row(e, true), -1);
+        shown++;
+    }
+    if (!shown)
+        list_empty(sv_refused, "Nobody so far. A device that is not a paired contact, or not at its stored "
+                               "address, is dropped before any key is tried, and listed here.");
+    gtk_widget_show_all(sv_refused);
+    bool on = busy_op == OP_SERVER;
+    label_text(sv_state, on ? "Running" : "Off");
+    GtkStyleContext *c = gtk_widget_get_style_context(sv_state);
+    if (on) gtk_style_context_add_class(c, "on");
+    else gtk_style_context_remove_class(c, "on");
+    gtk_button_set_label(GTK_BUTTON(sv_go), on ? "Stop server" : "Start server");
+    gtk_widget_set_sensitive(sv_go, busy_op == OP_NONE || on);
 }
 
 /* ---------------------------------------------------------------------
@@ -2541,36 +3142,42 @@ static void inbox_refresh_cb(GtkButton *b, gpointer d)
 
 static GtkWidget *build_inbox(void)
 {
-    GtkWidget *col, *end, *sw = page("Inbox", "Files received in server mode wait here, locked, until you release them.",
-                                     &col, &end);
+    GtkWidget *col, *end, *v = page("Inbox",
+                                    "What contacts push to your server waits here, locked, until you release it. "
+                                    "Released files are unlocked into the released folder: scan them before "
+                                    "opening anything inside.",
+                                    &col, &end);
+    gtk_box_pack_start(GTK_BOX(end), button("Open folder", NULL, G_CALLBACK(server_open), "inbox"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(end), button("Refresh", NULL, G_CALLBACK(inbox_refresh_cb), NULL), FALSE, FALSE, 0);
-    ib_list = item_list();
+    GtkWidget *fr = list_frame(&ib_list);
     busy_track(ib_list);
-    gtk_box_pack_start(GTK_BOX(col), ib_list, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), fr, TRUE, TRUE, 0);
     ib_items = g_new0(dt3_qitem_t, 256);
-    return sw;
+    return v;
 }
 
 static void inbox_refresh(void)
 {
     clear_list(ib_list);
     ib_n = dt3_inbox_scan(&g_cfg, ib_items, 256);
-    if (ib_n == 0) list_empty(ib_list, "Nothing in quarantine.");
+    if (ib_n == 0) list_empty(ib_list, "Nothing waiting. What paired contacts push to your server arrives here, locked.");
     for (int i = 0; i < ib_n; i++) {
-        GtkWidget *row = gtk_list_box_row_new(), *h = hbox(12), *txt = vbox(3);
+        GtkWidget *row = gtk_list_box_row_new(), *h = hbox(14), *txt = vbox(2);
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-        gtk_box_pack_start(GTK_BOX(txt), label(ib_items[i].name, "strong"), FALSE, FALSE, 0);
-        char sz[32], ts[64], line[200];
+        char sz[32], when[48], sub[ALIAS_LEN + 80];
+        when_text((gint64)ib_items[i].when, when, sizeof(when));
+        GtkWidget *w = cell(when, "muted small num", 10, 0);
+        gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(GTK_BOX(h), w, FALSE, FALSE, 0);
+        GtkWidget *nm = label(ib_items[i].name, NULL);
+        gtk_label_set_line_wrap(GTK_LABEL(nm), FALSE);
+        gtk_label_set_ellipsize(GTK_LABEL(nm), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_box_pack_start(GTK_BOX(txt), nm, FALSE, FALSE, 0);
         human_size(ib_items[i].size, sz, sizeof(sz));
-        GDateTime *dt = g_date_time_new_from_unix_local((gint64)ib_items[i].when);
-        char *f = dt ? g_date_time_format(dt, "%Y-%m-%d %H:%M") : NULL;
-        snprintf(ts, sizeof(ts), "%s", f ? f : "");
-        g_free(f);
-        if (dt) g_date_time_unref(dt);
         size_t nl = strlen(ib_items[i].name);
         bool folder = nl > 4 && !strcmp(ib_items[i].name + nl - 4, ".tar");
-        snprintf(line, sizeof(line), "from %s  ·  %s%s  ·  %s", ib_items[i].alias, sz, folder ? " (folder)" : "", ts);
-        gtk_box_pack_start(GTK_BOX(txt), label(line, "muted small"), FALSE, FALSE, 0);
+        snprintf(sub, sizeof(sub), "from %s     %s%s", ib_items[i].alias, sz, folder ? ", a folder" : "");
+        gtk_box_pack_start(GTK_BOX(txt), label(sub, "muted small num"), FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
         GtkWidget *del = button("Delete", "flat", G_CALLBACK(inbox_delete), GINT_TO_POINTER(i));
         GtkWidget *rel = button("Release", NULL, G_CALLBACK(inbox_release), GINT_TO_POINTER(i));
@@ -2582,32 +3189,19 @@ static void inbox_refresh(void)
         gtk_list_box_insert(GTK_LIST_BOX(ib_list), row, -1);
     }
     gtk_widget_show_all(ib_list);
+    GtkWidget *child = stack ? gtk_stack_get_child_by_name(GTK_STACK(stack), "inbox") : NULL;
+    if (child) {
+        char t[32];
+        if (ib_n) snprintf(t, sizeof(t), "Inbox  %d", ib_n);
+        else snprintf(t, sizeof(t), "Inbox");
+        gtk_container_child_set(GTK_CONTAINER(stack), child, "title", t, NULL);
+    }
 }
 
 /* ---------------------------------------------------------------------
  * Activity (the transaction log)
  * --------------------------------------------------------------------- */
 static GtkWidget *lg_list, *lg_state;
-
-/* key="quoted" or key=token from a log line. */
-static void log_field(const char *line, const char *key, char *out, size_t cap)
-{
-    out[0] = '\0';
-    char k[32];
-    snprintf(k, sizeof(k), " %s=", key);
-    const char *p = strstr(line, k);
-    if (!p) return;
-    p += strlen(k);
-    size_t n;
-    if (*p == '"') {
-        p++;
-        const char *e = strchr(p, '"');
-        n = e ? (size_t)(e - p) : strlen(p);
-    } else {
-        n = strcspn(p, " ");
-    }
-    snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), p);
-}
 
 static void log_verify(GtkButton *b, gpointer d)
 {
@@ -2619,6 +3213,7 @@ static void log_verify(GtkButton *b, gpointer d)
     else if (bad) snprintf(t, sizeof(t), "Line %ld was changed or removed: the chain breaks there.", bad);
     else snprintf(t, sizeof(t), "All %ld entries intact: nothing was edited or deleted.", n);
     label_text(lg_state, t);
+    gtk_widget_show(lg_state);
     GtkStyleContext *c = gtk_widget_get_style_context(lg_state);
     gtk_style_context_remove_class(c, "error");
     gtk_style_context_remove_class(c, "ok");
@@ -2634,86 +3229,26 @@ static void log_open(GtkButton *b, gpointer d)
 
 static GtkWidget *build_log(void)
 {
-    GtkWidget *col, *end, *sw = page("Activity",
-                                     "Every transfer, pairing and refused attempt. Each entry is chained to the one "
-                                     "before, so edits show up.",
-                                     &col, &end);
+    GtkWidget *col, *end, *v = page("Activity",
+                                    "Every transfer, pairing and refused attempt, newest first. Each entry is "
+                                    "chained to the one before: Verify shows whether a line was edited or removed.",
+                                    &col, &end);
     gtk_box_pack_start(GTK_BOX(end), button("Open folder", NULL, G_CALLBACK(log_open), NULL), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(end), button("Verify", NULL, G_CALLBACK(log_verify), NULL), FALSE, FALSE, 0);
     lg_state = label("", "small");
+    gtk_widget_set_no_show_all(lg_state, TRUE);
     gtk_box_pack_start(GTK_BOX(col), lg_state, FALSE, FALSE, 0);
-    lg_list = item_list();
-    gtk_box_pack_start(GTK_BOX(col), lg_list, FALSE, FALSE, 0);
-    return sw;
+    gtk_box_pack_start(GTK_BOX(col), list_frame(&lg_list), TRUE, TRUE, 0);
+    return v;
 }
 
-static void log_refresh(void)
+static void log_fill(void)
 {
     clear_list(lg_list);
-    FILE *f = fopen(g_cfg.log_file, "r");
-    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
-    if (f) {
-        char line[2048];
-        while (fgets(line, sizeof(line), f)) {
-            line[strcspn(line, "\r\n")] = '\0';
-            if (line[0]) g_ptr_array_add(lines, g_strdup(line));
-            if (lines->len > 600) g_ptr_array_remove_range(lines, 0, 100);
-        }
-        fclose(f);
-    }
-    if (lines->len == 0) list_empty(lg_list, "Nothing yet.");
-    for (guint i = lines->len; i-- > 0 && lines->len - i <= 300;) {
-        const char *l = g_ptr_array_index(lines, i);
-        char ts[40] = "", what[16] = "", peer[80], name[300], size[32], status[120], note[200], addr[80];
-        sscanf(l, "%39s %15s", ts, what);
-        log_field(l, "peer", peer, sizeof(peer));
-        log_field(l, "name", name, sizeof(name));
-        log_field(l, "size", size, sizeof(size));
-        log_field(l, "status", status, sizeof(status));
-        log_field(l, "note", note, sizeof(note));
-        log_field(l, "addr", addr, sizeof(addr));
-        char title[500];
-        const char *nm = name[0] ? name : "(nothing)";
-        bool nothing = strstr(note, "nothing queued") != NULL;
-        if (!strcmp(what, "SEND") && nothing) snprintf(title, sizeof(title), "Nothing queued when %s asked", peer);
-        else if (!strcmp(what, "RECV") && nothing) snprintf(title, sizeof(title), "Nothing queued for you on %s", peer);
-        else if (!strcmp(what, "SEND")) snprintf(title, sizeof(title), "Sent %s to %s", nm, peer);
-        else if (!strcmp(what, "RECV")) snprintf(title, sizeof(title), "Received %s from %s", nm, peer);
-        else if (!strcmp(what, "QUEUE")) snprintf(title, sizeof(title), "Queued %s for %s", nm, peer);
-        else if (!strcmp(what, "UNQUEUE")) snprintf(title, sizeof(title), "Took %s out of %s's queue", nm, peer);
-        else if (!strcmp(what, "PAIR")) snprintf(title, sizeof(title), "Paired with %s", strcmp(peer, "-") ? peer : addr);
-        else if (!strcmp(what, "RELEASE")) snprintf(title, sizeof(title), "Released %s (from %s)", nm, peer);
-        else if (!strcmp(what, "DELETE")) snprintf(title, sizeof(title), "Deleted %s from quarantine", nm);
-        else if (!strcmp(what, "REJECT")) snprintf(title, sizeof(title), "Refused a connection from %s", addr);
-        else if (!strcmp(what, "TAMPER"))
-            snprintf(title, sizeof(title), "Blocked meddling during the session with %s", strcmp(peer, "-") ? peer : addr);
-        else snprintf(title, sizeof(title), "%s %s", what, nm);
-        for (char *c = ts; *c; c++)
-            if (*c == 'T') *c = ' ';
-        size_t tl = strlen(ts);
-        if (tl && ts[tl - 1] == 'Z') snprintf(ts + tl - 1, sizeof(ts) - tl + 1, " UTC");
-        char sz[32] = "", sub[400];
-        uint64_t bytes = strtoull(size, NULL, 10);
-        if (bytes) human_size(bytes, sz, sizeof(sz));
-        snprintf(sub, sizeof(sub), "%s%s%s%s%s", ts, sz[0] ? "  ·  " : "", sz, note[0] ? "  ·  " : "", note);
-        bool tamper = !strcmp(what, "TAMPER"), ok = !strcmp(status, "OK") && !tamper;
-        if (tamper) status[0] = '\0'; /* the note says it all */
-        GtkWidget *row = gtk_list_box_row_new(), *h = hbox(12), *txt = vbox(3);
-        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-        GtkWidget *t = label(title, "strong");
-        gtk_label_set_ellipsize(GTK_LABEL(t), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_label_set_line_wrap(GTK_LABEL(t), FALSE);
-        gtk_box_pack_start(GTK_BOX(txt), t, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(txt), label(sub, "muted small"), FALSE, FALSE, 0);
-        if (!ok && status[0]) gtk_box_pack_start(GTK_BOX(txt), label(status + (strncmp(status, "FAIL:", 5) ? 0 : 5),
-                                                                     "error small"),
-                                                 FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
-        gtk_box_pack_end(GTK_BOX(h), badge(ok ? "OK" : tamper ? "ALERT" : "FAILED", ok ? NULL : "fail"), FALSE, FALSE, 0);
-        gtk_container_add(GTK_CONTAINER(row), h);
-        gtk_list_box_insert(GTK_LIST_BOX(lg_list), row, -1);
-    }
-    g_ptr_array_unref(lines);
+    guint n = lg_cache ? MIN(lg_cache->len, 300) : 0;
+    for (guint i = 0; i < n; i++)
+        gtk_list_box_insert(GTK_LIST_BOX(lg_list), log_row(&g_array_index(lg_cache, lg_entry_t, i), true), -1);
+    if (!n) list_empty(lg_list, "Nothing yet. Transfers, pairings and refused attempts are recorded here.");
     gtk_widget_show_all(lg_list);
 }
 
@@ -2721,7 +3256,7 @@ static void log_refresh(void)
  * Settings
  * --------------------------------------------------------------------- */
 static struct {
-    GtkWidget *box, *profile, *profile_info, *dl, *port, *disc, *pad, *rate, *trip, *conf;
+    GtkWidget *box, *profile, *profile_info, *dl, *port, *disc, *pad, *rate, *trip, *conf, *conf_path, *log_path, *srv, *me;
     bool syncing;
 } st;
 
@@ -2787,8 +3322,8 @@ static void on_switch(GObject *o, GParamSpec *ps, gpointer key)
     bool on = gtk_switch_get_active(GTK_SWITCH(o));
     if (!strcmp(key, "tripwire") && !on &&
         !confirm("Turn off the tripwire?",
-                 "The tripwire ends a session and wipes its keys when someone floods it with forged packets or the "
-                 "path suddenly changes - signs of interception.",
+                 "The tripwire ends a session and wipes its keys when the network path suddenly changes - a sign "
+                 "of interception.",
                  "Turn off", true)) {
         settings_sync();
         return;
@@ -2827,10 +3362,40 @@ static void on_conf_open(GtkButton *b, gpointer d)
     g_free(dir);
 }
 
+/* A path: on one line, cut in the middle; all of it on hover. */
+static GtkWidget *path_label(void)
+{
+    GtkWidget *l = label("", "small");
+    gtk_label_set_line_wrap(GTK_LABEL(l), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_selectable(GTK_LABEL(l), TRUE);
+    gtk_widget_set_can_focus(l, FALSE);
+    return l;
+}
+
+static void path_set(GtkWidget *l, const char *p)
+{
+    label_text(l, p);
+    char *v = utf8_shown(p);
+    gtk_widget_set_tooltip_text(l, v);
+    g_free(v);
+}
+
+static void on_srv_open(GtkButton *b, gpointer d)
+{
+    (void)b;
+    (void)d;
+    (void)mkdir_p(g_cfg.server_dir);
+    open_folder(g_cfg.server_dir);
+}
+
 static GtkWidget *build_settings(void)
 {
-    GtkWidget *col, *sw = page("Settings", "Saved as you change them. The terminal program uses the same settings.",
-                               &col, NULL);
+    GtkWidget *col, *v = page("Settings", "Saved as you change them. The terminal program uses the same settings.", &col,
+                              NULL);
+    GtkWidget *cols = hbox(14), *left = vbox(14), *right = vbox(14);
+    gtk_box_set_homogeneous(GTK_BOX(cols), TRUE);
+
     GtkWidget *c = card("Privacy and speed");
     st.profile = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.profile), "default", "Default");
@@ -2840,59 +3405,83 @@ static GtkWidget *build_settings(void)
     g_signal_connect(st.profile, "changed", G_CALLBACK(on_profile), NULL);
     GtkWidget *pv = vbox(4);
     st.profile_info = label("", "muted small");
+    gtk_label_set_max_width_chars(GTK_LABEL(st.profile_info), 34);
     gtk_box_pack_start(GTK_BOX(pv), st.profile, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pv), st.profile_info, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(c), field("Profile", "Sets the options below to a sensible mix", pv), FALSE, FALSE, 0);
     st.pad = gtk_switch_new();
-    gtk_widget_set_halign(st.pad, GTK_ALIGN_END);
     g_signal_connect(st.pad, "notify::active", G_CALLBACK(on_switch), (gpointer) "pad_traffic");
     gtk_box_pack_start(GTK_BOX(c), field("Size padding", "Hides the exact size of what you send", st.pad), FALSE, FALSE, 0);
     st.trip = gtk_switch_new();
-    gtk_widget_set_halign(st.trip, GTK_ALIGN_END);
     g_signal_connect(st.trip, "notify::active", G_CALLBACK(on_switch), (gpointer) "tripwire");
-    gtk_box_pack_start(GTK_BOX(c), field("Tripwire", "Stop and wipe keys on signs of interception", st.trip), FALSE,
-                       FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(c), field("Tripwire", "Ends a session and wipes its keys if the network path suddenly changes",
+                                         st.trip),
+                       FALSE, FALSE, 0);
     st.rate = gtk_spin_button_new_with_range(0, 1000000, 100);
     gtk_entry_set_width_chars(GTK_ENTRY(st.rate), 8);
-    gtk_widget_set_halign(st.rate, GTK_ALIGN_END);
     g_signal_connect(st.rate, "value-changed", G_CALLBACK(on_rate), NULL);
-    gtk_box_pack_start(GTK_BOX(c), field("Speed limit", "KB/s, 0 = no limit", st.rate), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), c, FALSE, FALSE, 0);
-
-    c = card("Network");
-    st.disc = gtk_combo_box_text_new();
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "stun", "Router (UPnP) + public address lookup (STUN)");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "upnp", "Router (UPnP) only - no third-party lookup");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "lan", "Local network only - no discovery traffic");
-    g_signal_connect(st.disc, "changed", G_CALLBACK(on_disc), NULL);
-    gtk_box_pack_start(GTK_BOX(c), field("Discovery", "How your internet address is found", st.disc), FALSE, FALSE, 0);
-    st.port = gtk_spin_button_new_with_range(1024, 65535, 1);
-    gtk_entry_set_width_chars(GTK_ENTRY(st.port), 6);
-    gtk_widget_set_halign(st.port, GTK_ALIGN_END);
-    g_signal_connect(st.port, "value-changed", G_CALLBACK(on_port), NULL);
-    gtk_box_pack_start(GTK_BOX(c), field("UDP port", "Forward this port for incoming transfers", st.port), FALSE, FALSE,
-                       0);
-    gtk_box_pack_start(GTK_BOX(col), c, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(c), field("Speed limit", "KB/s; 0 means no limit", st.rate), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), c, FALSE, FALSE, 0);
 
     c = card("Files");
     st.dl = button("", NULL, G_CALLBACK(on_dl), NULL);
-    gtk_label_set_ellipsize(GTK_LABEL(gtk_bin_get_child(GTK_BIN(st.dl))), PANGO_ELLIPSIZE_MIDDLE);
     gtk_box_pack_start(GTK_BOX(c), field("Download folder", "Where received files go", st.dl), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), c, FALSE, FALSE, 0);
+    GtkWidget *srv = hbox(6);
+    st.srv = path_label();
+    gtk_box_pack_start(GTK_BOX(srv), st.srv, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(srv), button("Open", "flat", G_CALLBACK(on_srv_open), NULL), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(c), field("Server folder", "Its inbox and outbox, a folder per contact", srv), FALSE,
+                       FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), c, FALSE, FALSE, 0);
+
+    c = card("Network");
+    st.disc = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "stun", "UPnP and STUN");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "upnp", "UPnP only");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(st.disc), "lan", "Local network only");
+    g_signal_connect(st.disc, "changed", G_CALLBACK(on_disc), NULL);
+    gtk_box_pack_start(GTK_BOX(c),
+                       field("Discovery",
+                             "How your internet address is found: UPnP asks your router, STUN a public server",
+                             st.disc),
+                       FALSE, FALSE, 0);
+    st.port = gtk_spin_button_new_with_range(1024, 65535, 1);
+    gtk_entry_set_width_chars(GTK_ENTRY(st.port), 6);
+    g_signal_connect(st.port, "value-changed", G_CALLBACK(on_port), NULL);
+    gtk_box_pack_start(GTK_BOX(c), field("UDP port", "Forward this port for incoming transfers", st.port), FALSE, FALSE,
+                       0);
+    gtk_box_pack_start(GTK_BOX(right), c, FALSE, FALSE, 0);
 
     c = card("About");
-    st.conf = label("", "muted small");
-    gtk_label_set_selectable(GTK_LABEL(st.conf), TRUE);
+    st.conf = label("", NULL);
     gtk_box_pack_start(GTK_BOX(c), st.conf, FALSE, FALSE, 0);
+    st.conf_path = path_label();
+    gtk_box_pack_start(GTK_BOX(c), line("Settings file", st.conf_path), FALSE, FALSE, 0);
+    st.log_path = path_label();
+    gtk_box_pack_start(GTK_BOX(c), line("Log", st.log_path), FALSE, FALSE, 0);
+    st.me = label("", "mono small");
+    gtk_label_set_selectable(GTK_LABEL(st.me), TRUE);
+    gtk_widget_set_can_focus(st.me, FALSE);
+    gtk_widget_set_tooltip_text(st.me, "This device's identity. Paired contacts see the same on their side.");
+    gtk_box_pack_start(GTK_BOX(c), line("This device", st.me), FALSE, FALSE, 0);
     GtkWidget *row = hbox(8);
     GtkWidget *tb = button("Run self-test", NULL, G_CALLBACK(on_selftest), NULL);
+    gtk_widget_set_tooltip_text(tb, "Checks the encryption, framing and file handling on this device");
     busy_track(tb);
     gtk_box_pack_start(GTK_BOX(row), tb, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), button("Open settings folder", NULL, G_CALLBACK(on_conf_open), NULL), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(c), row, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(col), c, FALSE, FALSE, 0);
-    st.box = col;
-    busy_track(col);
+    gtk_box_pack_start(GTK_BOX(row), button("Open settings folder", "flat", G_CALLBACK(on_conf_open), NULL), FALSE,
+                       FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(c), row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), c, TRUE, TRUE, 0);
+
+    gtk_box_pack_start(GTK_BOX(cols), left, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cols), right, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(col), cols, FALSE, FALSE, 0);
+    st.box = cols;
+    busy_track(cols);
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(sw), v);
     return sw;
 }
 
@@ -2908,49 +3497,37 @@ static void settings_sync(void)
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(st.disc), g_cfg.nat_mode == MPCP_NAT_DIRECT ? "lan"
                                                         : g_cfg.stun                      ? "stun"
                                                                                           : "upnp");
-    gtk_button_set_label(GTK_BUTTON(st.dl), g_cfg.download_dir);
-    char p[512], t[1200];
+    button_text(st.dl, g_cfg.download_dir, PANGO_ELLIPSIZE_MIDDLE, 30);
+    path_set(st.srv, g_cfg.server_dir);
+    char p[512], t[160];
     mpcp_config_path(p, sizeof(p));
-    snprintf(t, sizeof(t), "Delta-T 4.0  ·  protocol v%d\nSettings: %s\nLog: %s", DT3_VERSION, p, g_cfg.log_file);
+    path_set(st.conf_path, p);
+    path_set(st.log_path, g_cfg.log_file);
+    snprintf(t, sizeof(t), "Delta-T 5.0, protocol version %d", DT3_VERSION);
     label_text(st.conf, t);
+    label_text(st.me, gtk_label_get_text(GTK_LABEL(pp.me)));
     st.syncing = false;
 }
 
 /* ---------------------------------------------------------------------
  * Window
  * --------------------------------------------------------------------- */
-static GtkWidget *side_info;
-
 static void refresh_all(void)
 {
+    log_load();
     if (busy_op == OP_NONE) {
-        send_refresh();
-        recv_refresh();
-        contacts_refresh();
+        people_fill();
         inbox_refresh();
+    } else {
+        history_fill();
     }
     server_refresh();
     outbox_refresh();
-    log_refresh();
+    log_fill();
     settings_sync();
-    char t[200];
-    mpcp_contact_t *tmp[MAX_CONTACTS];
-    snprintf(t, sizeof(t), "%d paired  ·  port %u\n%s profile", dt3_paired_list(tmp, false), g_cfg.port_base,
-             g_cfg.profile);
-    label_text(side_info, t);
-}
-
-static void on_nav(GtkListBox *lb, GtkListBoxRow *row, gpointer d)
-{
-    (void)lb;
-    (void)d;
-    if (!row) return;
-    const char *name = g_object_get_data(G_OBJECT(row), "page");
-    gtk_stack_set_visible_child_name(GTK_STACK(stack), name);
-    if (!strcmp(name, "log") || !strcmp(name, "inbox")) {
-        if (busy_op == OP_NONE) inbox_refresh();
-        log_refresh();
-    }
+    char t[160];
+    snprintf(t, sizeof(t), "Port %u, %s profile", g_cfg.port_base, g_cfg.profile);
+    label_text(f_info, t);
 }
 
 static void on_stack_page(GObject *o, GParamSpec *ps, gpointer d)
@@ -2958,11 +3535,16 @@ static void on_stack_page(GObject *o, GParamSpec *ps, gpointer d)
     (void)ps;
     (void)d;
     const char *name = gtk_stack_get_visible_child_name(GTK_STACK(o));
-    GList *rows = gtk_container_get_children(GTK_CONTAINER(nav));
-    for (GList *l = rows; l; l = l->next)
-        if (name && !strcmp(g_object_get_data(l->data, "page"), name))
-            gtk_list_box_select_row(GTK_LIST_BOX(nav), l->data);
-    g_list_free(rows);
+    if (!name) return;
+    if (!strcmp(name, "inbox")) {
+        if (busy_op == OP_NONE) inbox_refresh();
+        return;
+    }
+    if (strcmp(name, "log") && strcmp(name, "people") && strcmp(name, "server")) return;
+    log_load();
+    if (!strcmp(name, "log")) log_fill();
+    else if (!strcmp(name, "people")) history_fill();
+    else server_refresh();
 }
 
 static void on_open_saved(GtkButton *b, gpointer d)
@@ -3001,12 +3583,18 @@ static gboolean on_close(GtkWidget *w, GdkEvent *e, gpointer d)
 
 static GtkWidget *build_footer(void)
 {
-    GtkWidget *f = vbox(6);
+    GtkWidget *f = vbox(0);
     add_class(f, "footer");
-    GtkWidget *row = hbox(10);
-    f_dot = hbox(0);
-    add_class(f_dot, "dot");
-    gtk_widget_set_valign(f_dot, GTK_ALIGN_CENTER);
+    f_bar = gtk_progress_bar_new();
+    add_class(f_bar, "wire");
+    gtk_box_pack_start(GTK_BOX(f), f_bar, FALSE, FALSE, 0);
+    GtkWidget *row = hbox(12);
+    add_class(row, "footer-row");
+    f_wire = gtk_drawing_area_new();
+    gtk_widget_set_size_request(f_wire, (int)(WIRE_CELLS * (WIRE_CW + WIRE_GAP) - WIRE_GAP), 14);
+    gtk_widget_set_valign(f_wire, GTK_ALIGN_CENTER);
+    g_signal_connect(f_wire, "draw", G_CALLBACK(on_wire_draw), NULL);
+    gtk_widget_set_tooltip_text(f_wire, "Every packet on the wire is the same size: data and decoys look alike");
     f_status = label("Ready", "strong");
     gtk_label_set_line_wrap(GTK_LABEL(f_status), FALSE);
     f_detail = label("", "muted small");
@@ -3015,31 +3603,35 @@ static GtkWidget *build_footer(void)
     gtk_label_set_width_chars(GTK_LABEL(f_detail), 10);
     gtk_label_set_selectable(GTK_LABEL(f_detail), TRUE);
     gtk_widget_set_can_focus(f_detail, FALSE);
-    f_rate = label("", "muted small");
+    f_rate = label("", "small num");
     gtk_label_set_line_wrap(GTK_LABEL(f_rate), FALSE);
     gtk_widget_set_no_show_all(f_rate, TRUE);
-    f_bar = gtk_progress_bar_new();
-    gtk_widget_set_margin_bottom(f_bar, 8);
-    gtk_widget_set_no_show_all(f_bar, TRUE);
-    f_open = button("Show in folder", NULL, G_CALLBACK(on_open_saved), NULL);
+    f_info = label("", "muted small");
+    gtk_label_set_line_wrap(GTK_LABEL(f_info), FALSE);
+    f_open = button("Show in folder", "flat", G_CALLBACK(on_open_saved), NULL);
     gtk_widget_set_no_show_all(f_open, TRUE);
-    f_cancel = button("Cancel", "destructive-action", G_CALLBACK(on_cancel), NULL);
+    f_cancel = button("Stop", NULL, G_CALLBACK(on_cancel), NULL);
     gtk_widget_set_no_show_all(f_cancel, TRUE);
     GtkWidget *det = gtk_toggle_button_new_with_label("Details");
     add_class(det, "flat");
+    gtk_widget_set_tooltip_text(det, "What the engine reports, line by line");
     g_signal_connect(det, "toggled", G_CALLBACK(on_details), NULL);
-    gtk_box_pack_start(GTK_BOX(row), f_dot, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), f_wire, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), f_status, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), f_detail, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(row), f_rate, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), f_info, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), f_open, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), f_cancel, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), det, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(f), f_bar, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(f), row, FALSE, FALSE, 0);
     f_addrs_row = hbox(10);
-    gtk_box_pack_start(GTK_BOX(f_addrs_row), label("Your address", "muted small"), FALSE, FALSE, 0);
-    f_addrs = label("", "small");
+    add_class(f_addrs_row, "footer-row");
+    gtk_widget_set_margin_top(f_addrs_row, -4);
+    GtkWidget *al = label("Give them your address", "muted small");
+    gtk_label_set_line_wrap(GTK_LABEL(al), FALSE);
+    gtk_box_pack_start(GTK_BOX(f_addrs_row), al, FALSE, FALSE, 0);
+    f_addrs = label("", "mono");
     gtk_label_set_selectable(GTK_LABEL(f_addrs), TRUE);
     gtk_box_pack_start(GTK_BOX(f_addrs_row), f_addrs, TRUE, TRUE, 0);
     gtk_widget_set_no_show_all(f_addrs_row, TRUE);
@@ -3050,75 +3642,253 @@ static GtkWidget *build_footer(void)
     return f;
 }
 
-static GtkWidget *nav_row(const char *text, const char *page_name)
+/* ---------------------------------------------------------------------
+ * Start-up: noise - a field of identical cells, all a sniffer gets to see
+ * - out of which the delta locks in, then the app.  About 1.2 s; a click or
+ * a key skips to the end; not shown when the desktop turns animations off.
+ * --------------------------------------------------------------------- */
+#define SP_PITCH 8
+#define SP_CELL 6
+#define SP_FADE_MS 980.0
+#define SP_END_MS 1260.0
+
+static struct {
+    GtkWidget *area;
+    gint64 t0, now;
+    int w, h, cols, rows;
+    float *r;      /* per cell: when it first shows, 0..1 */
+    uint8_t *mark; /* per cell: part of the delta */
+    uint8_t *lv;   /* per cell, this frame: 0 off, 1..8 noise, 9..16 gold */
+    double mx, my, ms;
+} sp;
+
+static float sp_hash(uint32_t x)
 {
-    GtkWidget *row = gtk_list_box_row_new();
-    GtkWidget *l = gtk_label_new(text);
-    gtk_label_set_xalign(GTK_LABEL(l), 0);
-    gtk_container_add(GTK_CONTAINER(row), l);
-    g_object_set_data(G_OBJECT(row), "page", (gpointer)page_name);
-    return row;
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return (float)(x & 0xffffffU) / 16777216.0f;
+}
+
+/* Distance from p to the segment a-b. */
+static double sp_seg(double px, double py, const double *a, const double *b)
+{
+    double vx = b[0] - a[0], vy = b[1] - a[1], wx = px - a[0], wy = py - a[1];
+    double t = (vx * wx + vy * wy) / (vx * vx + vy * vy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    double dx = wx - t * vx, dy = wy - t * vy;
+    return sqrt(dx * dx + dy * dy);
+}
+
+static bool sp_in(double px, double py, const double *v)
+{
+    bool neg = false, pos = false;
+    for (int i = 0; i < 3; i++) {
+        const double *a = v + 2 * i, *b = v + 2 * ((i + 1) % 3);
+        double c = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+        neg |= c < 0;
+        pos |= c > 0;
+    }
+    return !(neg && pos);
+}
+
+static void sp_layout(int w, int h)
+{
+    /* the icon's geometry, on a 256 grid */
+    static const double outer[6] = { 128, 58, 198, 186, 58, 186 }, inner[6] = { 128, 122, 152, 166, 104, 166 };
+    sp.w = w;
+    sp.h = h;
+    sp.cols = w / SP_PITCH + 1;
+    sp.rows = h / SP_PITCH + 1;
+    size_t n = (size_t)sp.cols * (size_t)sp.rows;
+    g_free(sp.r);
+    g_free(sp.mark);
+    g_free(sp.lv);
+    sp.r = g_new(float, n);
+    sp.mark = g_new0(uint8_t, n);
+    sp.lv = g_new0(uint8_t, n);
+    sp.ms = CLAMP(MIN(w, h) * 0.5, 140.0, 300.0);
+    sp.mx = (w - sp.ms) / 2;
+    sp.my = (h - sp.ms) / 2 - sp.ms * 0.06;
+    for (int j = 0; j < sp.rows; j++)
+        for (int i = 0; i < sp.cols; i++) {
+            size_t k = (size_t)j * (size_t)sp.cols + (size_t)i;
+            double u = (i * SP_PITCH + SP_PITCH / 2.0 - sp.mx) * 256.0 / sp.ms;
+            double v = (j * SP_PITCH + SP_PITCH / 2.0 - sp.my) * 256.0 / sp.ms, d = 1e9;
+            for (int e = 0; e < 3; e++) d = MIN(d, sp_seg(u, v, outer + 2 * e, outer + 2 * ((e + 1) % 3)));
+            sp.mark[k] = d <= 11.0 || sp_in(u, v, inner);
+            sp.r[k] = sp_hash((uint32_t)k * 2654435761U + 17U);
+        }
+}
+
+static gboolean sp_draw(GtkWidget *w, cairo_t *cr, gpointer d)
+{
+    (void)d;
+    int W = gtk_widget_get_allocated_width(w), H = gtk_widget_get_allocated_height(w);
+    if (W != sp.w || H != sp.h) sp_layout(W, H);
+    double t = sp.t0 ? (double)(sp.now - sp.t0) / 1000.0 : 0;
+    double fade = t < SP_FADE_MS ? 1 : 1 - (t - SP_FADE_MS) / (SP_END_MS - SP_FADE_MS);
+    fade = fade < 0 ? 0 : fade * fade * (3 - 2 * fade);
+    double noise = t < 480 ? 1 : t > 860 ? 0 : 1 - (t - 480) / 380;
+    size_t n = (size_t)sp.cols * (size_t)sp.rows;
+    uint32_t frame = (uint32_t)(t / 70.0);
+    for (size_t k = 0; k < n; k++) {
+        double r = sp.r[k], lock = 360.0 + r * 380.0;
+        uint8_t lv = 0;
+        if (t >= r * 420.0) {
+            if (sp.mark[k] && t >= lock) {
+                double g = MIN(1.0, (t - lock) / 140.0);
+                lv = (uint8_t)(9 + (int)(g * 7.0 + 0.5));
+            } else {
+                double a = (0.25 + 0.75 * sp_hash((uint32_t)k ^ (frame * 0x9e3779b9U))) * (sp.mark[k] ? 1 : noise);
+                int q = (int)(a * 8.0);
+                lv = (uint8_t)(q > 8 ? 8 : q);
+            }
+        }
+        sp.lv[k] = lv;
+    }
+    cairo_push_group(cr);
+    set_rgb(cr, C_AI, 1);
+    cairo_paint(cr);
+    const double off = (SP_PITCH - SP_CELL) / 2.0;
+    for (int lv = 1; lv <= 16; lv++) {
+        bool any = false;
+        for (size_t k = 0; k < n; k++) {
+            if (sp.lv[k] != lv) continue;
+            int i = (int)(k % (size_t)sp.cols), j = (int)(k / (size_t)sp.cols);
+            cairo_rectangle(cr, i * SP_PITCH + off, j * SP_PITCH + off, SP_CELL, SP_CELL);
+            any = true;
+        }
+        if (!any) continue;
+        if (lv <= 8) set_rgb(cr, C_KINARI, lv / 8.0 * 0.22);
+        else set_rgb(cr, C_KIHADA, (lv - 8) / 8.0);
+        cairo_fill(cr);
+    }
+    if (t > 640) {
+        PangoLayout *pl = gtk_widget_create_pango_layout(w, "Delta-T");
+        PangoFontDescription *fd = pango_font_description_copy(
+            pango_context_get_font_description(gtk_widget_get_pango_context(w)));
+        pango_font_description_set_weight(fd, PANGO_WEIGHT_HEAVY);
+        pango_font_description_set_absolute_size(fd, 26 * PANGO_SCALE);
+        pango_layout_set_font_description(pl, fd);
+        int lw, lh;
+        pango_layout_get_pixel_size(pl, &lw, &lh);
+        cairo_move_to(cr, (W - lw) / 2.0, sp.my + sp.ms * 0.80);
+        set_rgb(cr, C_KINARI, MIN(1.0, (t - 640) / 240.0));
+        pango_cairo_show_layout(cr, pl);
+        pango_font_description_free(fd);
+        g_object_unref(pl);
+    }
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, fade);
+    return TRUE;
+}
+
+static gboolean sp_end(gpointer d)
+{
+    (void)d;
+    if (sp.area) gtk_widget_destroy(sp.area);
+    sp.area = NULL;
+    g_free(sp.r);
+    g_free(sp.mark);
+    g_free(sp.lv);
+    sp.r = NULL;
+    sp.mark = sp.lv = NULL;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean sp_tick(GtkWidget *w, GdkFrameClock *fc, gpointer d)
+{
+    (void)d;
+    sp.now = gdk_frame_clock_get_frame_time(fc);
+    if (!sp.t0) sp.t0 = sp.now;
+    if (sp.now - sp.t0 >= (gint64)(SP_END_MS * 1000)) {
+        g_idle_add(sp_end, NULL);
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_queue_draw(w);
+    return G_SOURCE_CONTINUE;
+}
+
+/* A click or a key: straight to the fade. */
+static void sp_skip(void)
+{
+    gint64 fade = (gint64)(SP_FADE_MS * 1000);
+    if (sp.area && sp.t0 && sp.now - sp.t0 < fade) sp.t0 = sp.now - fade;
+}
+
+static gboolean sp_click(GtkWidget *w, GdkEventButton *e, gpointer d)
+{
+    (void)w;
+    (void)e;
+    (void)d;
+    sp_skip();
+    return TRUE;
+}
+
+static gboolean splash_key(GtkWidget *w, GdkEventKey *e, gpointer d)
+{
+    (void)w;
+    (void)e;
+    (void)d;
+    if (!sp.area) return FALSE;
+    sp_skip();
+    return TRUE;
+}
+
+static void splash_start(GtkWidget *overlay)
+{
+    if (!animations_on()) return;
+    sp.area = gtk_drawing_area_new();
+    gtk_widget_add_events(sp.area, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(sp.area, "draw", G_CALLBACK(sp_draw), NULL);
+    g_signal_connect(sp.area, "button-press-event", G_CALLBACK(sp_click), NULL);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), sp.area);
+    gtk_widget_add_tick_callback(sp.area, sp_tick, NULL, NULL);
 }
 
 static void build_window(GtkApplication *app)
 {
     win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(win), "Delta-T");
-    gtk_window_set_default_size(GTK_WINDOW(win), 980, 680);
+    gtk_window_set_default_size(GTK_WINDOW(win), 980, 650);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
     g_signal_connect(win, "delete-event", G_CALLBACK(on_close), NULL);
-    GtkWidget *hb = gtk_header_bar_new();
-    gtk_header_bar_set_title(GTK_HEADER_BAR(hb), "Delta-T");
-    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
-    gtk_window_set_titlebar(GTK_WINDOW(win), hb);
+    g_signal_connect(win, "key-press-event", G_CALLBACK(splash_key), NULL);
 
-    GtkWidget *root = hbox(0);
-    GtkWidget *side = vbox(0);
-    add_class(side, "sidebar");
-    gtk_widget_set_size_request(side, 210, -1);
-    GtkWidget *brand = hbox(10);
-    gtk_widget_set_margin_start(brand, 22);
-    gtk_widget_set_margin_top(brand, 20);
-    gtk_widget_set_margin_bottom(brand, 18);
-    GtkWidget *logo = gtk_drawing_area_new();
-    gtk_widget_set_size_request(logo, 30, 30);
-    g_signal_connect(logo, "draw", G_CALLBACK(on_logo_draw), NULL);
-    gtk_box_pack_start(GTK_BOX(brand), logo, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(brand), label("Delta-T", "brand"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(side), brand, FALSE, FALSE, 0);
-    nav = gtk_list_box_new();
-    static const char *const pages[][2] = { { "Send", "send" },       { "Receive", "receive" },
-                                            { "Contacts", "contacts" }, { "Server mode", "server" },
-                                            { "Inbox", "inbox" },     { "Activity", "log" },
-                                            { "Settings", "settings" } };
-    for (size_t i = 0; i < G_N_ELEMENTS(pages); i++)
-        gtk_list_box_insert(GTK_LIST_BOX(nav), nav_row(pages[i][0], pages[i][1]), -1);
-    g_signal_connect(nav, "row-selected", G_CALLBACK(on_nav), NULL);
-    gtk_box_pack_start(GTK_BOX(side), nav, TRUE, TRUE, 0);
-    side_info = label("", "muted small");
-    gtk_widget_set_margin_start(side_info, 22);
-    gtk_widget_set_margin_bottom(side_info, 16);
-    gtk_box_pack_end(GTK_BOX(side), side_info, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(root), side, FALSE, FALSE, 0);
-
-    GtkWidget *main = vbox(0);
     stack = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
     gtk_stack_set_transition_duration(GTK_STACK(stack), 120);
-    gtk_stack_add_named(GTK_STACK(stack), build_send(), "send");
-    gtk_stack_add_named(GTK_STACK(stack), build_receive(), "receive");
-    gtk_stack_add_named(GTK_STACK(stack), build_contacts(), "contacts");
-    gtk_stack_add_named(GTK_STACK(stack), build_server(), "server");
-    gtk_stack_add_named(GTK_STACK(stack), build_inbox(), "inbox");
-    gtk_stack_add_named(GTK_STACK(stack), build_log(), "log");
-    gtk_stack_add_named(GTK_STACK(stack), build_settings(), "settings");
+    gtk_stack_add_titled(GTK_STACK(stack), build_people(), "people", "People");
+    gtk_stack_add_titled(GTK_STACK(stack), build_server(), "server", "Server");
+    gtk_stack_add_titled(GTK_STACK(stack), build_inbox(), "inbox", "Inbox");
+    gtk_stack_add_titled(GTK_STACK(stack), build_log(), "log", "Activity");
+    gtk_stack_add_titled(GTK_STACK(stack), build_settings(), "settings", "Settings");
     g_signal_connect(stack, "notify::visible-child-name", G_CALLBACK(on_stack_page), NULL);
-    gtk_box_pack_start(GTK_BOX(main), stack, TRUE, TRUE, 0);
 
+    GtkWidget *hb = gtk_header_bar_new();
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
+    GtkWidget *brand = hbox(8), *mark = gtk_drawing_area_new();
+    gtk_widget_set_size_request(mark, 18, 18);
+    gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
+    g_signal_connect(mark, "draw", G_CALLBACK(on_mark_draw), NULL);
+    gtk_box_pack_start(GTK_BOX(brand), mark, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(brand), label("Delta-T", "brand"), FALSE, FALSE, 0);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), brand);
+    GtkWidget *tabs = gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(tabs), GTK_STACK(stack));
+    gtk_header_bar_set_custom_title(GTK_HEADER_BAR(hb), tabs);
+    gtk_window_set_titlebar(GTK_WINDOW(win), hb);
+
+    GtkWidget *main = vbox(0);
+    gtk_box_pack_start(GTK_BOX(main), stack, TRUE, TRUE, 0);
     details_rev = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(details_rev), GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
     GtkWidget *dsw = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(dsw, -1, 200);
+    gtk_widget_set_size_request(dsw, -1, 180);
+    add_class(dsw, "details-pane");
     details_view = gtk_text_view_new();
     gtk_text_view_set_editable(GTK_TEXT_VIEW(details_view), FALSE);
     gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(details_view), FALSE);
@@ -3130,16 +3900,17 @@ static void build_window(GtkApplication *app)
     gtk_container_add(GTK_CONTAINER(details_rev), dsw);
     gtk_box_pack_start(GTK_BOX(main), details_rev, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(main), build_footer(), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(root), main, TRUE, TRUE, 0);
-    gtk_container_add(GTK_CONTAINER(win), root);
+    GtkWidget *ov = gtk_overlay_new();
+    gtk_container_add(GTK_CONTAINER(ov), main);
+    splash_start(ov);
+    gtk_container_add(GTK_CONTAINER(win), ov);
 
-    gtk_widget_show_all(win);
+    gtk_widget_show_all(hb);
+    gtk_widget_show_all(ov);
     gtk_widget_hide(snd.chosen);
-    gtk_list_box_select_row(GTK_LIST_BOX(nav), gtk_list_box_get_row_at_index(GTK_LIST_BOX(nav), 0));
     refresh_all();
     status_set(NULL, "Ready", "");
-    send_to_changed(GTK_COMBO_BOX(snd.to), NULL);
-    recv_from_changed(GTK_COMBO_BOX(rcv.from), NULL);
+    gtk_widget_show(win);
 }
 
 /* DELTA_T_SMOKE=1: start, check that themed icons load (pixbuf loaders and

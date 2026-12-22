@@ -56,7 +56,7 @@ It comes as a **desktop app** for Linux and Windows and as a **terminal program*
   - Hardened build (PIE, full RELRO, stack protector, fortified calls); the parsers of everything the network sends are fuzzed in CI.
   - Secrets are kept in locked memory, codes are typed hidden, no core dumps, no ptrace by other processes (Linux), and all files Delta-T creates are private to you.
 - **Easy to drive:**
-  - A desktop app: drop a file, pick a contact, press Send. Pairing, server mode, the inbox, the log and the settings each have a page.
+  - A desktop app: pick a contact, drop a file, press Send. People, Server, Inbox, Activity and Settings each have a tab.
   - A numbered menu in the terminal; contacts are picked by number.
   - Files and folders are picked in your desktop's own file chooser window, or in a built-in terminal browser when there is no desktop (SSH, server).
   - Settings are changed from the menu and saved.
@@ -141,16 +141,17 @@ On Windows, run `make` in the *MSYS2 UCRT64* shell. `packaging/windows/bundle.sh
 
 ## Desktop app
 
-Start **Delta-T** from your app launcher or the Start menu.
+Start **Delta-T** from your app launcher or the Start menu. It opens with a short animation; a click or a key skips it, and it is left out when your desktop turns animations off.
 
-- **Send.** Drop a file or folder on the window, or choose one. Pick a paired contact, or *Someone else* and type their address, then press **Send**. *Someone else* also needs a one-time code: press **New** and pass the code on.
-- **Receive.** Press **Start receiving**. By default it accepts any paired contact. For anyone else, choose *Someone with a one-time code* and agree on a code. The addresses to give the sender appear at the bottom of the window.
-- **Collect from a server.** On *Receive*, choose *Collect from &lt;name&gt;'s server* and press **Collect**. It fetches what that paired contact queued for you in its Server mode, oldest first: everything, or with the switch off only the oldest item. The bottom bar says when nothing is queued, or when the server does not answer.
-- **Contacts.** **Pair a device** walks both sides through pairing: one shows a code, the other types it, and both compare the safety code. **Add address** stores an address you send to with codes.
-- **Server mode.** **Start server** in the top corner. Under *Outbox*, pick a contact and use **Add files...**, **Add folder...**, or drop files on the card: copies are queued for that contact, even while the server runs. The list shows what goes next. **Remove** takes an item out of the queue (it goes to the Trash). Everything you received appears under *Inbox*.
+- **People.** Your contacts are on the left, with *Someone with a code* for everyone else. A gold square marks a paired contact. Pick one to send to them, wait for them, and see what passed between you.
+- **Send.** Drop a file or folder on the page, or choose one, then press **Send**. For *Someone with a code*, type their address and a one-time code: press **New** and pass the code on.
+- **Receive.** Press **Wait for &lt;name&gt;**, or **Wait for any contact** above the list. For *Someone with a code*, both sides type the same code. The addresses to give the sender appear at the bottom of the window.
+- **Collect from a server.** For a paired contact with an address, **Collect** fetches what their server queued for you, oldest first: everything, or with the switch off only the oldest item. The bottom bar says when nothing is queued, or when the server does not answer.
+- **Contacts.** **Pair a device** walks both sides through pairing: one shows a code, the other types it, and both compare the safety code. **Add address** stores an address you send to with codes. **Edit** and **Remove** are next to the contact's name.
+- **Server.** **Start server** at the top of the tab. Under *Outbox*, pick a contact and use **Add files**, **Add folder**, or drop files on it: copies are queued for that contact, even while the server runs. The list shows what goes next. **Remove** takes an item out of the queue (it goes to the Trash). *Turned away* lists the connections the server refused. Everything you received appears under *Inbox*.
 - **Inbox, Activity, Settings.** These match the terminal menu, described below. *Activity* shows the transaction log, including what you queued and removed, and can verify its chain.
 
-The bar at the bottom shows progress, speed and time left, with **Cancel**. A cancelled transfer resumes when you run it again. **Details** shows the full technical output.
+The bar at the bottom shows progress, speed and time left, with **Stop**. Its row of cells stands for the wire: one cell sweeps while Delta-T waits for the other side, the cells flicker while data flows, and they turn red after a failure. A stopped transfer resumes when you run it again. **Details** shows the full technical output.
 
 ---
 
