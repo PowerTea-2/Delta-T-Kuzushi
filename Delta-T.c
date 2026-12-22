@@ -8442,7 +8442,8 @@ static bool dt3_outbox_next(const char *dir, char *out, size_t cap)
 static void dt3_server_dirs(const mpcp_config_t *cfg, const char *alias, const char *box,
                             char *out, size_t cap)
 {
-    snprintf(out, cap, "%s/%s/%s", cfg->server_dir, box, alias);
+    if ((size_t)snprintf(out, cap, "%s/%s/%s", cfg->server_dir, box, alias) >= cap)
+        fprintf(stderr, "  warning: the server folder path is too long: %s\n", cfg->server_dir);
     (void)mkdir_p(out);
 }
 
