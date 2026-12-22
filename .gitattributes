@@ -5,3 +5,4 @@
 *.png binary
 *.ico binary
 *.pdf binary
+fuzz/seeds/** binary
