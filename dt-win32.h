@@ -270,11 +270,15 @@ static inline bool dt3_win_bad_name(const char *p, size_t l)
         if (strchr("<>:\"|?*", p[i])) return true;
     size_t b = 0;
     while (b < l && p[b] != '.') b++;
-    static const char *dev[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+    while (b > 0 && p[b - 1] == ' ') b--; /* "CON .txt" is still CON */
+    static const char *dev[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$" };
     for (size_t i = 0; i < sizeof(dev) / sizeof(dev[0]); i++)
         if (b == strlen(dev[i]) && _strnicmp(p, dev[i], b) == 0) return true;
-    return b == 4 && (_strnicmp(p, "COM", 3) == 0 || _strnicmp(p, "LPT", 3) == 0) &&
-           p[3] >= '0' && p[3] <= '9';
+    if (b < 4 || (_strnicmp(p, "COM", 3) != 0 && _strnicmp(p, "LPT", 3) != 0)) return false;
+    if (b == 4) return p[3] >= '0' && p[3] <= '9';
+    /* COM1-3 and LPT1-3 written with superscript digits: devices too */
+    return b == 5 && (unsigned char)p[3] == 0xC2 &&
+           ((unsigned char)p[4] == 0xB9 || (unsigned char)p[4] == 0xB2 || (unsigned char)p[4] == 0xB3);
 }
 
 /* Mark a received file as coming from another computer (like a browser
@@ -290,10 +294,28 @@ static inline void dt_mark_of_web(const char *path)
 }
 
 /* ---- process ---------------------------------------------------------- */
-/* Called first thing in main(): sockets, UTF-8 console, binary files,
- * HOME and TMPDIR with '/' separators so the rest of the code is shared. */
-static inline void dt_platform_init(void)
+#ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+#define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+/* Called first thing in main(): DLL search and heap hardening, sockets,
+ * UTF-8 console, binary files, HOME and TMPDIR with '/' separators so the
+ * rest of the code is shared.  strict_dlls: DLLs only from System32 and
+ * the program's own folder (the static terminal program); the desktop app
+ * keeps PATH for GTK's loaders but, like it, never the current folder. */
+static inline void dt_platform_init(bool strict_dlls)
 {
+    SetDllDirectoryW(L""); /* a planted DLL in the working folder is never loaded */
+    if (strict_dlls) {
+        typedef BOOL(WINAPI * set_dirs_t)(DWORD);
+        set_dirs_t set_dirs =
+            (set_dirs_t)(void (*)(void))GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
+        if (set_dirs) set_dirs(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0); /* corrupt heap: stop, never continue */
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
     _fmode = _O_BINARY;

@@ -6,8 +6,8 @@
 1 24 "delta-t.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 4,0,0,0
-PRODUCTVERSION 4,0,0,0
+FILEVERSION 5,0,0,0
+PRODUCTVERSION 5,0,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -17,9 +17,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "PowerTea-2"
             VALUE "FileDescription", "Delta-T encrypted peer-to-peer file transfer"
-            VALUE "FileVersion", "4.0"
+            VALUE "FileVersion", "5.0"
             VALUE "ProductName", "Delta-T"
-            VALUE "ProductVersion", "4.0"
+            VALUE "ProductVersion", "5.0"
             VALUE "LegalCopyright", "PowerTea-2"
         END
     END

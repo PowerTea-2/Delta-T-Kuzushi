@@ -1,0 +1,7 @@
+/delta-t
+/delta-t-gui
+*.exe
+/build/
+crash-*
+leak-*
+timeout-*

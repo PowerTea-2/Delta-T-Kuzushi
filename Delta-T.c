@@ -1,5 +1,5 @@
 // Delta-T - serverless peer-to-peer encrypted file transfer
-// Version: 4.0
+// Version: 5.0
 // Author: PowerTea-2 (founding architect, MPCP protocol specification)
 //
 // Build:
@@ -16,8 +16,10 @@
 //     a paired contact (Ed25519 identity + 256-bit pair secret).
 //   * zstd compression, selective-repeat ARQ with SACK, paced congestion
 //     control, decoy packets, size padding, resume, BLAKE2b end-to-end hash.
-//   * Tripwire: an auth-failure flood or a lasting RTT path shift wipes the
-//     keys and aborts.
+//   * Authenticated packet counters and handshake times: nothing recorded
+//     can be played back.  Tripwire: a lasting RTT path shift wipes the keys
+//     and aborts.
+//   * On Linux each session runs confined (Landlock) to the folders it needs.
 //
 // Around it: contacts and pairing, server mode (paired contacts only, files
 // quarantined until released), a hash-chained transaction log, folders as
@@ -74,6 +76,8 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -229,10 +233,10 @@ static void ui_print_logo(void)
         ui_sleep_ms(45);
     }
     if (g_ui_colour) {
-        printf("  %s[##]  %sDelta-T%s  %sv4.0  peer-to-peer, end-to-end encrypted%s\n",
+        printf("  %s[##]  %sDelta-T%s  %sv5.0  peer-to-peer, end-to-end encrypted%s\n",
                C_PLUM, C_VIOLET, C_RESET, C_GREY, C_RESET);
     } else {
-        printf("  [##] Delta-T v4.0  peer-to-peer, end-to-end encrypted\n");
+        printf("  [##] Delta-T v5.0  peer-to-peer, end-to-end encrypted\n");
     }
     ui_glow_line(42);
     ui_particle_burst();
@@ -252,10 +256,12 @@ typedef enum {
     MPCP_ERR_UNSUPPORTED = -9,
     MPCP_ERR_NAT = -10,
     MPCP_ERR_ABORTED = -11,
+    MPCP_ERR_NOSPACE = -12,
 } mpcp_err_t;
 
 extern const char *mpcp_strerror(mpcp_err_t err);
 #define MPCP_PSK_MAX 256u
+#define MPCP_PSK_FLOOR 60u /* bits; with Argon2id on top, out of reach of guessing */
 
 typedef enum {
     MPCP_AUTH_PSK = 0,
@@ -321,105 +327,148 @@ int mpcp_ed25519_load_pk(const char *keydir, uint8_t *pk_out);
 #define SSDP_ADDR "239.255.255.250"
 #define SSDP_PORT 1900
 
-/* --- UPnP helper: HTTP GET a URL (blocking, no libcurl) --- */
-static int upnp_http_get(const char *host, uint16_t port,
-                         const char *path,
-                         char *resp_buf, size_t resp_cap)
+/* --- UPnP helper: one HTTP/1.0 exchange with a router on the LAN ---
+ * ip must be a literal IPv4 address: nothing is looked up in DNS.  The
+ * whole exchange (connect, request, response) has one 5 s deadline, so a
+ * device that trickles bytes cannot hold the session start. */
+static int upnp_http(const char *ip, uint16_t port, const char *req, size_t req_len,
+                     char *resp, size_t cap)
 {
-    struct addrinfo hints, *res;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    char port_str[8];
-    snprintf(port_str, sizeof(port_str), "%u", port);
-    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) {
-        freeaddrinfo(res);
-        return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (cap < 2 || inet_pton(AF_INET, ip, &a.sin_addr) != 1) return -1;
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    const uint64_t deadline = mpcp_now_ns() + 5000000000ULL;
+    size_t sent = 0, got = 0;
+    bool ok = connect(s, (struct sockaddr *)&a, sizeof(a)) == 0 || errno == EINPROGRESS ||
+              errno == EWOULDBLOCK || errno == EAGAIN;
+    while (ok) {
+        uint64_t now = mpcp_now_ns();
+        if (now >= deadline) break;
+        struct pollfd p = { .fd = s, .events = sent < req_len ? POLLOUT : POLLIN, .revents = 0 };
+        int pr = poll(&p, 1, (int)((deadline - now) / 1000000ULL) + 1);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
+        if (sent < req_len) {
+            ssize_t w = send(s, req + sent, req_len - sent, 0);
+            if (w <= 0) break;
+            sent += (size_t)w;
+        } else {
+            ssize_t r = recv(s, resp + got, cap - 1 - got, 0);
+            if (r <= 0) break; /* closed: the whole answer is in */
+            got += (size_t)r;
+            if (got + 1 >= cap) break;
+        }
     }
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    int rc = connect(s, res->ai_addr, res->ai_addrlen);
-    freeaddrinfo(res);
-    if (rc < 0) {
-        dt3_sock_close(s);
-        return -1;
-    }
-    char req[1024];
-    int req_len = snprintf(req, sizeof(req),
-                           "GET %s HTTP/1.0\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
-                           path, host, port);
-    if (req_len < 0 || (size_t)req_len >= sizeof(req)) {
-        dt3_sock_close(s);
-        return -1;
-    }
-    if (send(s, req, strlen(req), 0) < 0) {
-        dt3_sock_close(s);
-        return -1;
-    }
-    size_t got = 0;
-    ssize_t r;
-    while (got < resp_cap - 1 &&
-           (r = recv(s, resp_buf + got, resp_cap - 1 - got, 0)) > 0)
-        got += (size_t)r;
     dt3_sock_close(s);
-    resp_buf[got] = '\0';
-    return (int)got;
+    resp[got] = '\0';
+    return sent == req_len ? (int)got : -1;
 }
 
-/* --- UPnP helper: SOAP POST --- */
-static int upnp_soap_post(const char *host, uint16_t port,
-                          const char *ctrl_url,
-                          const char *soap_action,
-                          const char *soap_body,
-                          char *resp_buf, size_t resp_cap)
+/* An HTTP status line saying 200. */
+static bool upnp_http_ok(const char *resp)
 {
-    struct addrinfo hints, *res;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    char port_str[8];
-    snprintf(port_str, sizeof(port_str), "%u", port);
-    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) {
-        freeaddrinfo(res);
-        return -1;
+    return strlen(resp) >= 12 && strncmp(resp, "HTTP/1.", 7) == 0 && strncmp(resp + 9, "200", 3) == 0;
+}
+
+/* A request path safe to put in an HTTP request line. */
+static bool upnp_path_ok(const char *p)
+{
+    if (p[0] != '/' || strlen(p) >= 512) return false;
+    for (; *p; p++)
+        if ((unsigned char)*p <= 0x20 || (unsigned char)*p >= 0x7F) return false;
+    return true;
+}
+
+/* "http://A.B.C.D[:port][/path]" with a literal IPv4 host.  The path,
+ * if any, ends the string. */
+static bool upnp_parse_url(const char *u, char host[INET_ADDRSTRLEN], uint16_t *port, char *path, size_t pcap)
+{
+    if (strncasecmp(u, "http://", 7) != 0) return false;
+    u += 7;
+    size_t hl = strcspn(u, ":/");
+    struct in_addr ia;
+    if (hl == 0 || hl >= INET_ADDRSTRLEN) return false;
+    memcpy(host, u, hl);
+    host[hl] = '\0';
+    if (inet_pton(AF_INET, host, &ia) != 1) return false;
+    u += hl;
+    *port = 80;
+    if (*u == ':') {
+        unsigned long v = 0;
+        size_t dl = 0;
+        for (u++; isdigit((unsigned char)*u) && dl < 6; u++, dl++) v = v * 10 + (unsigned long)(*u - '0');
+        if (dl == 0 || v == 0 || v > 65535) return false;
+        *port = (uint16_t)v;
     }
-    struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    int rc = connect(s, res->ai_addr, res->ai_addrlen);
-    freeaddrinfo(res);
-    if (rc < 0) {
-        dt3_sock_close(s);
-        return -1;
+    if (snprintf(path, pcap, "%s", *u ? u : "/") >= (int)pcap) return false;
+    return upnp_path_ok(path);
+}
+
+/* A private or link-local IPv4 address: where a home router lives. */
+static bool upnp_lan_ip(const struct in_addr *a)
+{
+    uint32_t v = ntohl(a->s_addr);
+    return (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8 || (v >> 16) == 0xA9FE ||
+           (v >> 22) == (0x64400000u >> 22);
+}
+
+/* The LOCATION of an SSDP answer sent from src.  The description must be
+ * served by the device that answered, on the LAN: a forged answer cannot
+ * send Delta-T to any other host. */
+static bool dt3_ssdp_location(const char *resp, const struct in_addr *src, char host[INET_ADDRSTRLEN],
+                              uint16_t *port, char *path, size_t pcap)
+{
+    if (!upnp_lan_ip(src)) return false;
+    for (const char *l = resp; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+        if (strncasecmp(l, "LOCATION:", 9) != 0) continue;
+        l += 9;
+        while (*l == ' ' || *l == '\t') l++;
+        char url[600];
+        size_t ul = strcspn(l, "\r\n");
+        if (ul >= sizeof(url)) return false;
+        memcpy(url, l, ul);
+        url[ul] = '\0';
+        struct in_addr h;
+        return upnp_parse_url(url, host, port, path, pcap) && inet_pton(AF_INET, host, &h) == 1 &&
+               h.s_addr == src->s_addr;
     }
-    char req[2048];
-    int req_len = snprintf(req, sizeof(req),
-                           "POST %s HTTP/1.0\r\n"
-                           "Host: %s:%u\r\n"
-                           "Content-Type: text/xml; charset=\"utf-8\"\r\n"
-                           "SOAPAction: \"%s\"\r\n"
-                           "Content-Length: %zu\r\n"
-                           "Connection: close\r\n\r\n"
-                           "%s",
-                           ctrl_url, host, port, soap_action, strlen(soap_body), soap_body);
-    if (req_len < 0 || (size_t)req_len >= sizeof(req) ||
-        send(s, req, (size_t)req_len, 0) < 0) {
-        dt3_sock_close(s);
-        return -1;
+    return false;
+}
+
+/* The WAN connection service and its control path from a device
+ * description served by host:port.  The control URL may only point back
+ * at the same device. */
+static bool dt3_igd_parse(const char *xml, const char *host, uint16_t port, char *svc, size_t scap,
+                          char *ctrl, size_t ccap, uint16_t *ctrl_port)
+{
+    const char *sv = strstr(xml, "urn:schemas-upnp-org:service:WANIPConnection:");
+    if (!sv) sv = strstr(xml, "urn:schemas-upnp-org:service:WANPPPConnection:");
+    if (!sv) return false;
+    size_t sl = strspn(sv, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-");
+    if (sl >= scap) return false;
+    memcpy(svc, sv, sl);
+    svc[sl] = '\0';
+    const char *c = strstr(sv, "<controlURL>");
+    if (!c) return false;
+    c += strlen("<controlURL>");
+    while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') c++;
+    size_t cl = strcspn(c, "<");
+    while (cl > 0 && (c[cl - 1] == ' ' || c[cl - 1] == '\t' || c[cl - 1] == '\r' || c[cl - 1] == '\n')) cl--;
+    char raw[600];
+    if (cl == 0 || cl >= sizeof(raw)) return false;
+    memcpy(raw, c, cl);
+    raw[cl] = '\0';
+    *ctrl_port = port;
+    if (strncasecmp(raw, "http://", 7) == 0) {
+        char h[INET_ADDRSTRLEN];
+        return upnp_parse_url(raw, h, ctrl_port, ctrl, ccap) && strcmp(h, host) == 0;
     }
-    size_t got = 0;
-    ssize_t r;
-    while (got < resp_cap - 1 &&
-           (r = recv(s, resp_buf + got, resp_cap - 1 - got, 0)) > 0)
-        got += (size_t)r;
-    dt3_sock_close(s);
-    resp_buf[got] = '\0';
-    return (int)got;
+    if (snprintf(ctrl, ccap, "%s%s", raw[0] == '/' ? "" : "/", raw) >= (int)ccap) return false;
+    return upnp_path_ok(ctrl);
 }
 
 /* --- UPnP: extract tag value from XML string --- */
@@ -465,6 +514,7 @@ const char *mpcp_strerror(mpcp_err_t err)
     case MPCP_ERR_UNSUPPORTED: return "kernel feature unsupported";
     case MPCP_ERR_NAT: return "NAT traversal failed";
     case MPCP_ERR_ABORTED: return "the other side stopped the transfer";
+    case MPCP_ERR_NOSPACE: return "not enough free disk space on the receiving side";
     default: return "unknown error";
     }
 }
@@ -489,6 +539,7 @@ static void mpcp_perror(const char *stage, int rc)
         break;
     case MPCP_ERR_NAT: hint = "no direct path - forward the UDP port on one router, or use IPv6"; break;
     case MPCP_ERR_ABORTED: hint = "they cancelled it - run the same transfer again to resume"; break;
+    case MPCP_ERR_NOSPACE: hint = "free some space there, or send less at once (some space always stays free)"; break;
     case MPCP_ERR_IO: hint = "check the path exists, the disk has space and you have permission"; break;
     case MPCP_ERR_ALLOC: hint = "out of memory"; break;
     case MPCP_ERR_UNSUPPORTED: hint = "this system lacks a needed feature"; break;
@@ -888,10 +939,15 @@ double mpcp_psk_entropy(const char *psk, size_t len)
             const char *q = p;
             while (q < psk + len && *q != '-' && *q != '_' && *q != ' ') q++;
             if (q > p) {
-                bool listed = false;
+                bool listed = false, again = false;
                 for (size_t w = 0; w < psk_word_count && !listed; w++)
                     listed = strlen(psk_words[w]) == (size_t)(q - p) && strncmp(psk_words[w], p, (size_t)(q - p)) == 0;
-                word_entropy += listed ? 8.0 : 12.9;
+                /* a word said twice adds nothing an attacker has to guess */
+                for (const char *r = psk; r < p && !again; r++)
+                    again = (r == psk || r[-1] == '-' || r[-1] == '_' || r[-1] == ' ') && r + (q - p) <= p &&
+                            strncmp(r, p, (size_t)(q - p)) == 0 &&
+                            (r + (q - p) == p || r[q - p] == '-' || r[q - p] == '_' || r[q - p] == ' ');
+                if (!again) word_entropy += listed ? 8.0 : 12.9;
             }
             p = q;
         }
@@ -906,11 +962,13 @@ int mpcp_config_check_psk(const mpcp_config_t *cfg)
         return MPCP_ERR_ENTROPY;
     }
     double h = mpcp_psk_entropy(cfg->psk, cfg->psk_len);
-    if (h < (double)cfg->psk_min_entropy) {
+    /* a config file may ask for more, never for less than 60 bits */
+    uint32_t min = cfg->psk_min_entropy > MPCP_PSK_FLOOR ? cfg->psk_min_entropy : MPCP_PSK_FLOOR;
+    if (h < (double)min) {
         fprintf(stderr,
                 "  That code is only %.0f bits strong (minimum %u) - or it was mistyped.\n"
                 "  Let Delta-T make one: 8 words = 64 bits.\n",
-                h, cfg->psk_min_entropy);
+                h, min);
         return MPCP_ERR_ENTROPY;
     }
     return MPCP_OK;
@@ -921,8 +979,16 @@ int mpcp_generate_psk(char *out, size_t out_size)
     const int nwords = 8;
     char buf[512] = { 0 };
     size_t pos = 0;
+    uint32_t used[8];
     for (int i = 0; i < nwords; i++) {
-        uint32_t idx = randombytes_uniform((uint32_t)psk_word_count);
+        uint32_t idx;
+        bool dup;
+        do { /* eight different words: a repeat would add no strength */
+            idx = randombytes_uniform((uint32_t)psk_word_count);
+            dup = false;
+            for (int k = 0; k < i; k++) dup = dup || used[k] == idx;
+        } while (dup);
+        used[i] = idx;
         const char *word = psk_words[idx];
         size_t wlen = strlen(word);
         if (pos + wlen + 2 >= sizeof(buf)) break;
@@ -976,9 +1042,11 @@ static int write_key_file(const char *path, mode_t mode,
         fprintf(stderr, "[keygen] open %s: %s\n", path, strerror(errno));
         return MPCP_ERR_IO;
     }
+#ifndef _WIN32
+    (void)fchmod(fd, mode); /* a file that already existed keeps its old mode otherwise */
+#endif
     ssize_t written = write(fd, data, len);
-    close(fd);
-    if (written != (ssize_t)len) {
+    if (close(fd) != 0 || written != (ssize_t)len) {
         fprintf(stderr, "[keygen] write %s: short write\n", path);
         return MPCP_ERR_IO;
     }
@@ -987,11 +1055,20 @@ static int write_key_file(const char *path, mode_t mode,
 
 static int read_key_file(const char *path, uint8_t *buf, size_t len)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         fprintf(stderr, "[keygen] open %s: %s\n", path, strerror(errno));
         return MPCP_ERR_IO;
     }
+#ifndef _WIN32
+    struct stat st;
+    if (len == crypto_sign_SECRETKEYBYTES && fstat(fd, &st) == 0 && (st.st_mode & 077)) {
+        /* like ssh: a secret key others can read is not private any more */
+        fprintf(stderr, "  warning: %s was readable by other users - made private (0600).\n"
+                        "           If others use this machine, pair your contacts again.\n", path);
+        (void)fchmod(fd, 0600);
+    }
+#endif
     ssize_t n = read(fd, buf, len);
     close(fd);
     if (n != (ssize_t)len) {
@@ -1088,9 +1165,30 @@ static bool dt3_which(const char *name, char *out, size_t cap)
 #endif
 }
 
-/* Run argv[0] (looked up on PATH).  stdout goes to out (if given), stderr
- * and stdin to /dev/null.  Returns the exit status, or -1 if it could not
- * be started. */
+/* A system program, found only in the system's own directories: what may
+ * run as root must not be whatever a writable PATH entry puts first. */
+static bool dt3_which_sys(const char *name, char *out, size_t cap)
+{
+#ifdef _WIN32
+    (void)name;
+    (void)out;
+    (void)cap;
+    return false;
+#else
+    static const char *const dirs[] = { "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        struct stat st;
+        if ((size_t)snprintf(out, cap, "%s/%s", dirs[i], name) < cap && stat(out, &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) && access(out, X_OK) == 0)
+            return true;
+    }
+    return false;
+#endif
+}
+
+/* Run argv[0] (an absolute path, or looked up on PATH).  stdout goes to
+ * out (if given), stderr and stdin to /dev/null.  Returns the exit status,
+ * or -1 if it could not be started. */
 static int dt3_spawn(const char *const argv[], char *out, size_t cap)
 {
 #ifdef _WIN32
@@ -1100,7 +1198,11 @@ static int dt3_spawn(const char *const argv[], char *out, size_t cap)
     return -1;
 #else
     char exe[1024];
-    if (!dt3_which(argv[0], exe, sizeof(exe))) return -1;
+    if (argv[0][0] == '/') {
+        if ((size_t)snprintf(exe, sizeof(exe), "%s", argv[0]) >= sizeof(exe) || access(exe, X_OK) != 0) return -1;
+    } else if (!dt3_which(argv[0], exe, sizeof(exe))) {
+        return -1;
+    }
     int pfd[2] = { -1, -1 };
     if (out && pipe2(pfd, O_CLOEXEC) != 0) return -1;
     fflush(stdout);
@@ -1151,11 +1253,18 @@ static int dt3_spawn_root(const char *const argv[])
     (void)g_dt3_gui;
     return dt3_spawn(argv, NULL, 0);
 #else
-    if (geteuid() == 0) return dt3_spawn(argv, NULL, 0);
-    const char *v[16] = { g_dt3_gui ? "pkexec" : "sudo" };
-    size_t n = 1;
-    for (size_t i = 0; argv[i] && n < 15; i++) v[n++] = argv[i];
-    v[n] = NULL;
+    char tool[512], helper[512];
+    if (!dt3_which_sys(argv[0], tool, sizeof(tool))) return -1;
+    const char *v[16] = { tool };
+    size_t n = 0;
+    if (geteuid() != 0) {
+        if (!dt3_which_sys(g_dt3_gui ? "pkexec" : "sudo", helper, sizeof(helper))) return -1;
+        v[0] = helper;
+        v[1] = tool; /* absolute: sudo/pkexec never search a PATH for it */
+        n = 1;
+    }
+    for (size_t i = 1; argv[i] && n < 14; i++) v[++n] = argv[i];
+    v[n + 1] = NULL;
     return dt3_spawn(v, NULL, 0);
 #endif
 }
@@ -1173,12 +1282,12 @@ typedef enum { FW_NONE,
 
 static fw_type_t fw_detect(void)
 {
-    char tool[1024];
-    if (dt3_which("firewall-cmd", tool, sizeof(tool))) {
-        const char *const q[] = { "systemctl", "is-active", "--quiet", "firewalld", NULL };
+    char tool[1024], ctl[512];
+    if (dt3_which_sys("firewall-cmd", tool, sizeof(tool)) && dt3_which_sys("systemctl", ctl, sizeof(ctl))) {
+        const char *const q[] = { ctl, "is-active", "--quiet", "firewalld", NULL };
         if (dt3_spawn(q, NULL, 0) == 0) return FW_FIREWALLD;
     }
-    if (dt3_which("ufw", tool, sizeof(tool))) {
+    if (dt3_which_sys("ufw", tool, sizeof(tool))) {
         FILE *f = fopen("/etc/ufw/ufw.conf", "r"); /* world-readable, no root needed */
         char line[256];
         bool on = false;
@@ -1222,7 +1331,7 @@ static bool fw_ports(fw_type_t fw, uint16_t port, bool open)
         const char *const d4[] = { "iptables", "-D", "INPUT", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
         bool ok = dt3_spawn_root(open ? a4 : d4) == 0;
         char exe[1024];
-        if (dt3_which("ip6tables", exe, sizeof(exe))) {
+        if (dt3_which_sys("ip6tables", exe, sizeof(exe))) {
             const char *const a6[] = { "ip6tables", "-I", "INPUT", "1", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
             const char *const d6[] = { "ip6tables", "-D", "INPUT", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
             (void)dt3_spawn_root(open ? a6 : d6);
@@ -1235,6 +1344,7 @@ static bool fw_ports(fw_type_t fw, uint16_t port, bool open)
 }
 
 static fw_type_t g_fw_active = FW_NONE;
+static void contacts_path(char *out, size_t size);
 static uint16_t g_fw_port = 0;
 
 static void fw_maybe_open(uint16_t port)
@@ -1242,7 +1352,7 @@ static void fw_maybe_open(uint16_t port)
     fw_type_t fw = fw_detect();
     if (fw == FW_NONE && g_cli_open_fw) {
         char tool[1024];
-        if (dt3_which("iptables", tool, sizeof(tool))) fw = FW_IPTABLES;
+        if (dt3_which_sys("iptables", tool, sizeof(tool))) fw = FW_IPTABLES;
     }
     if (fw == FW_NONE) return;
     if (g_noninteractive && !g_cli_open_fw) {
@@ -1270,6 +1380,148 @@ static void fw_cleanup(void)
     else printf("  warning: could not close firewall port %u again - remove the rule by hand.\n", g_fw_port);
     g_fw_active = FW_NONE;
 }
+
+/* ---------------------------------------------------------------------
+ * Confinement (Linux Landlock).  A session parses what someone on the
+ * network sends.  Should that code ever have a bug an attacker can use,
+ * the code running the session still reaches only what the session needs:
+ *   change: the receive (or server) folder and Delta-T's own folder;
+ *   read:   those, the file or folder being sent, and the system's own
+ *           libraries and settings - not the rest of home;
+ *   run:    nothing.
+ * The command line and menu run each session in a confined child process
+ * (the parent keeps the firewall and router rules to undo); the desktop
+ * app confines the worker thread of the job.
+ * --------------------------------------------------------------------- */
+typedef struct {
+    const char *rw[4]; /* folders it may change (NULL = unused) */
+    const char *ro[2]; /* files or folders it may read          */
+} dt3_reach_t;
+
+typedef int (*dt3_confined_fn)(void *arg, bool *flag);
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_confined_fn fn, void *arg, bool *flag);
+
+#ifdef __linux__
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#define __NR_landlock_add_rule       445
+#define __NR_landlock_restrict_self  446
+#endif
+#define LL_FS_EXECUTE      (1ULL << 0)
+#define LL_FS_WRITE_FILE   (1ULL << 1)
+#define LL_FS_READ_FILE    (1ULL << 2)
+#define LL_FS_READ_DIR     (1ULL << 3)
+#define LL_FS_REMOVE_DIR   (1ULL << 4)
+#define LL_FS_REMOVE_FILE  (1ULL << 5)
+#define LL_FS_MAKE_CHAR    (1ULL << 6)
+#define LL_FS_MAKE_DIR     (1ULL << 7)
+#define LL_FS_MAKE_REG     (1ULL << 8)
+#define LL_FS_MAKE_SOCK    (1ULL << 9)
+#define LL_FS_MAKE_FIFO    (1ULL << 10)
+#define LL_FS_MAKE_BLOCK   (1ULL << 11)
+#define LL_FS_MAKE_SYM     (1ULL << 12)
+#define LL_FS_REFER        (1ULL << 13) /* ABI 2 */
+#define LL_FS_TRUNCATE     (1ULL << 14) /* ABI 3 */
+#define LL_NET_BIND_TCP    (1ULL << 0)  /* ABI 4 */
+#define LL_NET_CONNECT_TCP (1ULL << 1)
+#define LL_SCOPE_ABSTRACT  (1ULL << 0)  /* ABI 6 */
+#define LL_SCOPE_SIGNAL    (1ULL << 1)
+
+struct dt3_ll_ruleset {
+    uint64_t fs, net, scoped;
+};
+struct dt3_ll_beneath {
+    uint64_t allowed;
+    int32_t parent_fd;
+} __attribute__((packed));
+
+/* Landlock ABI version, 0 = none (old kernel, or switched off). */
+static int dt3_ll_abi(void)
+{
+    long v = syscall(__NR_landlock_create_ruleset, NULL, 0, 1u /* LANDLOCK_CREATE_RULESET_VERSION */);
+    return v > 0 ? (int)v : 0;
+}
+
+/* Allow rights beneath path.  A regular file takes file rights only. */
+static int dt3_ll_allow(int rs, const char *path, uint64_t rights, uint64_t handled)
+{
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) rights &= LL_FS_READ_FILE | LL_FS_WRITE_FILE | LL_FS_TRUNCATE;
+    struct dt3_ll_beneath pb = { rights & handled, fd };
+    long r = syscall(__NR_landlock_add_rule, rs, 1 /* LANDLOCK_RULE_PATH_BENEATH */, &pb, 0);
+    close(fd);
+    return r == 0 ? 0 : -1;
+}
+
+/* A ruleset for R plus Delta-T's own folders, or -1 if Landlock cannot
+ * enforce it here.  whole_process: also no TCP and no reaching outside
+ * through abstract sockets or signals (the parent does UPnP itself). */
+static int dt3_ll_ruleset(const mpcp_config_t *cfg, const dt3_reach_t *R, bool whole_process)
+{
+    int abi = dt3_ll_abi();
+    if (abi < 2) return -1; /* before 5.19 a rename between folders cannot be allowed */
+    struct dt3_ll_ruleset attr = { 0, 0, 0 };
+    attr.fs = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR | LL_FS_REMOVE_DIR |
+              LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SOCK |
+              LL_FS_MAKE_FIFO | LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM | LL_FS_REFER | (abi >= 3 ? LL_FS_TRUNCATE : 0);
+    size_t size = sizeof(uint64_t);
+    if (whole_process && abi >= 4) {
+        attr.net = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP; /* sessions are UDP only */
+        size = 2 * sizeof(uint64_t);
+    }
+    if (whole_process && abi >= 6) {
+        attr.scoped = LL_SCOPE_ABSTRACT | LL_SCOPE_SIGNAL;
+        size = sizeof(attr);
+    }
+    int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, size, 0);
+    if (rs < 0) return -1;
+    const uint64_t rd = LL_FS_READ_FILE | LL_FS_READ_DIR;
+    const uint64_t rw = rd | LL_FS_WRITE_FILE | LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_DIR |
+                        LL_FS_MAKE_REG | LL_FS_REFER | LL_FS_TRUNCATE;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(R->rw) / sizeof(R->rw[0]); i++)
+        if (R->rw[i] && R->rw[i][0]) ok = ok && dt3_ll_allow(rs, R->rw[i], rw, attr.fs) == 0;
+    for (size_t i = 0; i < sizeof(R->ro) / sizeof(R->ro[0]); i++)
+        if (R->ro[i] && R->ro[i][0]) ok = ok && dt3_ll_allow(rs, R->ro[i], rd, attr.fs) == 0;
+    /* Delta-T's own folder: contacts, log, tripwire log */
+    char own[3][600];
+    const char *src[3] = { cfg->log_file, cfg->canary_log, NULL };
+    char cp[600];
+    contacts_path(cp, sizeof(cp));
+    src[2] = cp;
+    for (int i = 0; i < 3; i++) {
+        snprintf(own[i], sizeof(own[i]), "%s", src[i]);
+        char *sl = strrchr(own[i], '/');
+        if (!sl || sl == own[i]) continue;
+        *sl = '\0';
+        (void)mkdir_p(own[i]);
+        ok = ok && dt3_ll_allow(rs, own[i], rw, attr.fs) == 0;
+    }
+    /* the system's libraries, name service and locale files; terminals */
+    static const char *const sys[] = { "/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin",
+                                       "/opt", "/run", "/nix/store", "/gnu/store" };
+    for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++) (void)dt3_ll_allow(rs, sys[i], rd, attr.fs);
+    (void)dt3_ll_allow(rs, "/dev", LL_FS_READ_FILE | LL_FS_WRITE_FILE | LL_FS_TRUNCATE, attr.fs);
+    if (!ok) {
+        close(rs);
+        return -1;
+    }
+    return rs;
+}
+
+/* Enter the ruleset: the calling thread (and what it starts) from now on. */
+static int dt3_ll_enter(int rs)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+    return syscall(__NR_landlock_restrict_self, rs, 0) == 0 ? 0 : -1;
+}
+#endif
 
 /* ---------------------------------------------------------------------
  * Contacts.  A *paired* contact carries the peer's Ed25519 identity key and
@@ -1535,20 +1787,28 @@ static char *expand_tilde(const char *path, char *buf, size_t bufsz)
  *  - UPnP-IGD port mapping, optional STUN lookup, IPv6 where available.
  *  - zstd stream compression, selective-repeat ARQ with SACK, paced
  *    congestion control; ghost (decoy) packets interleaved.
+ *  - every session packet carries a counter: a replayed or duplicated
+ *    datagram is dropped (8192-packet window), and a HELLO must be newer
+ *    than the last one seen from that key, so recorded handshakes are dead.
  *  - end-to-end BLAKE2b-256 file hash; resume of interrupted transfers.
- *  - tripwire: authentication-failure flood or sustained path-RTT shift
+ *  - tripwire: sustained path-RTT shift (a relay inserted mid-transfer)
  *    -> wipe keys, write canary log, abort without signalling the network.
+ *    Forged packets are only counted and reported: they can never be
+ *    accepted, and aborting on them would hand anyone who knows the
+ *    address a way to kill transfers.
  * ========================================================================= */
-#define DT3_VERSION   4u
+#define DT3_VERSION   5u
 #define DT3_WIRE      1280u /* bytes per datagram  */
 #define DT3_NONCE     24u
 #define DT3_TAG       16u
 #define DT3_PT        (DT3_WIRE - DT3_NONCE - DT3_TAG) /* 1240 plaintext */
-#define DT3_HDR       24u
-#define DT3_BODY      (DT3_PT - DT3_HDR) /* 1216 payload   */
+#define DT3_HDR       32u
+#define DT3_BODY      (DT3_PT - DT3_HDR) /* 1208 payload   */
 #define DT3_WIN       8192u              /* packets in flight   */
 #define DT3_TXQ       (DT3_WIN * 4u)
-#define DT3_HELLO_LEN (4u + 32u + 32u + 32u + 64u)
+#define DT3_REPLAY    8192u /* replay window, packets: as many as can be in flight */
+/* role, version, flags, 0 | eph | nonce | nonce seen | time | signature */
+#define DT3_HELLO_LEN (4u + 32u + 32u + 32u + 8u + 64u)
 #define DT3_IDLE_NS   (45ULL * 1000000000ULL) /* peer silence limit  */
 #define DT3_MAX_RETX  60u
 
@@ -1891,7 +2151,12 @@ typedef struct {
     uint64_t last_rx_ns, last_hello_ns;
     uint32_t noise;     /* undecryptable datagrams seen        */
     uint32_t auth_fail; /* ... from the peer while locked      */
-    bool role_clash, bad_sig, ver_clash;
+    uint32_t replays;   /* authentic but already-seen packets  */
+    /* replay protection: per-direction packet counters (session keys) */
+    uint64_t tx_ctr;
+    uint64_t rx_top; /* 1 + highest counter accepted, 0 = none yet */
+    uint64_t rx_win[DT3_REPLAY / 64u];
+    bool role_clash, bad_sig, ver_clash, stale_hello;
     bool tripped;
     uint32_t loss_ppm; /* test hook: simulated packet loss    */
 } dt3_link_t;
@@ -1918,8 +2183,12 @@ static void dt3_kdf(uint8_t out[32], const uint8_t key[32], const char *label,
 static void dt3_canary(const mpcp_config_t *cfg, const char *what)
 {
     if (!cfg->canary_log[0]) return;
-    FILE *f = fopen(cfg->canary_log, "a");
-    if (!f) return;
+    int fd = open(cfg->canary_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
+    if (!f) {
+        if (fd >= 0) close(fd);
+        return;
+    }
     time_t now = time(NULL);
     struct tm tmv;
     char ts[64];
@@ -2176,6 +2445,7 @@ static ssize_t dt3_tx_raw(dt3_link_t *L, const uint8_t key[32], uint8_t type,
     dt3_put32(pt + 4, aux);
     dt3_put64(pt + 8, seq);
     dt3_put64(pt + 16, mpcp_now_ns());
+    dt3_put64(pt + 24, L->tx_ctr++);
     if (blen) memcpy(pt + DT3_HDR, body, blen);
     memset(pt + DT3_HDR + blen, 0, DT3_PT - DT3_HDR - blen);
     uint8_t wire[DT3_WIRE];
@@ -2215,12 +2485,87 @@ static ssize_t dt3_send(dt3_link_t *L, uint8_t type, uint32_t aux, uint64_t seq,
     return dt3_tx_raw(L, L->sec->sess_tx, type, aux, seq, body, blen);
 }
 
-/* HELLO signatures cover the sender's HELLO fields AND the intended
- * recipient's identity key: a HELLO cannot be replayed to anyone else. */
-static void dt3_hello_sigmsg(uint8_t m[100], const uint8_t *hello68, const uint8_t rcpt_pk[32])
+/* HELLO signatures cover the sender's HELLO fields, its time AND the
+ * intended recipient's identity key: a HELLO cannot be replayed to anyone
+ * else, and not to the same peer once it has seen a newer one. */
+#define DT3_SIGMSG 108u
+static void dt3_hello_sigmsg(uint8_t m[DT3_SIGMSG], const uint8_t *hello, const uint8_t rcpt_pk[32])
 {
-    memcpy(m, hello68, 68);
-    memcpy(m + 68, rcpt_pk, 32);
+    memcpy(m, hello, 68);
+    memcpy(m + 68, hello + 100, 8);
+    memcpy(m + 76, rcpt_pk, 32);
+}
+
+/* Wall-clock time for HELLOs, strictly increasing within this process. */
+static uint64_t dt3_hello_time(void)
+{
+    static uint64_t last;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    pthread_mutex_lock(&mu);
+    if (now <= last) now = last + 1;
+    last = now;
+    pthread_mutex_unlock(&mu);
+    return now;
+}
+
+/* Newest HELLO time accepted per link key and sender role, for as long as
+ * this process runs (a server runs for days).  A HELLO that starts a new
+ * session must be newer: a recorded one, replayed, is refused instead of
+ * tearing down a handshake in progress or holding a server busy. */
+#define DT3_SEEN_MAX 256
+static struct {
+    uint8_t id[16];
+    uint64_t ts;
+} g_dt3_seen[DT3_SEEN_MAX];
+static int g_dt3_nseen;
+static pthread_mutex_t g_dt3_seen_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void dt3_seen_id(const uint8_t k_link[32], uint8_t role, uint8_t id[16])
+{
+    crypto_generichash(id, 16, &role, 1, k_link, 32);
+}
+
+/* Is ts newer than every HELLO accepted under id?  commit: record it. */
+static bool dt3_seen_newer(const uint8_t id[16], uint64_t ts, bool commit)
+{
+    pthread_mutex_lock(&g_dt3_seen_mu);
+    int at = -1, oldest = 0;
+    for (int i = 0; i < g_dt3_nseen; i++) {
+        if (sodium_memcmp(g_dt3_seen[i].id, id, 16) == 0) at = i;
+        if (g_dt3_seen[i].ts < g_dt3_seen[oldest].ts) oldest = i;
+    }
+    bool newer = at < 0 || ts > g_dt3_seen[at].ts;
+    if (commit && newer) {
+        if (at < 0) at = g_dt3_nseen < DT3_SEEN_MAX ? g_dt3_nseen++ : oldest; /* full: forget the stalest */
+        memcpy(g_dt3_seen[at].id, id, 16);
+        g_dt3_seen[at].ts = ts;
+    }
+    pthread_mutex_unlock(&g_dt3_seen_mu);
+    return newer;
+}
+
+/* Sliding-window replay check on an authenticated packet counter: each
+ * counter is accepted once, and none more than DT3_REPLAY behind the
+ * newest.  Only called after the packet decrypted. */
+static bool dt3_replay_ok(dt3_link_t *L, uint64_t c)
+{
+    if (c == UINT64_MAX) return false;
+    if (c >= L->rx_top) {
+        uint64_t gap = c + 1 - L->rx_top; /* counters skipped over: their bits restart */
+        if (gap >= DT3_REPLAY) memset(L->rx_win, 0, sizeof(L->rx_win));
+        else
+            for (uint64_t k = L->rx_top; k <= c; k++) L->rx_win[(k % DT3_REPLAY) / 64u] &= ~(1ULL << (k % 64u));
+        L->rx_top = c + 1;
+    } else if (L->rx_top - c > DT3_REPLAY) {
+        return false; /* older than the window */
+    }
+    uint64_t *w = &L->rx_win[(c % DT3_REPLAY) / 64u], bit = 1ULL << (c % 64u);
+    if (*w & bit) return false;
+    *w |= bit;
+    return true;
 }
 
 /* Point the link at a peer: HELLOs go to every address it resolved to. */
@@ -2243,10 +2588,11 @@ static void dt3_send_hello(dt3_link_t *L)
     memcpy(b + 4, L->eph_pk, 32);
     memcpy(b + 36, L->my_nonce, 32);
     if (L->have_keys) memcpy(b + 68, L->peer_nonce, 32);
+    dt3_put64(b + 100, dt3_hello_time());
     if (L->ed_auth) {
-        uint8_t m[100];
+        uint8_t m[DT3_SIGMSG];
         dt3_hello_sigmsg(m, b, L->ed_peer_pk);
-        crypto_sign_detached(b + 100, NULL, m, sizeof(m), L->sec->ed_sk);
+        crypto_sign_detached(b + 108, NULL, m, sizeof(m), L->sec->ed_sk);
     }
     if (!L->have_keys && L->ndial > 1) {
         /* several addresses (IPv4 and IPv6, ...): try all, the first
@@ -2287,6 +2633,8 @@ static int dt3_derive_session(dt3_link_t *L)
     L->rx_prev_ok = false;
     L->tx_epoch_ns = mpcp_now_ns();
     L->tx_epochs = L->rx_epochs = 0;
+    L->tx_ctr = L->rx_top = 0; /* new keys: counters start over */
+    memset(L->rx_win, 0, sizeof(L->rx_win));
     sodium_memzero(ctx, sizeof(ctx));
     sodium_memzero(master, 32);
     sodium_memzero(s2r, 32);
@@ -2309,19 +2657,24 @@ static bool dt3_on_hello(dt3_link_t *L, const uint8_t *b, size_t blen,
         return false;
     }
     if (L->ed_auth) {
-        uint8_t m[100];
+        uint8_t m[DT3_SIGMSG];
         dt3_hello_sigmsg(m, b, L->my_pk);
         if (!(b[2] & 1u) ||
-            crypto_sign_verify_detached(b + 100, m, sizeof(m), L->ed_peer_pk) != 0) {
+            crypto_sign_verify_detached(b + 108, m, sizeof(m), L->ed_peer_pk) != 0) {
             L->bad_sig = true;
             return false;
         }
     }
     const uint8_t *eph = b + 4, *nonce = b + 36, *seen = b + 68;
+    uint64_t ts = dt3_get64(b + 100);
+    uint8_t id[16];
+    dt3_seen_id(L->sec->k_link, b[0], id);
     bool peer_saw_us = sodium_memcmp(seen, L->my_nonce, 32) == 0;
     if (L->have_keys && sodium_memcmp(nonce, L->peer_nonce, 32) == 0 &&
         sodium_memcmp(eph, L->peer_eph, 32) == 0) {
-        /* same peer session: maybe its NAT mapping moved */
+        /* same peer session: maybe its NAT mapping moved.  Each resend is
+         * newer; a copy played back from elsewhere is not, and moves nothing */
+        if (!dt3_seen_newer(id, ts, true)) return true;
         L->peer = *from;
         L->peer_known = true;
         L->last_rx_ns = mpcp_now_ns();
@@ -2331,12 +2684,17 @@ static bool dt3_on_hello(dt3_link_t *L, const uint8_t *b, size_t blen,
         return true;
     }
     if (L->locked) return false; /* a different session while transferring: ignore */
+    if (!dt3_seen_newer(id, ts, false)) {
+        L->stale_hello = true; /* a recording, or the peer's clock went back */
+        return false;
+    }
     memcpy(L->peer_eph, eph, 32);
     memcpy(L->peer_nonce, nonce, 32);
     if (dt3_derive_session(L) != MPCP_OK) {
         L->have_keys = false;
         return false;
     }
+    (void)dt3_seen_newer(id, ts, true);
     L->have_keys = true;
     L->confirmed = peer_saw_us;
     L->peer = *from;
@@ -2414,6 +2772,9 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
         dt3_try_candidates(L, wire, &from);
         return 0;
     }
+    /* responder: the contact it is half-way through a handshake with went
+     * quiet (a lone replayed HELLO, or it gave up): let another one in */
+    bool stale = (L->ncand > 1 || L->flex_role) && !L->confirmed && mpcp_now_ns() - L->last_rx_ns > 1000000000ULL;
     uint8_t pt[DT3_PT];
     bool sess = false;
     if (L->have_keys) {
@@ -2432,20 +2793,22 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
         }
     }
     if (!sess && !dt3_open(pt, wire, L->sec->boot_rx)) {
-        L->noise++;
-        if (L->locked && L->peer_known && dt3_addr_ip_eq(&from, &L->peer)) {
-            /* Forged/tampered datagrams from the peer's address while the
-             * session runs: active injection.  A few strays are tolerated. */
-            if (++L->auth_fail > 64u && L->cfg->tripwire) {
-                dt3_trip(L, "auth_failure_flood");
-                return MPCP_ERR_TRIPWIRE;
-            }
+        if (stale) {
+            dt3_link_unselect(L);
+            dt3_try_candidates(L, wire, &from);
+            return 0;
         }
+        L->noise++;
+        /* Forged or tampered datagrams from the peer's address while the
+         * session runs: someone is injecting.  Counted and reported after
+         * the session; they are dropped either way. */
+        if (L->locked && L->peer_known && dt3_addr_ip_eq(&from, &L->peer)) L->auth_fail++;
         return 0;
     }
     uint8_t type = pt[0];
     uint16_t blen = dt3_get16(pt + 2);
-    if (blen > DT3_BODY) {
+    if (blen > DT3_BODY || (sess && !dt3_replay_ok(L, dt3_get64(pt + 24)))) {
+        if (blen <= DT3_BODY) L->replays++;
         sodium_memzero(pt, sizeof(pt));
         return 0;
     }
@@ -2489,6 +2852,10 @@ static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
                 fprintf(stderr, "  hint:  the peer chose the same mode - one side must send, the other receive\n");
             else if (L->bad_sig)
                 fprintf(stderr, "  hint:  the peer's identity signature did not verify - pair again\n");
+            else if (L->stale_hello)
+                fprintf(stderr, "  hint:  a handshake older than one already seen from that key was refused:\n"
+                                "         a recording played back, or the peer's clock went back -\n"
+                                "         restart Delta-T on this side if its clock was changed\n");
             else if (L->noise > 0)
                 fprintf(stderr, "  hint:  %u packet(s) arrived but failed authentication - %s mismatch?\n",
                         L->noise, L->ncand ? "contact keys" : "PSK");
@@ -2519,6 +2886,39 @@ typedef struct {
     bool symmetric;
     dt3_addr_t mapped;
 } dt3_stun_t;
+
+/* The mapped address in a STUN Binding success response (RFC 5389) to the
+ * request with this transaction id: the XOR form preferred, the plain one
+ * accepted. */
+static bool dt3_stun_parse(const uint8_t *r, size_t n, const uint8_t txid[12], dt3_addr_t *mapped)
+{
+    if (n < 20 || r[0] != 0x01 || r[1] != 0x01) return false;
+    if (r[4] != 0x21 || r[5] != 0x12 || r[6] != 0xA4 || r[7] != 0x42) return false;
+    if (memcmp(r + 8, txid, 12) != 0) return false;
+    bool got = false;
+    size_t off = 20;
+    while (off + 4 <= n) {
+        uint16_t at = (uint16_t)((r[off] << 8) | r[off + 1]);
+        uint16_t al = (uint16_t)((r[off + 2] << 8) | r[off + 3]);
+        if (off + 4 + al > n) break;
+        if ((at == 0x0020 || at == 0x0001) && al >= 8 && r[off + 5] == 0x01) {
+            uint16_t port = (uint16_t)((r[off + 6] << 8) | r[off + 7]);
+            uint32_t ip;
+            memcpy(&ip, r + off + 8, 4);
+            if (at == 0x0020) {
+                port ^= 0x2112;
+                ip ^= htonl(0x2112A442u);
+            }
+            struct in_addr ia;
+            memcpy(&ia, &ip, 4);
+            dt3_addr_v4(mapped, ia, htons(port));
+            got = true;
+            if (at == 0x0020) break;
+        }
+        off += 4 + (((size_t)al + 3u) & ~(size_t)3u);
+    }
+    return got;
+}
 
 static void dt3_stun_probe(dt3_link_t *L, dt3_stun_t *out)
 {
@@ -2555,33 +2955,8 @@ static void dt3_stun_probe(dt3_link_t *L, dt3_stun_t *out)
         if (poll(&p, 1, 100) <= 0) continue;
         uint8_t r[1500];
         ssize_t n = recvfrom(L->fd, r, sizeof(r), 0, NULL, NULL);
-        if (n < 20 || r[0] != 0x01 || r[1] != 0x01) continue;
-        if (r[4] != 0x21 || r[5] != 0x12 || r[6] != 0xA4 || r[7] != 0x42) continue;
-        int idx = -1;
-        for (int i = 0; i < NS; i++)
-            if (sent[i] && memcmp(r + 8, txid[i], 12) == 0) idx = i;
-        if (idx < 0) continue;
-        size_t off = 20;
-        while (off + 4 <= (size_t)n) {
-            uint16_t at = (uint16_t)((r[off] << 8) | r[off + 1]);
-            uint16_t al = (uint16_t)((r[off + 2] << 8) | r[off + 3]);
-            if (off + 4 + al > (size_t)n) break;
-            if ((at == 0x0020 || at == 0x0001) && al >= 8 && r[off + 5] == 0x01) {
-                uint16_t port = (uint16_t)((r[off + 6] << 8) | r[off + 7]);
-                uint32_t ip;
-                memcpy(&ip, r + off + 8, 4);
-                if (at == 0x0020) {
-                    port ^= 0x2112;
-                    ip ^= htonl(0x2112A442u);
-                }
-                struct in_addr ia;
-                memcpy(&ia, &ip, 4);
-                dt3_addr_v4(&mapped[idx], ia, htons(port));
-                got[idx] = true;
-                if (at == 0x0020) break;
-            }
-            off += 4 + (((size_t)al + 3u) & ~(size_t)3u);
-        }
+        for (int i = 0; n > 0 && i < NS; i++)
+            if (sent[i] && !got[i] && dt3_stun_parse(r, (size_t)n, txid[i], &mapped[i])) got[i] = true;
     }
     for (int i = 0; i < NS; i++) {
         if (!got[i]) continue;
@@ -2613,9 +2988,19 @@ static int dt3_upnp_soap(dt3_upnp_t *u, const char *action, const char *args,
              "<s:Body><u:%s xmlns:u=\"%s\">%s</u:%s></s:Body></s:Envelope>",
              action, u->svc, args, action);
     snprintf(soap_action, sizeof(soap_action), "%s#%s", u->svc, action);
-    if (upnp_soap_post(u->host, u->port, u->ctrl, soap_action, body, resp, cap) <= 0)
+    char req[3072];
+    int rl = snprintf(req, sizeof(req),
+                      "POST %s HTTP/1.0\r\n"
+                      "Host: %s:%u\r\n"
+                      "Content-Type: text/xml; charset=\"utf-8\"\r\n"
+                      "SOAPAction: \"%s\"\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n"
+                      "%s",
+                      u->ctrl, u->host, u->port, soap_action, strlen(body), body);
+    if (rl < 0 || (size_t)rl >= sizeof(req) || upnp_http(u->host, u->port, req, (size_t)rl, resp, cap) <= 0)
         return -1;
-    return (strncmp(resp, "HTTP/1.", 7) == 0 && strncmp(resp + 9, "200", 3) == 0) ? 0 : -1;
+    return upnp_http_ok(resp) ? 0 : -1;
 }
 
 /* Ask the router (UPnP-IGD) to forward UDP `port` to this machine. */
@@ -2639,54 +3024,32 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
         dt3_sock_close(sock);
         return -1;
     }
-    char resp[4096];
-    ssize_t n = -1;
-    struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
-    if (poll(&p, 1, 2500) > 0) n = recv(sock, resp, sizeof(resp) - 1, 0);
-    dt3_sock_close(sock);
-    if (n <= 0) return -1;
-    resp[n] = '\0';
-    char *loc = strcasestr(resp, "\nLOCATION:");
-    if (!loc) return -1;
-    loc += 10;
-    while (*loc == ' ') loc++;
-    char *eol = strpbrk(loc, "\r\n");
-    if (eol) *eol = '\0';
-    char path[512] = "/";
-    u->port = 80;
-    if (sscanf(loc, "http://%127[^:/]:%hu%511s", u->host, &u->port, path) < 2 &&
-        sscanf(loc, "http://%127[^:/]%511s", u->host, path) < 1)
-        return -1;
-    static char xml[32768];
-    if (upnp_http_get(u->host, u->port, path, xml, sizeof(xml)) <= 0) return -1;
-    const char *svc = strstr(xml, "urn:schemas-upnp-org:service:WANIPConnection:");
-    if (!svc) svc = strstr(xml, "urn:schemas-upnp-org:service:WANPPPConnection:");
-    if (!svc) return -1;
-    size_t sl = strcspn(svc, "<\" \r\n");
-    if (sl >= sizeof(u->svc)) return -1;
-    memcpy(u->svc, svc, sl);
-    u->svc[sl] = '\0';
-    const char *c = strstr(svc, "<controlURL>");
-    if (!c) return -1;
-    c += strlen("<controlURL>");
-    size_t cl = strcspn(c, "<");
-    if (cl == 0 || cl >= sizeof(u->ctrl)) return -1;
-    memcpy(u->ctrl, c, cl);
-    u->ctrl[cl] = '\0';
-    if (strncmp(u->ctrl, "http://", 7) == 0) {
-        char h[128], pth[512] = "/";
-        uint16_t pp = 80;
-        if (sscanf(u->ctrl, "http://%127[^:/]:%hu%511s", h, &pp, pth) >= 2) {
-            snprintf(u->host, sizeof(u->host), "%s", h);
-            u->port = pp;
-            snprintf(u->ctrl, sizeof(u->ctrl), "%s", pth);
-        }
-    } else if (u->ctrl[0] != '/') {
-        size_t cl2 = strnlen(u->ctrl, sizeof(u->ctrl) - 2);
-        memmove(u->ctrl + 1, u->ctrl, cl2);
-        u->ctrl[0] = '/';
-        u->ctrl[cl2 + 1] = '\0';
+    /* first answer from a LAN device whose description it serves itself */
+    char resp[4096], path[512];
+    bool found = false;
+    const uint64_t until = mpcp_now_ns() + 2500000000ULL;
+    while (!found) {
+        uint64_t now = mpcp_now_ns();
+        struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
+        if (now >= until || poll(&p, 1, (int)((until - now) / 1000000ULL) + 1) <= 0) break;
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        ssize_t n = recvfrom(sock, resp, sizeof(resp) - 1, 0, (struct sockaddr *)&from, &fl);
+        if (n <= 0 || from.sin_family != AF_INET) continue;
+        resp[n] = '\0';
+        found = dt3_ssdp_location(resp, &from.sin_addr, u->host, &u->port, path, sizeof(path));
     }
+    dt3_sock_close(sock);
+    if (!found) return -1;
+    static char xml[32768];
+    char req[700];
+    int rl = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s:%u\r\nConnection: close\r\n\r\n", path,
+                      u->host, u->port);
+    if (rl < 0 || (size_t)rl >= sizeof(req) || upnp_http(u->host, u->port, req, (size_t)rl, xml, sizeof(xml)) <= 0 ||
+        !upnp_http_ok(xml))
+        return -1;
+    if (!dt3_igd_parse(xml, u->host, u->port, u->svc, sizeof(u->svc), u->ctrl, sizeof(u->ctrl), &u->port))
+        return -1;
     /* our LAN address as seen on the route to the router */
     char lan_ip[INET_ADDRSTRLEN] = { 0 };
     {
@@ -2728,8 +3091,11 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
     }
     u->mapped = true;
     u->ext_port = port;
-    if (dt3_upnp_soap(u, "GetExternalIPAddress", "", soap_resp, sizeof(soap_resp)) == 0)
-        (void)xml_extract(soap_resp, "NewExternalIPAddress", u->ext_ip, sizeof(u->ext_ip));
+    struct in_addr ext;
+    if (dt3_upnp_soap(u, "GetExternalIPAddress", "", soap_resp, sizeof(soap_resp)) == 0 &&
+        (xml_extract(soap_resp, "NewExternalIPAddress", u->ext_ip, sizeof(u->ext_ip)) != 0 ||
+         inet_pton(AF_INET, u->ext_ip, &ext) != 1))
+        u->ext_ip[0] = '\0'; /* shown to the user: only a real address */
     return 0;
 }
 
@@ -3371,6 +3737,25 @@ static uint64_t dt3_tar_num(const uint8_t *f, size_t w)
     return v;
 }
 
+static void dt3_clean_utf8(const uint8_t *in, size_t n, char *out, size_t cap);
+
+/* rel with every component cleaned like a received name, '/' kept. */
+static void dt3_clean_rel(const char *rel, char *out, size_t cap)
+{
+    size_t j = 0;
+    out[0] = '\0';
+    for (const char *p = rel; j + 1 < cap;) {
+        const char *q = strchr(p, '/');
+        size_t l = q ? (size_t)(q - p) : strlen(p);
+        dt3_clean_utf8((const uint8_t *)p, l, out + j, cap - j);
+        j += strlen(out + j);
+        if (!q || j + 2 > cap) break;
+        out[j++] = '/';
+        out[j] = '\0';
+        p = q + 1;
+    }
+}
+
 /* Split rel into components; reject anything that could leave the root. */
 static bool dt3_safe_rel(const char *rel)
 {
@@ -3578,9 +3963,9 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
             have_long = true;
             continue;
         }
-        /* strip the top-level folder */
-        char *rel = strchr(name, '/');
-        rel = rel ? rel + 1 : name + strlen(name);
+        /* strip the top-level folder; names shown and created are clean */
+        char *top = strchr(name, '/'), rel[4097];
+        dt3_clean_rel(top ? top + 1 : name + strlen(name), rel, sizeof(rel));
         bool is_file = (type == '0' || type == '\0' || type == '7');
         bool is_dir = (type == '5');
         bool ok = (is_file || is_dir) && dt3_safe_rel(rel);
@@ -4115,6 +4500,10 @@ static int dt3_meta_exchange(dt3_link_t *L, const uint8_t *meta, size_t mlen, ui
         int r = dt3_rx(L, 50000000ULL, &pk);
         if (r < 0) return r;
         if (r == 1 && pk.type == DT3_T_META_ACK && pk.blen >= 9) {
+            if (pk.body[8] == 2) {
+                fprintf(stderr, "  error: the receiver has no room for it (it always keeps some disk space free)\n");
+                return MPCP_ERR_NOSPACE;
+            }
             if (pk.body[8] != 1) {
                 fprintf(stderr, "  error: receiver rejected the file\n");
                 return MPCP_ERR_IO;
@@ -4434,7 +4823,7 @@ typedef struct {
     ZSTD_DCtx *dctx;
     uint8_t *obuf;
     size_t ocap;
-    uint64_t written;
+    uint64_t written, limit;
     bool frame_done;
     crypto_generichash_state hs;
 } dt3_sink_t;
@@ -4442,6 +4831,7 @@ typedef struct {
 static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
 {
     if (!k->compressed) {
+        if (len > k->limit - k->written) return MPCP_ERR_PROTO;
         if (dt3_write_all(k->fd, data, len) != MPCP_OK) return MPCP_ERR_IO;
         crypto_generichash_update(&k->hs, data, len);
         k->written += len;
@@ -4451,7 +4841,7 @@ static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
     while (in.pos < in.size) {
         ZSTD_outBuffer ob = { k->obuf, k->ocap, 0 };
         size_t r = ZSTD_decompressStream(k->dctx, &ob, &in);
-        if (ZSTD_isError(r)) return MPCP_ERR_PROTO;
+        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return MPCP_ERR_PROTO;
         if (ob.pos) {
             if (dt3_write_all(k->fd, k->obuf, ob.pos) != MPCP_OK) return MPCP_ERR_IO;
             crypto_generichash_update(&k->hs, k->obuf, ob.pos);
@@ -4464,7 +4854,7 @@ static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
         ZSTD_outBuffer ob = { k->obuf, k->ocap, 0 };
         ZSTD_inBuffer none = { NULL, 0, 0 };
         size_t r = ZSTD_decompressStream(k->dctx, &ob, &none);
-        if (ZSTD_isError(r)) return MPCP_ERR_PROTO;
+        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return MPCP_ERR_PROTO;
         if (ob.pos == 0) break;
         if (dt3_write_all(k->fd, k->obuf, ob.pos) != MPCP_OK) return MPCP_ERR_IO;
         crypto_generichash_update(&k->hs, k->obuf, ob.pos);
@@ -4477,15 +4867,74 @@ static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
     return MPCP_OK;
 }
 
-static void dt3_sanitize_name(const uint8_t *in, size_t n, char *out, size_t cap)
+/* One code point of strict UTF-8 (no overlong forms, surrogates or values
+ * past U+10FFFF).  Returns its length in bytes, 0 for an invalid byte. */
+static size_t dt3_utf8_next(const uint8_t *p, size_t n, uint32_t *cp)
+{
+    if (n == 0) return 0;
+    uint8_t c = p[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    size_t len;
+    uint32_t v, min;
+    if ((c & 0xE0u) == 0xC0u) len = 2, v = c & 0x1Fu, min = 0x80;
+    else if ((c & 0xF0u) == 0xE0u) len = 3, v = c & 0x0Fu, min = 0x800;
+    else if ((c & 0xF8u) == 0xF0u) len = 4, v = c & 0x07u, min = 0x10000;
+    else return 0;
+    if (n < len) return 0;
+    for (size_t i = 1; i < len; i++) {
+        if ((p[i] & 0xC0u) != 0x80u) return 0;
+        v = (v << 6) | (p[i] & 0x3Fu);
+    }
+    if (v < min || v > 0x10FFFFu || (v >= 0xD800u && v <= 0xDFFFu)) return 0;
+    *cp = v;
+    return len;
+}
+
+/* Characters that drive terminals (C0 and C1 controls: \u009b is an
+ * escape sequence on most terminals), or are invisible, or reorder text:
+ * "invoice\u202Etxt.exe" shows as "invoiceexe.txt". */
+static bool dt3_cp_unsafe(uint32_t c)
+{
+    return c < 0x20u || (c >= 0x7Fu && c <= 0x9Fu) || c == 0x061Cu || c == 0x115Fu || c == 0x1160u ||
+           c == 0x180Eu || c == 0x200Bu || c == 0x200Eu || c == 0x200Fu || (c >= 0x2028u && c <= 0x202Eu) ||
+           (c >= 0x2060u && c <= 0x206Fu) || c == 0x3164u || c == 0xFEFFu || c == 0xFFA0u ||
+           (c >= 0xFFF9u && c <= 0xFFFBu) || c == 0xFFFEu || c == 0xFFFFu || (c >= 0xE0000u && c <= 0xE007Fu);
+}
+
+/* in[0..n) as valid UTF-8 without unsafe characters or path separators
+ * (each replaced by '_'), cut at a character boundary to fit cap. */
+static void dt3_clean_utf8(const uint8_t *in, size_t n, char *out, size_t cap)
 {
     size_t j = 0;
-    for (size_t i = 0; i < n && j + 1 < cap; i++) {
-        unsigned char c = in[i];
-        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) c = '_';
-        out[j++] = (char)c;
+    for (size_t i = 0; i < n;) {
+        uint32_t cp = 0;
+        size_t l = dt3_utf8_next(in + i, n - i, &cp);
+        bool bad = l == 0 || dt3_cp_unsafe(cp) || cp == '/' || cp == '\\';
+        size_t w = bad ? 1 : l;
+        if (j + w + 1 > cap) break;
+        if (bad) out[j++] = '_';
+        else memcpy(out + j, in + i, l), j += l;
+        i += l ? l : 1;
     }
     out[j] = '\0';
+}
+
+/* Length of s cut to at most max bytes without splitting a character. */
+static size_t dt3_utf8_cut(const char *s, size_t max)
+{
+    size_t l = strlen(s);
+    if (l <= max) return l;
+    while (max > 0 && ((uint8_t)s[max] & 0xC0u) == 0x80u) max--;
+    return max;
+}
+
+/* A name announced by the peer, made safe to create and to show. */
+static void dt3_sanitize_name(const uint8_t *in, size_t n, char *out, size_t cap)
+{
+    dt3_clean_utf8(in, n, out, cap);
     while (out[0] == '.') memmove(out, out + 1, strlen(out));
 #ifdef _WIN32
     for (char *c = out; *c; c++)
@@ -4497,6 +4946,64 @@ static void dt3_sanitize_name(const uint8_t *in, size_t n, char *out, size_t cap
     }
 #endif
     if (out[0] == '\0') snprintf(out, cap, "received.bin");
+}
+
+/* A META from the peer: what it is about to send. */
+typedef struct {
+    uint64_t size;
+    uint8_t flags;
+    uint8_t fp[32];
+    char name[256]; /* clean (dt3_sanitize_name); folders end in .tar */
+} dt3_meta_t;
+
+static int dt3_meta_parse(const uint8_t *b, size_t blen, dt3_meta_t *m)
+{
+    memset(m, 0, sizeof(*m));
+    if (blen < 50 || blen > DT3_BODY) return MPCP_ERR_PROTO;
+    m->size = dt3_get64(b);
+    m->flags = b[8];
+    if (m->size > (uint64_t)INT64_MAX) return MPCP_ERR_PROTO; /* not a file size */
+    memcpy(m->fp, b + 16, 32);
+    size_t nl = dt3_get16(b + 48);
+    if (nl > blen - 50) nl = blen - 50;
+    dt3_sanitize_name(b + 50, nl, m->name, sizeof(m->name));
+    if (m->flags & DT3_META_TAR) { /* folder archives always end in .tar */
+        size_t l = strlen(m->name);
+        if (l < 4 || strcmp(m->name + l - 4, ".tar") != 0) {
+            l = dt3_utf8_cut(m->name, sizeof(m->name) - 5);
+            memcpy(m->name + l, ".tar", 5);
+        }
+    }
+    return MPCP_OK;
+}
+
+/* Free bytes an ordinary user may write on the disk holding dir, and its
+ * size.  false: unknown. */
+static bool dt3_disk_space(const char *dir, uint64_t *avail, uint64_t *total)
+{
+#ifdef _WIN32
+    ULARGE_INTEGER a, t, f;
+    if (!GetDiskFreeSpaceExA(dir, &a, &t, &f)) return false;
+    *avail = a.QuadPart;
+    *total = t.QuadPart;
+#else
+    struct statvfs v;
+    if (statvfs(dir, &v) != 0) return false;
+    *avail = (uint64_t)v.f_bavail * v.f_frsize;
+    *total = (uint64_t)v.f_blocks * v.f_frsize;
+#endif
+    return true;
+}
+
+/* Room for need more bytes in dir while keeping min(1 GiB, 5 %) of the
+ * disk free: whatever a peer sends, it never fills the disk. */
+static bool dt3_room_for(const char *dir, uint64_t need, uint64_t *avail, uint64_t *reserve)
+{
+    uint64_t total = 0;
+    *avail = *reserve = 0;
+    if (!dt3_disk_space(dir, avail, &total)) return true; /* cannot tell: let the writes fail if they must */
+    *reserve = total / 20u < (1ULL << 30) ? total / 20u : (1ULL << 30);
+    return *avail >= *reserve && *avail - *reserve >= need;
 }
 
 typedef struct {
@@ -4577,8 +5084,14 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         if (r == 1 && pk.type == DT3_T_META && pk.blen >= 50) have_meta = true;
         if (r == 1 && pk.type == DT3_T_ABORT) return MPCP_ERR_IO;
     }
-    uint64_t fsize = dt3_get64(pk.body);
-    uint8_t flags = pk.body[8];
+    dt3_meta_t M;
+    if (dt3_meta_parse(pk.body, pk.blen, &M) != MPCP_OK) {
+        uint8_t nack[9] = { 0 };
+        for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
+        return MPCP_ERR_PROTO;
+    }
+    uint64_t fsize = M.size;
+    uint8_t flags = M.flags;
     bool compressed = (flags & DT3_META_ZSTD) != 0;
     bool is_tar = (flags & DT3_META_TAR) != 0;
     if (flags & DT3_META_NOTHING) {
@@ -4589,17 +5102,8 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         printf("  The peer has no files queued for you.\n");
         return MPCP_OK;
     }
-    uint8_t fp[32];
-    memcpy(fp, pk.body + 16, 32);
-    uint16_t nl = dt3_get16(pk.body + 48);
-    if (nl > pk.blen - 50) nl = (uint16_t)(pk.blen - 50);
-    char name[256];
-    dt3_sanitize_name(pk.body + 50, nl, name, sizeof(name));
-    if (is_tar) { /* folder archives always end in .tar */
-        size_t l = strlen(name);
-        if (l < 4 || strcmp(name + l - 4, ".tar") != 0)
-            snprintf(name + (l > 250 ? 250 : l), sizeof(name) - (l > 250 ? 250 : l), ".tar");
-    }
+    const uint8_t *fp = M.fp;
+    const char *name = M.name;
     snprintf(info->name, sizeof(info->name), "%s", name);
     info->size = fsize;
     info->tar = is_tar;
@@ -4631,6 +5135,23 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     }
     printf("  Incoming: %s (%.1f MB)%s\n", name, (double)fsize / 1048576.0,
            offset ? " - resuming partial file" : "");
+    {
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s", path);
+        char *sl = strrchr(dir, '/');
+        if (sl) *sl = '\0';
+        else snprintf(dir, sizeof(dir), ".");
+        /* a folder is unpacked next to its archive: room for both */
+        uint64_t need = fsize - offset + (is_tar && !o->quarantine ? fsize : 0), avail, reserve;
+        if (!dt3_room_for(dir, need, &avail, &reserve)) {
+            fprintf(stderr, "  Refused: it needs %.1f MB here, %.1f MB are free and %.1f MB always stay free.\n",
+                    (double)need / 1048576.0, (double)avail / 1048576.0, (double)reserve / 1048576.0);
+            uint8_t nack[9] = { 0 };
+            nack[8] = 2; /* no room */
+            for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
+            return MPCP_ERR_NOSPACE;
+        }
+    }
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, o->quarantine ? 0600 : 0644);
     if (fd < 0) {
         fprintf(stderr, "  error [file]: %s: %s\n", path, strerror(errno));
@@ -4651,11 +5172,14 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         return MPCP_ERR_IO;
     }
     K.written = offset;
+    K.limit = fsize; /* never more than announced: no decompression bomb, no disk fill */
     {
-        FILE *mf = fopen(marker, "w");
-        if (mf) {
-            fprintf(mf, "DTRESUME3 %s %" PRIu64 "\n", fphex, fsize);
-            fclose(mf);
+        int mfd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (mfd >= 0) {
+            char line[200];
+            int ml = snprintf(line, sizeof(line), "DTRESUME3 %s %" PRIu64 "\n", fphex, fsize);
+            if (ml > 0) (void)dt3_write_all(mfd, (const uint8_t *)line, (size_t)ml);
+            close(mfd);
         }
     }
     if (compressed) {
@@ -4746,7 +5270,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     cum++;
                 }
                 if (rc == MPCP_ERR_PROTO)
-                    fprintf(stderr, "\n  error: decompression failed (stream corrupt)\n");
+                    fprintf(stderr, "\n  error: invalid data stream (corrupt, or more than the sender announced)\n");
                 break;
             }
             case DT3_T_FIN:
@@ -4946,7 +5470,7 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
         *sl = '\0';
         (void)mkdir_p(dir);
     }
-    int fd = open(cfg->log_file, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    int fd = open(cfg->log_file, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     (void)flock(fd, LOCK_EX);
     /* previous chain value = last line's */
@@ -5006,6 +5530,22 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
     (void)fsync(fd);
     (void)flock(fd, LOCK_UN);
     close(fd);
+}
+
+/* Someone sent forged or replayed packets during the session: they were
+ * all dropped, but the user should know, and the log keeps a record.  A
+ * few are ordinary: late packets of the previous session reaching a port
+ * that was just reopened, or a datagram the network duplicated. */
+#define DT3_TAMPER_MIN 32u
+static void dt3_report_tamper(const mpcp_config_t *cfg, const dt3_link_t *L, const char *who,
+                              const uint8_t *peer_pk)
+{
+    if (L->auth_fail + L->replays < DT3_TAMPER_MIN) return;
+    char note[160];
+    snprintf(note, sizeof(note), "dropped %u forged and %u replayed packet(s) - someone on the path is meddling",
+             L->auth_fail, L->replays);
+    printf("  warning: %s. Nothing of theirs was accepted.\n", note);
+    dt3_log(cfg, "TAMPER", who, L->peer_known ? &L->peer : NULL, peer_pk, NULL, MPCP_ERR_PROTO, note);
 }
 
 /* Returns lines checked; *bad = first broken line number (0 = intact). */
@@ -5245,6 +5785,22 @@ static void dt3_rm_rf(const char *path)
 }
 
 /* Two identities + a shared pair secret, as pairing would leave them. */
+/* A config asking for a 0-bit minimum still gets the 60-bit floor. */
+static bool ut_weak_psk_refused(void)
+{
+    mpcp_config_t c;
+    mpcp_config_defaults(&c);
+    c.psk_min_entropy = 0;
+    snprintf(c.psk, sizeof(c.psk), "alpha-bravo-charlie-delta");
+    c.psk_len = strlen(c.psk);
+    int saved = dup(STDERR_FILENO), nul = open("/dev/null", O_WRONLY);
+    if (nul >= 0) dup2(nul, STDERR_FILENO);
+    int rc = mpcp_config_check_psk(&c);
+    if (saved >= 0) dup2(saved, STDERR_FILENO), close(saved);
+    if (nul >= 0) close(nul);
+    return rc == MPCP_ERR_ENTROPY;
+}
+
 static int dt3_test_pair(const char *root, char *kd_a, char *kd_b, size_t cap,
                          mpcp_contact_t *a_sees_b, mpcp_contact_t *b_sees_a)
 {
@@ -5494,6 +6050,9 @@ static void ut_psk(void)
     char g[256];
     UT("PSK: generator works", mpcp_generate_psk(g, sizeof(g)) == MPCP_OK);
     UT("PSK: generated = exactly 64 bits", fabs(mpcp_psk_entropy(g, strlen(g)) - 64.0) < 0.01);
+    UT("PSK: repeated words count once; the 60-bit floor cannot be lowered",
+       mpcp_psk_entropy("acid-acid-acid-acid-acid-acid-acid-acid", 39) < 13.0 &&
+           mpcp_psk_entropy("zz-yy-zz-yy-zz-yy-zz-yy-zz-yy-zz-yy", 35) < 26.0 && ut_weak_psk_refused());
     snprintf(c.psk, sizeof(c.psk), "%s", g);
     c.psk_len = strlen(c.psk);
     UT("PSK: generated PSK accepted", mpcp_config_check_psk(&c) == MPCP_OK);
@@ -5578,6 +6137,81 @@ static void ut_helpers(void)
     UT("name: no path traversal", strchr(n, '/') == NULL && n[0] != '.');
     dt3_sanitize_name((const uint8_t *)"..", 2, n, sizeof(n));
     UT("name: '..' becomes safe default", strcmp(n, "received.bin") == 0);
+    char m[64];
+    dt3_sanitize_name((const uint8_t *)"invoice\xE2\x80\xAEtxt.exe", 17, m, sizeof(m));
+    UT("name: right-to-left override (spoofed extension) replaced", !strcmp(m, "invoice_txt.exe"));
+    dt3_sanitize_name((const uint8_t *)"a\xC2\x9B" "31mb\x1B[0m\x07", 12, m, sizeof(m));
+    UT("name: C0 and C1 controls (terminal escapes) replaced", !strcmp(m, "a_31mb_[0m_"));
+    dt3_sanitize_name((const uint8_t *)"x\xC0\xAFy\xED\xA0\x80z\xFF", 9, m, sizeof(m));
+    UT("name: overlong, surrogate and stray bytes replaced: always valid UTF-8", !strcmp(m, "x__y___z_"));
+    dt3_sanitize_name((const uint8_t *)"\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85.txt", 12, m, sizeof(m));
+    UT("name: ordinary non-Latin text kept", !strcmp(m, "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85.txt"));
+    char sm[8];
+    dt3_sanitize_name((const uint8_t *)"ab\xE2\x82\xAC" "cd", 7, sm, 5);
+    UT("name: cut at a character boundary", !strcmp(sm, "ab"));
+    {
+        struct in_addr lan, wan;
+        inet_pton(AF_INET, "192.168.1.1", &lan);
+        inet_pton(AF_INET, "203.0.113.9", &wan);
+        char h[INET_ADDRSTRLEN], pa[512], sv[128], ct[512];
+        uint16_t po = 0, cp = 0;
+        bool good = dt3_ssdp_location("HTTP/1.1 200 OK\r\nlocation:  http://192.168.1.1:5000/rootDesc.xml\r\n\r\n",
+                                      &lan, h, &po, pa, sizeof(pa)) &&
+                    !strcmp(h, "192.168.1.1") && po == 5000 && !strcmp(pa, "/rootDesc.xml");
+        bool elsewhere = dt3_ssdp_location("LOCATION: http://10.0.0.5:80/x.xml\r\n", &lan, h, &po, pa, sizeof(pa)) ||
+                         dt3_ssdp_location("LOCATION: http://evil.example/x.xml\r\n", &lan, h, &po, pa, sizeof(pa)) ||
+                         dt3_ssdp_location("LOCATION: http://203.0.113.9/x\r\n", &wan, h, &po, pa, sizeof(pa)) ||
+                         dt3_ssdp_location("LOCATION: http://192.168.1.1:99999/x\r\n", &lan, h, &po, pa, sizeof(pa)) ||
+                         dt3_ssdp_location("LOCATION: http://192.168.1.1/a\x01b\r\n", &lan, h, &po, pa, sizeof(pa));
+        UT("upnp: description only from the LAN device that answered", good && !elsewhere);
+        const char *d1 = "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+                         "<controlURL>ctl/IPConn</controlURL>";
+        const char *d2 = "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+                         "<controlURL>http://192.168.1.66:80/ctl</controlURL>";
+        const char *d3 = "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+                         "<controlURL>/ctl\r\nX-Injected: 1</controlURL>";
+        const char *d4 = "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1\"><x/></serviceType>"
+                         "<controlURL> http://192.168.1.1:5555/c </controlURL>";
+        bool p1 = dt3_igd_parse(d1, "192.168.1.1", 5000, sv, sizeof(sv), ct, sizeof(ct), &cp) && !strcmp(ct, "/ctl/IPConn") &&
+                  cp == 5000 && !strcmp(sv, "urn:schemas-upnp-org:service:WANIPConnection:1");
+        bool p4 = dt3_igd_parse(d4, "192.168.1.1", 5000, sv, sizeof(sv), ct, sizeof(ct), &cp) && !strcmp(ct, "/c") &&
+                  cp == 5555 && !strchr(sv, '"');
+        UT("upnp: control URL stays on that device, no header injection",
+           p1 && p4 && !dt3_igd_parse(d2, "192.168.1.1", 5000, sv, sizeof(sv), ct, sizeof(ct), &cp) &&
+               !dt3_igd_parse(d3, "192.168.1.1", 5000, sv, sizeof(sv), ct, sizeof(ct), &cp));
+        uint8_t st[32] = { 0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xA4, 0x42 }, tx[12];
+        randombytes_buf(tx, sizeof(tx));
+        memcpy(st + 8, tx, 12);
+        const uint8_t xa[12] = { 0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0x11 ^ 0x21, 0x22 ^ 0x12,
+                                 203 ^ 0x21, 0 ^ 0x12, 113 ^ 0xA4, 7 ^ 0x42 };
+        memcpy(st + 20, xa, sizeof(xa));
+        dt3_addr_t ma;
+        char ms[64] = "";
+        bool sp = dt3_stun_parse(st, sizeof(st), tx, &ma);
+        if (sp) dt3_addr_str(&ma, true, ms, sizeof(ms));
+        tx[0] ^= 1;
+        UT("stun: mapped address decoded; an answer to another request ignored",
+           sp && !strcmp(ms, "203.0.113.7:4386") && !dt3_stun_parse(st, sizeof(st), tx, &ma) &&
+               !dt3_stun_parse(st, 19, tx, &ma));
+        UT("upnp: short or odd status lines are not success",
+           upnp_http_ok("HTTP/1.1 200 OK\r\n") && !upnp_http_ok("HTTP/1.1") && !upnp_http_ok("HTTP/1.1 500 200"));
+    }
+    uint8_t mb[DT3_BODY];
+    memset(mb, 0, sizeof(mb));
+    dt3_put64(mb, 10);
+    mb[8] = DT3_META_TAR;
+    dt3_put16(mb + 48, 3000); /* longer than the packet */
+    memset(mb + 50, 'q', sizeof(mb) - 50);
+    dt3_meta_t M;
+    bool mp = dt3_meta_parse(mb, sizeof(mb), &M) == MPCP_OK && strlen(M.name) < sizeof(M.name) &&
+              !strcmp(M.name + strlen(M.name) - 4, ".tar");
+    dt3_put64(mb, UINT64_MAX);
+    UT("meta: oversized name clamped, folder ends in .tar; impossible size refused",
+       mp && dt3_meta_parse(mb, sizeof(mb), &M) == MPCP_ERR_PROTO && dt3_meta_parse(mb, 49, &M) == MPCP_ERR_PROTO);
+    uint64_t av = 0, rs = 0;
+    bool room_small = dt3_room_for(".", 1, &av, &rs), room_huge = dt3_room_for(".", UINT64_MAX / 2, &av, &rs);
+    UT("disk: room check keeps a reserve free and refuses what cannot fit",
+       room_small && !room_huge && rs > 0 && rs <= (1ULL << 30));
     uint8_t b[8];
     dt3_put64(b, 0x0123456789ABCDEFULL);
     UT("le64 round-trip", dt3_get64(b) == 0x0123456789ABCDEFULL);
@@ -5619,6 +6253,7 @@ static void ut_stream(bool compress)
     dt3_sink_t K;
     memset(&K, 0, sizeof(K));
     K.fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    K.limit = IN.size;
     K.compressed = compress;
     if (compress) {
         K.dctx = ZSTD_createDCtx();
@@ -5644,6 +6279,31 @@ static void ut_stream(bool compress)
     UT(compress ? "stream: zstd source->sink exact, hashes match, compressed"
                 : "stream: raw source->sink exact, hashes match",
        ok);
+    if (compress) { /* 64 MB of zeros in a few KB: refused past the announced 1 MB */
+        size_t big = 64u << 20, cb = ZSTD_compressBound(big);
+        uint8_t *z = calloc(1, big), *c = malloc(cb);
+        size_t cl = z && c ? ZSTD_compress(c, cb, z, big, 3) : 0;
+        dt3_sink_t B;
+        memset(&B, 0, sizeof(B));
+        B.fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        B.compressed = true;
+        B.limit = 1u << 20;
+        B.dctx = ZSTD_createDCtx();
+        B.ocap = ZSTD_DStreamOutSize();
+        B.obuf = malloc(B.ocap);
+        crypto_generichash_init(&B.hs, NULL, 0, 32);
+        int br = MPCP_OK;
+        for (size_t o = 0; o < cl && br == MPCP_OK && !ZSTD_isError(cl); o += DT3_BODY)
+            br = dt3_sink_push(&B, c + o, cl - o < DT3_BODY ? cl - o : DT3_BODY);
+        struct stat bs;
+        UT("stream: decompression bomb stopped at the announced size",
+           cl > 0 && cl < 65536 && br == MPCP_ERR_PROTO && fstat(B.fd, &bs) == 0 && (uint64_t)bs.st_size <= B.limit);
+        close(B.fd);
+        free(B.obuf);
+        ZSTD_freeDCtx(B.dctx);
+        free(z);
+        free(c);
+    }
     free(S.ibuf);
     free(S.obuf);
     free(K.obuf);
@@ -5718,6 +6378,7 @@ static void ut_tar(void)
         { "top/../../escaped", '0' },
         { "top/lnk", '2' },
         { "top/ok.txt", '0' },
+        { "top/a\x1b[2Jb\xe2\x80\xaetxt.exe", '0' },
     };
 
     for (size_t i = 0; i < sizeof(ent) / sizeof(ent[0]); i++) {
@@ -5731,12 +6392,14 @@ static void ut_tar(void)
     close(fd);
     n = dt3_tar_extract(evil, eout, &refused);
     struct stat st;
-    char okp[800], etcp[800];
+    char okp[800], etcp[800], spoofp[800];
     snprintf(okp, sizeof(okp), "%s/ok.txt", eout);
     snprintf(etcp, sizeof(etcp), "%s/etc/passwd", eout);
+    snprintf(spoofp, sizeof(spoofp), "%s/a_[2Jb_txt.exe", eout);
     UT("tar: '..', absolute paths, links refused; nothing escapes; safe entry kept",
-       lstat(escaped, &st) != 0 && refused == 4 && lstat(okp, &st) == 0 && n == 1 &&
+       lstat(escaped, &st) != 0 && refused == 4 && lstat(okp, &st) == 0 && n == 2 &&
            lstat(etcp, &st) != 0);
+    UT("tar: entry names cleaned of escapes and direction overrides", lstat(spoofp, &st) == 0);
     dt3_rm_rf(dir);
 }
 
@@ -5894,6 +6557,32 @@ static void ut_link(void)
     r = dt3_rx(&S, 500000000ULL, &pk);
     UT("wire: own packet reflected back -> rejected (direction keys)", r == 0 && S.noise == noise0 + 1);
 
+    /* replay protection: capture genuine packets, play them back */
+    uint8_t c1[DT3_WIRE], c2w[DT3_WIRE];
+    S.peer.sin6_port = htons(ut_port(spy));
+    dt3_send(&S, DT3_T_DATA, 0, 77, marker, sizeof(marker));
+    bool cap1 = ut_raw_recv(spy, c1, sizeof(c1), 500) == (ssize_t)DT3_WIRE;
+    dt3_send(&S, DT3_T_DATA, 0, 78, marker, sizeof(marker));
+    bool cap2 = ut_raw_recv(spy, c2w, sizeof(c2w), 500) == (ssize_t)DT3_WIRE;
+    S.peer = keep;
+    sendto(spy, c2w, sizeof(c2w), 0, (struct sockaddr *)&to_r, sizeof(to_r));
+    int a2 = dt3_rx(&R, 500000000ULL, &pk) == 1 && pk.seq == 78;
+    sendto(spy, c1, sizeof(c1), 0, (struct sockaddr *)&to_r, sizeof(to_r));
+    int a1 = dt3_rx(&R, 500000000ULL, &pk) == 1 && pk.seq == 77;
+    UT("replay: packets out of order are each accepted once", cap1 && cap2 && a1 && a2);
+    uint32_t rp0 = R.replays;
+    sendto(spy, c1, sizeof(c1), 0, (struct sockaddr *)&to_r, sizeof(to_r));
+    int b1 = dt3_rx(&R, 500000000ULL, &pk);
+    sendto(spy, c2w, sizeof(c2w), 0, (struct sockaddr *)&to_r, sizeof(to_r));
+    int b2 = dt3_rx(&R, 500000000ULL, &pk);
+    UT("replay: a captured packet played back is dropped", b1 == 0 && b2 == 0 && R.replays == rp0 + 2);
+    R.peer = keep;
+    R.peer.sin6_port = htons(S.local_port);
+    uint64_t top = R.rx_top;
+    UT("replay: counters too far behind the window are refused, the window slides",
+       !dt3_replay_ok(&R, top > DT3_REPLAY ? top - DT3_REPLAY - 1 : UINT64_MAX) && dt3_replay_ok(&R, top + 9000) &&
+           !dt3_replay_ok(&R, top + 9000) && !dt3_replay_ok(&R, top) && dt3_replay_ok(&R, top + 9000 - 100));
+
     R.locked = true;
     dt3_lo_addr(&R.peer, S.local_port, false);
     dt3_addr_t r_addr;
@@ -5906,9 +6595,12 @@ static void ut_link(void)
         tr = dt3_rx(&R, 500000000ULL, &pk);
         if (tr > 0) tr = 0;
     }
-    uint8_t zero[32] = { 0 };
-    UT("tripwire: forged-packet flood aborts session", tr == MPCP_ERR_TRIPWIRE && R.tripped);
-    UT("tripwire: session keys wiped", memcmp(R.sec->sess_rx, zero, 32) == 0 && !R.have_keys);
+    UT("forged-packet flood: every one dropped and counted, the session goes on (no outsider kill switch)",
+       tr == 0 && !R.tripped && R.have_keys && R.auth_fail == 80);
+    S.tx_ctr = R.rx_top + 100; /* the counter skipped by the replay test above */
+    dt3_send(&S, DT3_T_DATA, 0, 44, marker, sizeof(marker));
+    r = dt3_rx(&R, 500000000ULL, &pk);
+    UT("forged-packet flood: genuine packets still get through", r == 1 && pk.seq == 44);
     dt3_sock_close(spy);
     dt3_link_close(&S);
     dt3_link_close(&R);
@@ -5947,6 +6639,56 @@ static void ut_link(void)
     dt3_sock_close(dead);
     dt3_link_close(&D);
     dt3_link_close(&E);
+
+    /* A HELLO recorded earlier and played back to a receiver that has since
+     * seen a newer one from that key: refused, keys untouched. */
+    dt3_link_t F, G, H;
+    dt3_link_open(&F, &c2, true, 0);
+    int rec = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rec, (struct sockaddr *)&sb, sizeof(sb));
+    dt3_lo_addr(&F.peer, ut_port(rec), false);
+    F.peer_known = true;
+    dt3_send_hello(&F);
+    uint8_t old_hello[DT3_WIRE];
+    bool got_old = ut_raw_recv(rec, old_hello, sizeof(old_hello), 500) == (ssize_t)DT3_WIRE;
+    dt3_link_close(&F);
+    dt3_link_open(&G, &c2, true, 0);
+    dt3_link_open(&H, &c2, false, 0);
+    dt3_lo_addr(&G.peer, H.local_port, false);
+    G.peer_known = true;
+    dt3_send_hello(&G);
+    (void)dt3_rx(&H, 500000000ULL, &pk);
+    (void)dt3_rx(&G, 500000000ULL, &pk);
+    uint8_t keys0[32];
+    memcpy(keys0, H.sec->sess_rx, 32);
+    struct sockaddr_in to_h = sb;
+    to_h.sin_port = htons(H.local_port);
+    sendto(rec, old_hello, sizeof(old_hello), 0, (struct sockaddr *)&to_h, sizeof(to_h));
+    for (int i = 0; i < 3 && !H.stale_hello; i++) (void)dt3_rx(&H, 200000000ULL, &pk); /* G's echo HELLO first */
+    UT("replay: an old HELLO cannot restart a newer handshake",
+       got_old && G.confirmed && H.stale_hello && memcmp(keys0, H.sec->sess_rx, 32) == 0);
+    /* a HELLO of the running session, played back from elsewhere after a
+     * newer one arrived, does not redirect the session */
+    dt3_addr_t g_addr = G.peer;
+    dt3_lo_addr(&G.peer, ut_port(rec), false);
+    dt3_send_hello(&G);
+    uint8_t cur[DT3_WIRE];
+    bool got_cur = ut_raw_recv(rec, cur, sizeof(cur), 500) == (ssize_t)DT3_WIRE;
+    G.peer = g_addr;
+    sendto(rec, cur, sizeof(cur), 0, (struct sockaddr *)&to_h, sizeof(to_h));
+    (void)dt3_rx(&H, 500000000ULL, &pk); /* first sight: a NAT rebinding, followed */
+    bool moved = ntohs(H.peer.sin6_port) == ut_port(rec);
+    dt3_send_hello(&G);
+    (void)dt3_rx(&H, 500000000ULL, &pk); /* newer, from G itself: back */
+    (void)dt3_rx(&G, 100000000ULL, &pk);
+    bool back = ntohs(H.peer.sin6_port) == G.local_port;
+    sendto(rec, cur, sizeof(cur), 0, (struct sockaddr *)&to_h, sizeof(to_h));
+    (void)dt3_rx(&H, 500000000ULL, &pk);
+    UT("replay: a played-back HELLO of the running session moves nothing",
+       got_cur && moved && back && ntohs(H.peer.sin6_port) == G.local_port);
+    dt3_sock_close(rec);
+    dt3_link_close(&G);
+    dt3_link_close(&H);
 }
 
 /* Contact sessions: the server picks the right contact by key, enforces
@@ -6017,9 +6759,193 @@ static void ut_contacts(void)
         dt3_link_close(&C);
         dt3_link_close(&Sv);
     }
+
+    /* A server held by a contact's lone replayed HELLO lets another
+     * contact in after a second, not after the 15 s half-open timeout. */
+    char kdc[800];
+    snprintf(kdc, sizeof(kdc), "%s/keys_c", dir);
+    uint8_t pc[32];
+    if (mpcp_ed25519_keygen(kdc) == MPCP_OK && mpcp_ed25519_load_pk(kdc, pc) == MPCP_OK) {
+        mpcp_contact_t carol_sees_bob = ab, srv_carol = ba;
+        snprintf(srv_carol.alias, ALIAS_LEN, "carol");
+        memcpy(srv_carol.pk, pc, 32);
+        randombytes_buf(srv_carol.secret, 32);
+        memcpy(carol_sees_bob.secret, srv_carol.secret, 32);
+        mpcp_config_t cc;
+        ut_cfg(&cc, "");
+        snprintf(cc.auth_keydir, sizeof(cc.auth_keydir), "%.500s", kdc);
+        dt3_link_t A, Cr, Sv;
+        dt3_link_socket(&A, &ca, true, 0);
+        dt3_link_socket(&Cr, &cc, true, 0);
+        dt3_link_socket(&Sv, &cb, false, 0);
+        mpcp_contact_t *al[1] = { &ab }, *crl[1] = { &carol_sees_bob };
+        mpcp_contact_t srv_alice = ba;
+        mpcp_contact_t *svl[2] = { &srv_alice, &srv_carol };
+        dt3_link_use_contacts(&A, al, 1, false, false);
+        dt3_link_use_contacts(&Cr, crl, 1, false, false);
+        dt3_link_use_contacts(&Sv, svl, 2, true, true);
+        int rec = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in sb;
+        memset(&sb, 0, sizeof(sb));
+        sb.sin_family = AF_INET;
+        sb.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(rec, (struct sockaddr *)&sb, sizeof(sb));
+        dt3_lo_addr(&A.peer, ut_port(rec), false);
+        A.peer_known = true;
+        dt3_send_hello(&A); /* recorded; alice never runs again */
+        uint8_t w[DT3_WIRE];
+        bool got = ut_raw_recv(rec, w, sizeof(w), 500) == (ssize_t)DT3_WIRE;
+        pthread_mutex_lock(&g_dt3_seen_mu); /* as on a server that just started */
+        g_dt3_nseen = 0;
+        pthread_mutex_unlock(&g_dt3_seen_mu);
+        struct sockaddr_in to_sv = sb;
+        to_sv.sin_port = htons(Sv.local_port);
+        sendto(rec, w, sizeof(w), 0, (struct sockaddr *)&to_sv, sizeof(to_sv));
+        dt3_pkt_t pk;
+        (void)dt3_rx(&Sv, 500000000ULL, &pk);
+        bool held = Sv.sel == 0;
+        dt3_lo_addr(&Cr.peer, Sv.local_port, false);
+        Cr.peer_known = true;
+        uint64_t t0 = mpcp_now_ns();
+        while (!(Cr.confirmed && Sv.confirmed) && mpcp_now_ns() - t0 < 4000000000ULL) {
+            if (!Cr.confirmed) dt3_send_hello(&Cr);
+            (void)dt3_rx(&Sv, 100000000ULL, &pk);
+            (void)dt3_rx(&Cr, 20000000ULL, &pk);
+            if (Cr.have_keys && Sv.have_keys && Sv.sel == 1) {
+                dt3_send(&Cr, DT3_T_DATA, 0, 1, "x", 1); /* first session packet confirms */
+                (void)dt3_rx(&Sv, 100000000ULL, &pk);
+            }
+        }
+        double took = (double)(mpcp_now_ns() - t0) / 1e9;
+        UT("contacts: a replayed HELLO holds the server for about 1 s, then the next contact gets in",
+           got && held && Cr.confirmed && Sv.sel == 1 && took < 2.5);
+        dt3_sock_close(rec);
+        dt3_link_close(&A);
+        dt3_link_close(&Cr);
+        dt3_link_close(&Sv);
+        sodium_memzero(&carol_sees_bob, sizeof(carol_sees_bob));
+        sodium_memzero(&srv_carol, sizeof(srv_carol));
+    } else {
+        UT("contacts: third identity", false);
+    }
     sodium_memzero(&ab, sizeof(ab));
     sodium_memzero(&ba, sizeof(ba));
     dt3_rm_rf(dir);
+}
+
+#ifdef __linux__
+static int ut_sb_fn(void *arg, bool *flag)
+{
+    const char *const *p = arg; /* inside, outside */
+    int a = open(p[0], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int b = open(p[1], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    bool ok = a >= 0 && b < 0 && errno == EACCES;
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    *flag = true;
+    return ok ? MPCP_ERR_NOSPACE : MPCP_ERR_IO;
+}
+#endif
+
+/* The confinement does what it claims, checked against the kernel. */
+static void ut_sandbox(void)
+{
+#ifdef __linux__
+    int abi = dt3_ll_abi();
+    if (abi < 2) {
+        printf("  [SKIP] sandbox (this kernel has no Landlock, or it is switched off)\n");
+        return;
+    }
+    char dir[512], in[700], src[700], oth[700], own[700];
+    if (dt3_tmpdir(dir, sizeof(dir), "utsb") != 0) {
+        UT("sandbox: temp dir", false);
+        return;
+    }
+    snprintf(in, sizeof(in), "%s/in", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(oth, sizeof(oth), "%s/other", dir);
+    snprintf(own, sizeof(own), "%s/own", dir);
+    mkdir(in, 0700);
+    mkdir(src, 0700);
+    mkdir(oth, 0700);
+    mkdir(own, 0700);
+    char in_new[800], src_f[800], src_new[800], oth_f[800], oth_new[800], moved[800];
+    snprintf(in_new, sizeof(in_new), "%s/new.bin", in);
+    snprintf(src_f, sizeof(src_f), "%s/f.txt", src);
+    snprintf(src_new, sizeof(src_new), "%s/new.bin", src);
+    snprintf(oth_f, sizeof(oth_f), "%s/secret.txt", oth);
+    snprintf(oth_new, sizeof(oth_new), "%s/new.bin", oth);
+    snprintf(moved, sizeof(moved), "%s/moved.bin", src);
+    for (int i = 0; i < 2; i++) {
+        int fd = open(i ? oth_f : src_f, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) (void)!write(fd, "x", 1), close(fd);
+    }
+    mpcp_config_t c;
+    ut_cfg(&c, "x");
+    snprintf(c.log_file, sizeof(c.log_file), "%.490s/log", own);
+    snprintf(c.canary_log, sizeof(c.canary_log), "%.490s/canary", own);
+    dt3_reach_t R;
+    memset(&R, 0, sizeof(R));
+    R.rw[0] = in;
+    R.ro[0] = src;
+    int rs = dt3_ll_ruleset(&c, &R, true), pfd[2] = { -1, -1 };
+    if (rs < 0 || pipe(pfd) != 0) {
+        UT("sandbox: ruleset", false);
+        if (rs >= 0) close(rs);
+        dt3_rm_rf(dir);
+        return;
+    }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) { /* only system calls here: this may be a threaded process */
+        int bits = 0, fd;
+        if (dt3_ll_enter(rs) == 0) {
+            if ((fd = open(in_new, O_WRONLY | O_CREAT | O_TRUNC, 0600)) >= 0) bits |= 1, close(fd);
+            if ((fd = open(src_f, O_RDONLY)) >= 0) bits |= 2, close(fd);
+            if ((fd = open(src_new, O_WRONLY | O_CREAT, 0600)) < 0 && errno == EACCES) bits |= 4;
+            if ((fd = open(oth_f, O_RDONLY)) < 0 && errno == EACCES) bits |= 8;
+            if ((fd = open(oth_new, O_WRONLY | O_CREAT, 0600)) < 0 && errno == EACCES) bits |= 16;
+            char *const av[] = { (char *)"/bin/true", NULL };
+            if (execv(av[0], av) != 0 && errno == EACCES) bits |= 32;
+            if ((fd = open("/etc/passwd", O_RDONLY)) >= 0) bits |= 64, close(fd);
+            int t = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof(a));
+            a.sin_family = AF_INET;
+            a.sin_port = htons(9);
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (t >= 0 && connect(t, (struct sockaddr *)&a, sizeof(a)) != 0 && errno == EACCES) bits |= 128;
+            if (rename(in_new, moved) != 0) bits |= 256;
+        }
+        (void)!write(pfd[1], &bits, sizeof(bits));
+        _exit(0);
+    }
+    close(rs);
+    close(pfd[1]);
+    int bits = 0;
+    if (pid < 0 || read(pfd[0], &bits, sizeof(bits)) != (ssize_t)sizeof(bits)) bits = 0;
+    close(pfd[0]);
+    if (pid > 0) waitpid(pid, NULL, 0);
+    UT("sandbox: a session saves only into its folder and reads only what it sends",
+       (bits & 1) && (bits & 2) && (bits & 4) && (bits & 16) && (bits & 256));
+    UT("sandbox: the rest of home is unreadable", bits & 8);
+    UT("sandbox: system libraries and settings stay readable", bits & 64);
+    UT("sandbox: no program can be started", bits & 32);
+    UT("sandbox: no TCP (sessions are UDP)", abi < 4 || (bits & 128));
+    int fd = open(oth_new, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    UT("sandbox: only the session is confined, not the program", fd >= 0);
+    if (fd >= 0) close(fd);
+    if (!g_dt3_gui) { /* the desktop app would confine this very thread */
+        char in2[800], oth2[800];
+        snprintf(in2, sizeof(in2), "%s/b.bin", in);
+        snprintf(oth2, sizeof(oth2), "%s/b.bin", oth);
+        const char *p[2] = { in2, oth2 };
+        bool flag = false;
+        int rc = dt3_confined(&c, &R, ut_sb_fn, (void *)p, &flag);
+        UT("sandbox: a confined session runs in its own process and reports back", rc == MPCP_ERR_NOSPACE && flag);
+    }
+    dt3_rm_rf(dir);
+#endif
 }
 
 static void ut_paths(void)
@@ -6107,6 +7033,7 @@ static int main_test(void)
     ut_paths();
     ut_config();
     ut_picker();
+    ut_sandbox();
     printf("\nResults: %d/%d passed%s\n", ut_run - ut_fail, ut_run, ut_fail ? "  <-- FAILURES" : "");
     return ut_fail ? 1 : 0;
 }
@@ -6204,7 +7131,7 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
     } else if (rc != MPCP_OK) {
         if (g_dt3_interrupted) printf("\n  Stopped.\n");
         else mpcp_perror(s->is_sender ? "send" : "receive", rc);
-        if (!s->is_sender && x.name[0] && rc != MPCP_ERR_CRYPTO && rc != MPCP_ERR_TRIPWIRE)
+        if (!s->is_sender && x.name[0] && rc != MPCP_ERR_CRYPTO && rc != MPCP_ERR_TRIPWIRE && rc != MPCP_ERR_NOSPACE)
             printf("  Partial data kept - run the same transfer again to resume.\n");
     }
     char note[96];
@@ -6212,6 +7139,7 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
              x.nothing ? ", nothing queued" : "", L->have_keys ? "" : ", no session");
     dt3_log(cfg, s->is_sender ? "SEND" : "RECV", who, L->peer_known ? &L->peer : NULL,
             pc ? pc->pk : NULL, &x, rc, note);
+    dt3_report_tamper(cfg, L, who, pc ? pc->pk : NULL);
     return rc;
 }
 
@@ -6706,6 +7634,79 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
 }
 
 /* Socket, addresses, firewall, transfer.  Shared by the menu and the CLI. */
+/* Run fn(arg, flag) confined to R (see above).  Where the kernel cannot
+ * confine, or a firewall rule must still be removed from this thread
+ * (desktop app), it runs as it is. */
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_confined_fn fn, void *arg, bool *flag)
+{
+    bool f = false;
+#ifdef __linux__
+    bool thread_mode = g_dt3_gui;
+    int rs = thread_mode && g_fw_active != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
+    if (rs >= 0 && thread_mode) {
+        (void)dt3_ll_enter(rs);
+        close(rs);
+    } else if (rs >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            (void)dt3_ll_enter(rs);
+            close(rs);
+            int rc = fn(arg, &f);
+            fflush(stdout);
+            fflush(stderr);
+            _exit((rc <= 0 && rc > -63 ? -rc : 63) | (f ? 64 : 0));
+        }
+        close(rs);
+        if (pid > 0) {
+            int st = 0;
+            bool passed_on = false;
+            while (waitpid(pid, &st, 0) < 0) {
+                if (errno != EINTR) {
+                    st = -1;
+                    break;
+                }
+                if (g_dt3_interrupted && !passed_on) { /* a SIGTERM only this process got */
+                    kill(pid, SIGINT);
+                    passed_on = true;
+                }
+            }
+            if (st != -1 && WIFEXITED(st)) {
+                if (flag) *flag = (WEXITSTATUS(st) & 64) != 0;
+                int c = WEXITSTATUS(st) & 63;
+                return c == 63 ? MPCP_ERR_IO : -c;
+            }
+            fprintf(stderr, "  error: the session process stopped unexpectedly%s - nothing it received was kept open\n",
+                    st != -1 && WIFSIGNALED(st) ? " (killed by a signal)" : "");
+            if (flag) *flag = false;
+            return MPCP_ERR_IO;
+        }
+        /* no fork: run unconfined below */
+    }
+#else
+    (void)cfg;
+    (void)R;
+#endif
+    int rc = fn(arg, &f);
+    if (flag) *flag = f;
+    return rc;
+}
+
+typedef struct {
+    const mpcp_config_t *cfg;
+    dt3_sess_t *s;
+    dt3_link_t *L;
+} dt3_sess_call_t;
+
+static int dt3_sess_call(void *arg, bool *nothing)
+{
+    dt3_sess_call_t *c = arg;
+    int rc = dt3_sess_transfer(c->cfg, c->s, c->L);
+    *nothing = c->s->nothing;
+    return rc;
+}
+
 static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
 {
     dt3_sigsave_t old_sa;
@@ -6718,7 +7719,22 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
         printf("  Local UDP port: %u\n", L.local_port);
         dt3_print_addresses(&L, &upnp);
         fw_maybe_open(L.local_port);
-        rc = dt3_sess_transfer(cfg, s, &L);
+        /* what the session may reach: what it sends, or where it saves */
+        dt3_reach_t R;
+        memset(&R, 0, sizeof(R));
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", s->path ? s->path : ".");
+        if (s->is_sender) {
+            R.ro[0] = dir;
+        } else {
+            char *sl = strrchr(dir, '/');
+            if (s->path_is_dir) (void)mkdir_p(dir);
+            else if (sl && sl > dir) *sl = '\0';
+            else snprintf(dir, sizeof(dir), ".");
+            R.rw[0] = dir;
+        }
+        dt3_sess_call_t call = { cfg, s, &L };
+        rc = dt3_confined(cfg, &R, dt3_sess_call, &call, &s->nothing);
         dt3_link_close(&L);
         dt3_upnp_unmap(&upnp);
     } else {
@@ -7341,7 +8357,7 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
     banner("Confirm");
     printf("  Other device's identity : %s\n", fp);
     printf("  Safety code             : %s\n", P.code);
-    if (!ask_yn("  Does the other screen show the same safety code?", true)) {
+    if (!ask_yn("  Does the other screen show the same safety code?", false)) {
         printf("  Not saved. Pair again, and only over a channel you trust.\n");
         sodium_memzero(&P, sizeof(P));
         return 1;
@@ -7430,6 +8446,14 @@ static void dt3_server_dirs(const mpcp_config_t *cfg, const char *alias, const c
     (void)mkdir_p(out);
 }
 
+typedef struct {
+    const mpcp_config_t *cfg;
+    mpcp_contact_t **list;
+    int n;
+} dt3_server_t;
+
+static int dt3_server_loop(void *arg, bool *flag);
+
 static int run_server(mpcp_config_t *cfg)
 {
     contacts_load();
@@ -7458,25 +8482,49 @@ static int run_server(mpcp_config_t *cfg)
     dt3_sigint_install(&old_sa);
     dt3_upnp_t upnp;
     memset(&upnp, 0, sizeof(upnp));
-    bool first = true;
-    int sessions = 0;
+    dt3_link_t L0;
+    int rc0 = dt3_link_socket(&L0, cfg, false, cfg->port_base);
+    if (rc0 != MPCP_OK) {
+        mpcp_perror("server", rc0);
+        dt3_sigint_restore(&old_sa);
+        return 1;
+    }
+    banner("Network");
+    printf("  Local UDP port: %u\n", L0.local_port);
+    dt3_print_addresses(&L0, &upnp);
+    fw_maybe_open(L0.local_port);
+    dt3_link_close(&L0);
+    /* every session from here on: the server folder and nothing else */
+    (void)mkdir_p(cfg->server_dir);
+    dt3_reach_t R;
+    memset(&R, 0, sizeof(R));
+    R.rw[0] = cfg->server_dir;
+    dt3_server_t sv = { cfg, list, n };
+    (void)dt3_confined(cfg, &R, dt3_server_loop, &sv, NULL);
+    dt3_upnp_unmap(&upnp);
+    fw_cleanup();
+    dt3_sigint_restore(&old_sa);
+    return 0;
+}
+
+static int dt3_server_loop(void *arg, bool *flag)
+{
+    (void)flag;
+    const dt3_server_t *sv = arg;
+    const mpcp_config_t *cfg = sv->cfg;
+    mpcp_contact_t *const *list = sv->list;
+    int n = sv->n, sessions = 0;
+    char d[1200];
     while (!g_dt3_interrupted) {
         dt3_link_t L;
         int rc = dt3_link_socket(&L, cfg, false, cfg->port_base);
         if (rc == MPCP_OK) {
-            rc = dt3_link_use_contacts(&L, list, n, true, true);
+            rc = dt3_link_use_contacts(&L, (mpcp_contact_t **)list, n, true, true);
             if (rc != MPCP_OK) dt3_link_close(&L);
         }
         if (rc != MPCP_OK) {
             mpcp_perror("server", rc);
             break;
-        }
-        if (first) {
-            banner("Network");
-            printf("  Local UDP port: %u\n", L.local_port);
-            dt3_print_addresses(&L, &upnp);
-            fw_maybe_open(L.local_port);
-            first = false;
         }
         banner("Waiting");
         printf("  Waiting for a contact - Ctrl-C to stop...\n");
@@ -7529,14 +8577,13 @@ static int run_server(mpcp_config_t *cfg)
         }
         if (rc != MPCP_OK) mpcp_perror(L.is_sender ? "send" : "receive", rc);
         dt3_log(cfg, L.is_sender ? "SEND" : "RECV", c->alias, &L.peer, c->pk, &x, rc, note);
+        dt3_report_tamper(cfg, &L, c->alias, c->pk);
         dt3_link_close(&L);
         sessions++;
     }
-    dt3_upnp_unmap(&upnp);
-    fw_cleanup();
-    dt3_sigint_restore(&old_sa);
     printf("\n  Server stopped after %d session(s).\n", sessions);
-    return 0;
+    fflush(stdout);
+    return MPCP_OK;
 }
 
 /* ---------------------------------------------------------------------
@@ -7953,14 +9000,17 @@ static int dt3_cli_psk(const dt3_cli_t *a, mpcp_config_t *cfg)
         return -1;
     }
     if (a->psk_file) {
-        FILE *f = fopen(a->psk_file, "r");
-        if (!f || !fgets(cfg->psk, sizeof(cfg->psk), f)) {
+        /* read straight into the key buffer: no stdio copy left behind */
+        int fd = open(a->psk_file, O_RDONLY | O_CLOEXEC);
+        ssize_t n = fd >= 0 ? read(fd, cfg->psk, sizeof(cfg->psk) - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n <= 0) {
             fprintf(stderr, "error: cannot read %s\n", a->psk_file);
-            if (f) fclose(f);
             return -1;
         }
-        fclose(f);
+        cfg->psk[n] = '\0';
         cfg->psk[strcspn(cfg->psk, "\r\n")] = '\0';
+        sodium_memzero(cfg->psk + strlen(cfg->psk), sizeof(cfg->psk) - strlen(cfg->psk));
     } else {
         if (read_secret("One-time code (hidden; Enter alone = make one): ", cfg->psk, sizeof(cfg->psk)) != 0)
             return -1;
@@ -8215,13 +9265,20 @@ static int run_menu(void)
 static int dt3_process_init(void)
 {
 #ifdef _WIN32
-    dt_platform_init();
+#ifdef DELTA_T_NO_MAIN
+    dt_platform_init(false);
+#else
+    dt_platform_init(true);
+#endif
 #else
     /* Keys and plaintext never reach a core file or a ptrace-attached
      * process running as the same user. */
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     struct rlimit no_core = { 0, 0 };
     (void)setrlimit(RLIMIT_CORE, &no_core);
+    /* everything Delta-T creates (received files, logs, keys) is the
+     * user's alone unless they share it on purpose */
+    umask(077);
 #endif
     if (mpcp_crypto_init() != MPCP_OK) {
         mpcp_perror("init", MPCP_ERR_CRYPTO);

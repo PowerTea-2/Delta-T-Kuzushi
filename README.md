@@ -47,12 +47,14 @@ It comes as a **desktop app** for Linux and Windows and as a **terminal program*
 - **Integrity and resume:**
   - End-to-end BLAKE2b-256 hash of every file.
   - An interrupted transfer resumes from where it stopped: run the same transfer again.
-- **Tripwire.** A flood of forged packets or a sustained shift in round-trip time (possible interception) wipes the session keys and aborts. A canary log is written.
-- **Hardening:**
-  - One-time and pairing codes are typed hidden.
-  - Secrets are kept in locked memory.
-  - No core dumps; ptrace by other processes of the same user is blocked (Linux).
-  - The contacts and log files are private (0600).
+- **Tripwire.** A sustained shift in round-trip time (possible interception) wipes the session keys and aborts. A canary log is written.
+- **Replay and injection.** Every packet carries an authenticated counter: a recorded packet played back is dropped, and so is a recorded handshake. Forged packets are dropped too. They cannot stop a transfer; when many arrive, you are warned and the log records it (`TAMPER`).
+- **Hardening:** see [Security notes](#security-notes). In short:
+  - On Linux each transfer runs confined (Landlock): it can change only the folder it saves into, read only what it sends, and start no program.
+  - Names from the other side are cleaned: no path tricks, no terminal escapes, no hidden or right-to-left characters that disguise a file type.
+  - A peer cannot fill your disk or send more than it announced.
+  - Hardened build (PIE, full RELRO, stack protector, fortified calls); the parsers of everything the network sends are fuzzed in CI.
+  - Secrets are kept in locked memory, codes are typed hidden, no core dumps, no ptrace by other processes (Linux), and all files Delta-T creates are private to you.
 - **Easy to drive:**
   - A desktop app: drop a file, pick a contact, press Send. Pairing, server mode, the inbox, the log and the settings each have a page.
   - A numbered menu in the terminal; contacts are picked by number.
@@ -122,6 +124,7 @@ You need a C compiler, GNU `make`, `pkg-config`, libsodium and zstd. The desktop
 make            # delta-t + delta-t-gui
 make cli        # terminal program only
 make test       # loopback self-test
+make fuzz       # fuzz the network parsers (clang with libFuzzer), FUZZ_TIME=60 s each
 make install    # PREFIX=~/.local by default
 ```
 
@@ -319,7 +322,7 @@ Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
 | `zstd_level` | compression level |
 | `tripwire`, `canary_log` | interception tripwire and its log file |
 | `auth_mode`, `auth_keydir` | `ed25519` = paired contacts only; identity key directory |
-| `psk_min_entropy` | minimum one-time code strength in bits (default 60) |
+| `psk_min_entropy` | minimum one-time code strength in bits (default 60; can be raised, not lowered) |
 | `server_dir` | server inbox/outbox root (default `~/Delta-T`) |
 | `log_file` | transaction log (default `~/.config/mpcp/transfers.log`) |
 
@@ -336,8 +339,20 @@ Other files:
   - Fixed-size random-looking UDP datagrams between two addresses, plus the timing and total volume.
   - It does not see file names, types or exact sizes, and cannot tell handshake, data, acknowledgements and decoys apart.
 - **Offline attacks.** Paired sessions have nothing to brute-force offline: the outer key is the 256-bit pair secret. One-time code sessions rely on Argon2id plus a 64-bit generated code.
-- **Versions.** Both sides must run the same version (4). An older peer is recognised and reported.
-- **Pairing.** Pairing is the one step a man-in-the-middle could target. Comparing the safety code defeats that, so do it.
+- **Versions.** Both sides must run the same version (5). An older peer is recognised and reported.
+- **Pairing.** Pairing is the one step a man-in-the-middle could target. Comparing the safety code defeats that, so do it. In the terminal the question defaults to *no*: only a typed `y` saves the contact.
+- **Replays.** Each packet's counter is inside the encryption and accepted once. Each handshake carries the sender's clock time inside its signature, and a handshake older than one already seen from that key is refused. If a device's clock is set back, a long-running server refuses it until restarted; the error says so.
+- **What a stranger on the network can do.** Send packets. Without the code or the pair secret nothing decrypts, so they are dropped unread. A server answers nobody but its contacts, from their stored addresses. A recorded handshake played to a server holds it for about a second.
+- **What the other side of a transfer can do.** Only send the file it announced:
+  - the name is cleaned (no `/`, `..`, control characters, invisible or direction-changing characters, Windows device names);
+  - writing stops at the announced size, compressed or not;
+  - a file that would leave less than 5 % of the disk (at most 1 GiB) free is refused before it starts;
+  - folders unpack with no links, no `..`, no absolute paths and no executable bits;
+  - in server mode everything stays locked (mode 000) until you release it.
+- **Confinement (Linux 5.19 and later, Landlock).** A session can change only the receive folder (or the server folder) and Delta-T's own folder; it can read only those, what it sends, and the system's libraries and settings; it can start no program. In the terminal each session runs in its own confined process; the desktop app confines the thread doing the work. If the kernel lacks Landlock, transfers still work without it. It does not stop talking to other programs over local sockets.
+- **Helpers run as root.** Opening the firewall uses `sudo` or `pkexec` with tools from the system folders only (`/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), never from `PATH`.
+- **Windows.** DLLs are never loaded from the current folder; heap corruption ends the program; received files are marked as coming from another computer.
+- **The log chain.** It shows that a line was changed, removed or inserted, unless whoever edited it recomputed every chain value after it. Lines cut from the end are not detected. Anyone with full access to your account could rewrite it consistently, so keep a copy elsewhere if it must serve as evidence.
 - **Released files.** Release files only from people you trust, and scan them before opening.
 
 ### Limits

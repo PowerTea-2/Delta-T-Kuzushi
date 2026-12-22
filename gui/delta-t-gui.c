@@ -238,9 +238,25 @@ static void add_class(GtkWidget *w, const char *c)
     gtk_style_context_add_class(gtk_widget_get_style_context(w), c);
 }
 
+/* Text for GTK must be valid UTF-8.  File names and peer-supplied text
+ * need not be: shown with replacement characters instead of being
+ * dropped with a warning. */
+static char *utf8_shown(const char *s)
+{
+    return g_utf8_validate(s, -1, NULL) ? g_strdup(s) : g_utf8_make_valid(s, -1);
+}
+
+static void label_text(GtkWidget *l, const char *s)
+{
+    char *v = utf8_shown(s);
+    gtk_label_set_text(GTK_LABEL(l), v);
+    g_free(v);
+}
+
 static GtkWidget *label(const char *text, const char *cls)
 {
-    GtkWidget *l = gtk_label_new(text);
+    GtkWidget *l = gtk_label_new(NULL);
+    if (text) label_text(l, text);
     gtk_label_set_xalign(GTK_LABEL(l), 0);
     gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
     if (cls) {
@@ -404,8 +420,8 @@ static void status_set(const char *state, const char *text, const char *detail)
     gtk_style_context_remove_class(c, "busy");
     gtk_style_context_remove_class(c, "error");
     if (state) gtk_style_context_add_class(c, state);
-    if (text) gtk_label_set_text(GTK_LABEL(f_status), text);
-    if (detail) gtk_label_set_text(GTK_LABEL(f_detail), detail);
+    if (text) label_text(f_status, text);
+    if (detail) label_text(f_detail, detail);
 }
 
 static void details_append(const char *s)
@@ -413,7 +429,9 @@ static void details_append(const char *s)
     GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(details_view));
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(b, &end);
-    gtk_text_buffer_insert(b, &end, s, -1);
+    char *v = utf8_shown(s);
+    gtk_text_buffer_insert(b, &end, v, -1);
+    g_free(v);
     int n = gtk_text_buffer_get_char_count(b);
     if (n > 400000) {
         GtkTextIter a, z;
@@ -444,7 +462,7 @@ static void out_handle_line(char *l)
     if (!strncmp(l, "-- ", 3)) { /* a section banner: the phase */
         char *t = l + 3, *e = strstr(t, " -");
         if (e) *e = '\0';
-        if (busy_op != OP_NONE) gtk_label_set_text(GTK_LABEL(f_status), t);
+        if (busy_op != OP_NONE) label_text(f_status, t);
         if (busy_op == OP_SERVER && !strcmp(t, "Waiting")) { /* a session ended: show what changed */
             g_mutex_lock(&prog_mu);
             prog.fresh = false; /* its last progress update is old news now */
@@ -468,7 +486,7 @@ static void out_handle_line(char *l)
         if (busy_op != OP_FETCH && !addrs_has(item) && strcmp(addr, "unknown") && strcmp(addr, "(no")) {
             if (addrs->len) g_string_append(addrs, "    ");
             g_string_append(addrs, item);
-            gtk_label_set_text(GTK_LABEL(f_addrs), addrs->str);
+            label_text(f_addrs, addrs->str);
             gtk_widget_show(f_addrs_row);
         }
         g_free(item);
@@ -482,7 +500,7 @@ static void out_handle_line(char *l)
         char *p = strstr(l, " into ") + 6, *q = strstr(p, " (unsafe");
         snprintf(last_saved, sizeof(last_saved), "%.*s", q ? (int)(q - p) : (int)strlen(p), p);
     }
-    gtk_label_set_text(GTK_LABEL(f_detail), l);
+    label_text(f_detail, l);
 }
 
 static gboolean on_output(gpointer data)
@@ -589,8 +607,8 @@ static gboolean progress_tick(gpointer d)
         unsigned left = (unsigned)((double)(p.total - p.done) / rate);
         snprintf(r, sizeof(r), "%s of %s  ·  %s/s  ·  %u:%02u left", a, b, rs, left / 60, left % 60);
     }
-    gtk_label_set_text(GTK_LABEL(f_rate), r);
-    gtk_label_set_text(GTK_LABEL(f_status), p.sending ? "Sending" : "Receiving");
+    label_text(f_rate, r);
+    label_text(f_status, p.sending ? "Sending" : "Receiving");
     return G_SOURCE_CONTINUE;
 }
 
@@ -694,7 +712,7 @@ static void set_busy(int op)
     if (op == OP_NONE) {
         gtk_widget_hide(f_bar);
         gtk_widget_hide(f_rate);
-        gtk_label_set_text(GTK_LABEL(f_rate), "");
+        label_text(f_rate, "");
     }
 }
 
@@ -728,6 +746,7 @@ static void start_job(job_t *j)
         g_free(j);
         return;
     }
+    g_cli_open_fw = false; /* only jobs that wait for the peer open the firewall */
     if (j->op == OP_RECV || j->op == OP_PAIR || j->op == OP_SERVER) firewall_ok();
     g_wcfg = g_cfg;
     last_saved[0] = '\0';
@@ -753,7 +772,7 @@ static void on_cancel(GtkButton *b, gpointer d)
     if (busy_op == OP_NONE) return;
     cancel_wanted = true;
     g_dt3_interrupted = 1;
-    gtk_label_set_text(GTK_LABEL(f_detail), "Stopping...");
+    label_text(f_detail, "Stopping...");
 }
 
 static void pair_finished(job_t *j);
@@ -874,13 +893,13 @@ static void send_set_path(const char *p)
     dt_slashes(snd.path);
 #endif
     char *base = g_path_get_basename(snd.path), info[PATH_MAX + 64], sz[32];
-    gtk_label_set_text(GTK_LABEL(snd.name), base);
+    label_text(snd.name, base);
     if (S_ISDIR(st.st_mode)) snprintf(info, sizeof(info), "Folder  ·  %s  (packed, unpacked safely on arrival)", snd.path);
     else {
         human_size((uint64_t)st.st_size, sz, sizeof(sz));
         snprintf(info, sizeof(info), "%s  ·  %s", sz, snd.path);
     }
-    gtk_label_set_text(GTK_LABEL(snd.info), info);
+    label_text(snd.info, info);
     g_free(base);
     gtk_widget_hide(snd.empty);
     gtk_widget_show(snd.chosen);
@@ -914,7 +933,7 @@ static void send_to_changed(GtkComboBox *cb, gpointer d)
     bool code = !c || !c->paired;
     gtk_widget_set_visible(snd.code_box, code);
     gtk_widget_set_visible(gtk_widget_get_parent(snd.addr), !c);
-    gtk_label_set_text(GTK_LABEL(snd.err), "");
+    label_text(snd.err, "");
 }
 
 static void send_go(GtkButton *b, gpointer d)
@@ -949,7 +968,7 @@ static void send_go(GtkButton *b, gpointer d)
             sodium_memzero(code, sizeof(code));
         }
     }
-    gtk_label_set_text(GTK_LABEL(snd.err), why ? why : "");
+    label_text(snd.err, why ? why : "");
     if (why) {
         g_free(j);
         return;
@@ -1111,13 +1130,13 @@ static void recv_from_changed(GtkComboBox *cb, gpointer d)
         char *t = g_strdup_printf("Connects to %s, which sends what it queued for you, oldest first. "
                                   "Its Server mode must be running.",
                                   id + 2);
-        gtk_label_set_text(GTK_LABEL(rcv.note), t);
+        label_text(rcv.note, t);
         g_free(t);
     } else {
-        gtk_label_set_text(GTK_LABEL(rcv.note), "While it waits, your addresses show at the bottom: give the sender "
+        label_text(rcv.note, "While it waits, your addresses show at the bottom: give the sender "
                                                 "the right one (LAN at home, Internet otherwise).");
     }
-    gtk_label_set_text(GTK_LABEL(rcv.err), "");
+    label_text(rcv.err, "");
 }
 
 static void recv_dir_label(void)
@@ -1179,7 +1198,7 @@ static void recv_go(GtkButton *b, gpointer d)
     struct stat st;
     if (!why && stat(rcv.dir, &st) != 0 && mkdir_p(rcv.dir) != MPCP_OK) why = "Cannot create that folder.";
     else if (!why && access(rcv.dir, W_OK) != 0) why = "No permission to save in that folder.";
-    gtk_label_set_text(GTK_LABEL(rcv.err), why ? why : "");
+    label_text(rcv.err, why ? why : "");
     if (why) {
         sodium_memzero(g_cfg.psk, sizeof(g_cfg.psk));
         g_cfg.psk_len = 0;
@@ -1422,9 +1441,9 @@ static void pair_begin(bool inviter, const char *code, const char *addr)
     snprintf(g_cfg.psk, sizeof(g_cfg.psk), "%s", code);
     g_cfg.psk_len = strlen(code);
     pr.inviter = inviter;
-    gtk_label_set_text(GTK_LABEL(pr.wait_lbl), inviter ? "Waiting for the other device..."
+    label_text(pr.wait_lbl, inviter ? "Waiting for the other device..."
                                                        : "Connecting to the other device...");
-    gtk_label_set_text(GTK_LABEL(pr.wait_err), "");
+    label_text(pr.wait_err, "");
     gtk_widget_hide(pr.wait_back);
     gtk_spinner_start(GTK_SPINNER(pr.spin));
     gtk_stack_set_visible_child_name(GTK_STACK(pr.stack), "wait");
@@ -1465,7 +1484,7 @@ static void pair_choose(GtkButton *b, gpointer which)
     (void)b;
     if (which) {
         if (mpcp_generate_psk(pr.code, sizeof(pr.code)) != MPCP_OK) return;
-        gtk_label_set_text(GTK_LABEL(pr.code_lbl), pr.code);
+        label_text(pr.code_lbl, pr.code);
         gtk_stack_set_visible_child_name(GTK_STACK(pr.stack), "show");
     } else {
         gtk_stack_set_visible_child_name(GTK_STACK(pr.stack), "join");
@@ -1503,7 +1522,7 @@ static void pair_save(GtkButton *b, gpointer d)
         if (rc == MPCP_ERR_PARAM) why = "Cannot use that address (e.g. 192.168.1.20 or [2001:db8::7]:10000).";
         else if (rc != MPCP_OK) why = "Could not save the contacts file.";
     }
-    gtk_label_set_text(GTK_LABEL(pr.save_err), why ? why : "");
+    label_text(pr.save_err, why ? why : "");
     if (!why) {
         char m[200];
         snprintf(m, sizeof(m), "Paired with %s", name);
@@ -1532,8 +1551,8 @@ static void pair_finished(job_t *j)
     }
     gtk_spinner_stop(GTK_SPINNER(pr.spin));
     if (j->rc != MPCP_OK) {
-        gtk_label_set_text(GTK_LABEL(pr.wait_lbl), "Pairing did not complete");
-        gtk_label_set_text(GTK_LABEL(pr.wait_err), cancel_wanted ? "Stopped." : mpcp_strerror((mpcp_err_t)j->rc));
+        label_text(pr.wait_lbl, "Pairing did not complete");
+        label_text(pr.wait_err, cancel_wanted ? "Stopped." : mpcp_strerror((mpcp_err_t)j->rc));
         gtk_widget_show(pr.wait_back);
         return;
     }
@@ -1542,10 +1561,10 @@ static void pair_finished(job_t *j)
     pr.have = true;
     char fp[20], def[128];
     dt3_id_fp(pr.P.pk, fp);
-    gtk_label_set_text(GTK_LABEL(pr.safety_lbl), pr.P.code);
+    label_text(pr.safety_lbl, pr.P.code);
     char t[80];
     snprintf(t, sizeof(t), "Their identity: %s", fp);
-    gtk_label_set_text(GTK_LABEL(pr.fp_lbl), t);
+    label_text(pr.fp_lbl, t);
     dt3_pair_default_addr(&pr.P, &pr.seen, def, sizeof(def));
     gtk_entry_set_text(GTK_ENTRY(pr.addr), def);
     gtk_stack_set_visible_child_name(GTK_STACK(pr.stack), "confirm");
@@ -1732,7 +1751,7 @@ static void contacts_refresh(void)
         char fp[20];
         dt3_id_fp(pk, fp);
         snprintf(t, sizeof(t), "This device's identity: %s  -  paired contacts see the same on their side.", fp);
-        gtk_label_set_text(GTK_LABEL(ct_ident), t);
+        label_text(ct_ident, t);
     }
     sodium_memzero(sk, sizeof(sk));
     clear_list(ct_list);
@@ -1851,7 +1870,7 @@ static void ob_dir(const char *alias, char *out, size_t cap)
 
 static void ob_error(const char *text)
 {
-    gtk_label_set_text(GTK_LABEL(ob.err), text ? text : "");
+    label_text(ob.err, text ? text : "");
     gtk_widget_set_visible(ob.err, text && *text);
 }
 
@@ -2057,7 +2076,7 @@ static gboolean ob_copy_tick(gpointer d)
     else t = g_strdup("Preparing...");
     g_strlcpy(err, c->err, sizeof(err));
     g_mutex_unlock(&c->mu);
-    gtk_label_set_text(GTK_LABEL(ob.copy_lbl), t);
+    label_text(ob.copy_lbl, t);
     g_free(t);
     if (!fin) return G_SOURCE_CONTINUE;
     g_thread_join(c->thread);
@@ -2118,7 +2137,7 @@ static void ob_queue(GPtrArray *paths)
     g_mutex_init(&c->mu);
     g_atomic_int_set(&ob_copy_stop, 0);
     ob_copy = c;
-    gtk_label_set_text(GTK_LABEL(ob.copy_lbl), "Preparing...");
+    label_text(ob.copy_lbl, "Preparing...");
     ob_set_copying(true);
     c->thread = g_thread_new("outbox", ob_copy_thread, c);
     g_timeout_add(200, ob_copy_tick, NULL);
@@ -2298,7 +2317,7 @@ static void outbox_list(void)
     }
     gtk_widget_show_all(ob.list);
     char *t = sent ? g_strdup_printf("%d already collected (kept in sent/)", sent) : g_strdup("");
-    gtk_label_set_text(GTK_LABEL(ob.sent), t);
+    label_text(ob.sent, t);
     g_free(t);
 }
 
@@ -2465,7 +2484,7 @@ static void server_refresh(void)
              "Received files: %s/inbox/<name>/  (locked)\nQueued files: %s/outbox/<name>/  (what the Outbox "
              "above shows; anything you put there yourself is served too)",
              g_cfg.server_dir, g_cfg.server_dir);
-    gtk_label_set_text(GTK_LABEL(sv_dirs), d);
+    label_text(sv_dirs, d);
     gtk_button_set_label(GTK_BUTTON(sv_go), busy_op == OP_SERVER ? "Stop server" : "Start server");
     gtk_widget_set_sensitive(sv_go, busy_op == OP_NONE || busy_op == OP_SERVER);
 }
@@ -2599,7 +2618,7 @@ static void log_verify(GtkButton *b, gpointer d)
     if (n < 0) snprintf(t, sizeof(t), "No log yet.");
     else if (bad) snprintf(t, sizeof(t), "Line %ld was changed or removed: the chain breaks there.", bad);
     else snprintf(t, sizeof(t), "All %ld entries intact: nothing was edited or deleted.", n);
-    gtk_label_set_text(GTK_LABEL(lg_state), t);
+    label_text(lg_state, t);
     GtkStyleContext *c = gtk_widget_get_style_context(lg_state);
     gtk_style_context_remove_class(c, "error");
     gtk_style_context_remove_class(c, "ok");
@@ -2666,6 +2685,8 @@ static void log_refresh(void)
         else if (!strcmp(what, "RELEASE")) snprintf(title, sizeof(title), "Released %s (from %s)", nm, peer);
         else if (!strcmp(what, "DELETE")) snprintf(title, sizeof(title), "Deleted %s from quarantine", nm);
         else if (!strcmp(what, "REJECT")) snprintf(title, sizeof(title), "Refused a connection from %s", addr);
+        else if (!strcmp(what, "TAMPER"))
+            snprintf(title, sizeof(title), "Blocked meddling during the session with %s", strcmp(peer, "-") ? peer : addr);
         else snprintf(title, sizeof(title), "%s %s", what, nm);
         for (char *c = ts; *c; c++)
             if (*c == 'T') *c = ' ';
@@ -2675,7 +2696,8 @@ static void log_refresh(void)
         uint64_t bytes = strtoull(size, NULL, 10);
         if (bytes) human_size(bytes, sz, sizeof(sz));
         snprintf(sub, sizeof(sub), "%s%s%s%s%s", ts, sz[0] ? "  ·  " : "", sz, note[0] ? "  ·  " : "", note);
-        bool ok = !strcmp(status, "OK");
+        bool tamper = !strcmp(what, "TAMPER"), ok = !strcmp(status, "OK") && !tamper;
+        if (tamper) status[0] = '\0'; /* the note says it all */
         GtkWidget *row = gtk_list_box_row_new(), *h = hbox(12), *txt = vbox(3);
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
         GtkWidget *t = label(title, "strong");
@@ -2687,7 +2709,7 @@ static void log_refresh(void)
                                                                      "error small"),
                                                  FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(h), txt, TRUE, TRUE, 0);
-        gtk_box_pack_end(GTK_BOX(h), badge(ok ? "OK" : "FAILED", ok ? NULL : "fail"), FALSE, FALSE, 0);
+        gtk_box_pack_end(GTK_BOX(h), badge(ok ? "OK" : tamper ? "ALERT" : "FAILED", ok ? NULL : "fail"), FALSE, FALSE, 0);
         gtk_container_add(GTK_CONTAINER(row), h);
         gtk_list_box_insert(GTK_LIST_BOX(lg_list), row, -1);
     }
@@ -2878,7 +2900,7 @@ static void settings_sync(void)
 {
     st.syncing = true;
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(st.profile), g_cfg.profile);
-    gtk_label_set_text(GTK_LABEL(st.profile_info), ui_profile_info(g_cfg.profile));
+    label_text(st.profile_info, ui_profile_info(g_cfg.profile));
     gtk_switch_set_active(GTK_SWITCH(st.pad), g_cfg.pad_traffic);
     gtk_switch_set_active(GTK_SWITCH(st.trip), g_cfg.tripwire);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(st.rate), g_cfg.rate_limit_kbps);
@@ -2890,7 +2912,7 @@ static void settings_sync(void)
     char p[512], t[1200];
     mpcp_config_path(p, sizeof(p));
     snprintf(t, sizeof(t), "Delta-T 4.0  ·  protocol v%d\nSettings: %s\nLog: %s", DT3_VERSION, p, g_cfg.log_file);
-    gtk_label_set_text(GTK_LABEL(st.conf), t);
+    label_text(st.conf, t);
     st.syncing = false;
 }
 
@@ -2915,7 +2937,7 @@ static void refresh_all(void)
     mpcp_contact_t *tmp[MAX_CONTACTS];
     snprintf(t, sizeof(t), "%d paired  ·  port %u\n%s profile", dt3_paired_list(tmp, false), g_cfg.port_base,
              g_cfg.profile);
-    gtk_label_set_text(GTK_LABEL(side_info), t);
+    label_text(side_info, t);
 }
 
 static void on_nav(GtkListBox *lb, GtkListBoxRow *row, gpointer d)

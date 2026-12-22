@@ -18,6 +18,17 @@ jobs:
         run: make all CFLAGS="-O2 -Werror"
       - name: Build with clang too
         run: make cli CC=clang CFLAGS="-O2 -Werror" CLI=delta-t-clang
+      - name: Hardened binaries (PIE, full RELRO, NX stack, canaries, fortify)
+        run: |
+          for b in delta-t delta-t-gui delta-t-clang; do
+            readelf -h "$b" | grep -q 'DYN (Position-Independent Executable' || { echo "$b: not PIE"; exit 1; }
+            readelf -d "$b" | grep -q 'BIND_NOW' || { echo "$b: no BIND_NOW"; exit 1; }
+            readelf -lW "$b" | grep -q 'GNU_RELRO' || { echo "$b: no RELRO"; exit 1; }
+            readelf -lW "$b" | grep 'GNU_STACK' | grep -qv 'RWE' || { echo "$b: executable stack"; exit 1; }
+            nm -D "$b" | grep -q '__stack_chk_fail' || { echo "$b: no stack protector"; exit 1; }
+            nm -D "$b" | grep -q '_chk@' || { echo "$b: not fortified"; exit 1; }
+            echo "$b: hardened"
+          done
       - name: Unit tests
         run: ./delta-t --test
       - name: Loopback self-test
@@ -37,6 +48,31 @@ jobs:
           test -f "$RUNNER_TEMP/inst/share/icons/hicolor/256x256/apps/delta-t.png"
           ./install.sh --prefix "$RUNNER_TEMP/inst" --uninstall
           test ! -e "$RUNNER_TEMP/inst/bin/delta-t-gui"
+
+  sanitize-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libraries and clang with its sanitizer runtimes
+        run: |
+          sudo apt-get update && sudo apt-get install -y libsodium-dev libzstd-dev clang
+          v=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y "libclang-rt-$v-dev" || true
+      - name: Unit tests and self-test under AddressSanitizer + UndefinedBehaviorSanitizer
+        run: |
+          mkdir -p build
+          clang -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -g -O1 -fsanitize=address,undefined \
+            -fno-sanitize-recover=undefined -fno-omit-frame-pointer Delta-T.c -o build/dt-asan \
+            $(pkg-config --cflags --libs libsodium libzstd) -lm -lpthread
+          ./build/dt-asan --test
+          timeout 900 ./build/dt-asan --selftest
+      - name: Fuzz every parser of peer and network input (60 s each)
+        run: make fuzz FUZZ_TIME=60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: build/fz_*-*
 
   windows:
     runs-on: windows-latest
@@ -60,6 +96,14 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
       - name: Build terminal program + desktop app (warnings are errors)
         run: make all CFLAGS="-O2 -Werror"
+      - name: Hardened binaries (ASLR with high entropy, DEP)
+        run: |
+          for b in delta-t.exe delta-t-gui.exe; do
+            for f in DYNAMIC_BASE NX_COMPAT HIGH_ENTROPY_VA; do
+              objdump -p "$b" | grep -q "$f" || { echo "$b: no $f"; exit 1; }
+            done
+            echo "$b: hardened"
+          done
       - name: Unit tests
         run: ./delta-t.exe --test
       - name: Loopback self-test
@@ -125,7 +169,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-test, windows, windows-installer]
+    needs: [build-test, sanitize-fuzz, windows, windows-installer]
     runs-on: ubuntu-latest
     permissions:
       contents: write
