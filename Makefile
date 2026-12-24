@@ -63,7 +63,7 @@ $(CLI): Delta-T.c dt-win32.h $(RES)
 	$(CC) $(WARN) $(DEFS) $(HARDEN) $(CFLAGS) $(DEPS_CF) Delta-T.c $(RES) -o $@ \
 	    $(LDFLAGS) $(HARDEN_LD) $(CLI_LD) $(DEPS_LD) $(SYSLIBS)
 
-$(GUI): gui/delta-t-gui.c Delta-T.c dt-win32.h $(RES)
+$(GUI): gui/delta-t-gui.c gui/metal.h Delta-T.c dt-win32.h $(RES)
 	$(CC) $(WARN) $(DEFS) $(HARDEN) $(CFLAGS) $(DEPS_CF) $$($(PKG) --cflags gtk+-3.0) gui/delta-t-gui.c $(RES) -o $@ \
 	    $(LDFLAGS) $(HARDEN_LD) $(GUI_LD) $$($(PKG) --libs gtk+-3.0) $(DEPS_LD) $(SYSLIBS)
 

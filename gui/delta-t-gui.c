@@ -22,206 +22,7 @@
 
 #define APP_ID "io.github.powertea2.DeltaT"
 
-/* ---------------------------------------------------------------------
- * Look.  Indigo-dyed cotton: the ground is ai (indigo); text and the main
- * buttons are kinari (unbleached cotton).  Gold (kihada) marks what is live
- * or proven: a paired contact, data moving, keyboard focus.  Vermilion (shu)
- * marks faults.  Success is the normal state and needs no colour.
- * --------------------------------------------------------------------- */
-/* Fixed-width text only where people compare characters: addresses,
- * identities, codes.  Pango falls through the list. */
-#define MONO "\"Cascadia Mono\", \"JetBrains Mono\", Consolas, \"DejaVu Sans Mono\", monospace"
-
-static const char *const app_css =
-    "@define-color ai #141b2e;\n"
-    "@define-color ai_mid #1a2338;\n"
-    "@define-color ai_lift #232e49;\n"
-    "@define-color seam #2d3957;\n"
-    "@define-color kinari #ece5d6;\n"
-    "@define-color nezumi #8d96ae;\n"
-    "@define-color kihada #edb146;\n"
-    "@define-color shu #ef5d47;\n"
-    "window, .background { background-color: @ai; color: @kinari; }\n"
-    "decoration { border-radius: 9px 9px 0 0; box-shadow: 0 4px 14px 2px alpha(black, 0.5), 0 0 0 1px @seam; }\n"
-    "window.solid-csd decoration { border-radius: 0; box-shadow: none; border: 1px solid @seam; margin: 0;"
-    "  background-color: @ai; }\n"
-    "window.maximized decoration, window.tiled decoration { border-radius: 0; }\n"
-    "headerbar { background: @ai; background-image: none; border: none; border-bottom: 1px solid @seam;"
-    "  box-shadow: none; min-height: 42px; padding: 0 6px 0 14px; }\n"
-    "headerbar:backdrop { background: @ai; }\n"
-    "headerbar button.titlebutton { color: @nezumi; background: transparent; border: none; box-shadow: none;"
-    "  padding: 4px; }\n"
-    "headerbar button.titlebutton:hover { color: @kinari; background: alpha(@kinari, 0.07); }\n"
-    ".brand { font-weight: 800; font-size: 14px; }\n"
-    "stackswitcher button { background: transparent; border: none; border-radius: 0; box-shadow: none;"
-    "  color: @nezumi; font-weight: 600; padding: 0 13px; margin: 0; min-height: 41px; }\n"
-    "stackswitcher button:hover { color: @kinari; background: transparent; }\n"
-    "stackswitcher button:checked { color: @kinari; background: transparent; box-shadow: inset 0 -2px @kihada; }\n"
-    "stackswitcher button:backdrop { color: alpha(@nezumi, 0.8); }\n"
-    "stackswitcher button:checked:backdrop { color: alpha(@kinari, 0.8); }\n"
-    ".view-title, .h1 { font-size: 19px; font-weight: 700; }\n"
-    ".person { font-size: 21px; font-weight: 700; }\n"
-    ".muted { color: @nezumi; }\n"
-    ".small { font-size: 11.5px; }\n"
-    ".strong { font-weight: 600; }\n"
-    ".mono, .code { font-family: " MONO "; }\n"
-    ".mono { font-size: 12px; }\n"
-    ".num { font-feature-settings: \"tnum\"; }\n"
-    ".tile { background: @ai_mid; border: 1px solid @seam; border-radius: 10px; padding: 14px 16px; }\n"
-    ".tile-title { font-weight: 700; font-size: 13px; }\n"
-    ".listframe { background: @ai_mid; border: 1px solid @seam; border-radius: 10px; }\n"
-    ".dropzone { border: 1px dashed alpha(@nezumi, 0.5); border-radius: 8px; padding: 12px 14px;"
-    "  background: alpha(@ai, 0.6); }\n"
-    ".dropzone.hover { border-color: @kihada; background: alpha(@kihada, 0.07); }\n"
-    ".people { background: @ai_mid; border-right: 1px solid @seam; }\n"
-    ".people list { background: transparent; }\n"
-    ".people row { padding: 7px 10px; margin: 1px 8px; border-radius: 7px; color: @kinari; }\n"
-    ".people row:hover { background: alpha(@kinari, 0.04); }\n"
-    ".people row:selected { background: @ai_lift; color: @kinari; }\n"
-    ".people row:selected .muted { color: alpha(@kinari, 0.72); }\n"
-    ".seal { min-width: 9px; min-height: 9px; border-radius: 2px; background: @kihada; }\n"
-    ".seal.open, .seal.code { background: transparent; border: 1.5px solid @nezumi; min-width: 6px;"
-    "  min-height: 6px; }\n"
-    ".seal.code { border-style: dashed; }\n"
-    ".count { color: @kihada; font-weight: 700; font-size: 11.5px; }\n"
-    ".badge { border-radius: 4px; padding: 0 6px; font-size: 11px; font-weight: 700;"
-    "  background: alpha(@kihada, 0.14); color: @kihada; }\n"
-    ".state { font-weight: 800; font-size: 14px; color: @nezumi; }\n"
-    ".state.on { color: @kihada; }\n"
-    "button { background: @ai_lift; background-image: none; color: @kinari; border: 1px solid @seam;"
-    "  border-radius: 7px; padding: 4px 12px; min-height: 20px; box-shadow: none; text-shadow: none;"
-    "  -gtk-icon-shadow: none; }\n"
-    "button:hover { background: shade(@ai_lift, 1.18); }\n"
-    "button:active, button:checked { background: shade(@ai_lift, 0.88); }\n"
-    "button:disabled { color: alpha(@kinari, 0.32); background: alpha(@ai_lift, 0.45);"
-    "  border-color: alpha(@seam, 0.5); }\n"
-    "button.suggested-action { background: @kinari; color: @ai; border-color: @kinari; font-weight: 700;"
-    "  padding: 4px 18px; }\n"
-    "button.suggested-action:hover { background: #fffaf0; }\n"
-    "button.suggested-action:disabled { background: alpha(@kinari, 0.14); color: alpha(@kinari, 0.4);"
-    "  border-color: transparent; }\n"
-    "button.destructive-action { background: transparent; color: @shu; border-color: alpha(@shu, 0.45); }\n"
-    "button.destructive-action:hover { background: alpha(@shu, 0.1); }\n"
-    "button.flat { background: transparent; border-color: transparent; color: @nezumi; }\n"
-    "button.flat:hover { background: alpha(@kinari, 0.06); color: @kinari; }\n"
-    "button.flat:disabled { background: transparent; color: alpha(@nezumi, 0.4); }\n"
-    "button.small { padding: 0 8px; min-height: 18px; font-size: 11.5px; }\n"
-    "button.flat:checked { background: alpha(@kinari, 0.08); color: @kinari; }\n"
-    ".details-pane { border-top: 1px solid @seam; }\n"
-    "button:focus, switch:focus, stackswitcher button:focus { outline-color: alpha(@kihada, 0.85);"
-    "  outline-style: solid; outline-width: 2px; outline-offset: 1px; }\n"
-    "row:focus { outline-color: alpha(@kihada, 0.7); outline-style: solid; outline-width: 1px;"
-    "  outline-offset: -2px; }\n"
-    "entry, spinbutton { background: @ai; color: @kinari; border: 1px solid @seam; border-radius: 7px;"
-    "  box-shadow: none; caret-color: @kihada; }\n"
-    "entry { padding: 3px 10px; min-height: 26px; }\n"
-    "entry:focus, spinbutton:focus { border-color: @kihada; }\n"
-    "entry:disabled, spinbutton:disabled { color: alpha(@kinari, 0.4); background: alpha(@ai, 0.5); }\n"
-    "spinbutton entry { border: none; background: transparent; min-width: 56px; }\n"
-    "spinbutton button { border: none; background: transparent; color: @nezumi; border-radius: 0; }\n"
-    "spinbutton button:hover { color: @kinari; }\n"
-    "selection, entry selection, label selection { background: alpha(@kihada, 0.35); color: @kinari; }\n"
-    "combobox button { padding: 3px 10px; min-height: 22px; }\n"
-    "menu, .menu, .context-menu { background: @ai_mid; border: 1px solid @seam; padding: 4px; }\n"
-    "menuitem { padding: 6px 12px; border-radius: 6px; color: @kinari; }\n"
-    "menuitem:hover { background: @ai_lift; }\n"
-    "switch { background: @seam; border: none; border-radius: 12px; min-width: 34px; min-height: 18px; }\n"
-    "switch:checked { background: @kihada; }\n"
-    "switch slider { background: @kinari; border: none; border-radius: 50%; min-width: 14px; min-height: 14px;"
-    "  margin: 2px; box-shadow: none; }\n"
-    "progressbar.wire trough { background: transparent; border: none; border-radius: 0; min-height: 2px; }\n"
-    "progressbar.wire progress { background: @kihada; background-image: none; border: none; border-radius: 0;"
-    "  min-height: 2px; }\n"
-    ".footer { background: @ai_mid; border-top: 1px solid @seam; }\n"
-    ".footer-row { padding: 5px 10px 5px 14px; }\n"
-    ".details, .details text { background: #0f1526; color: #a9b3c9; font-family: " MONO "; font-size: 11px; }\n"
-    ".bigcode { font-family: " MONO "; font-size: 22px; font-weight: 700; color: @kihada; }\n"
-    "list { background: transparent; color: @kinari; }\n"
-    "list row { color: @kinari; }\n"
-    "list.rows row { background: transparent; padding: 8px 14px; border-bottom: 1px solid alpha(@seam, 0.55); }\n"
-    "list.rows row:hover { background: alpha(@kinari, 0.025); }\n"
-    ".tag { font-size: 11px; font-weight: 700; color: @shu; }\n"
-    ".error { color: @shu; }\n"
-    ".ok { color: @kihada; }\n"
-    "scrollbar { background: transparent; border: none; }\n"
-    "scrollbar slider { background: alpha(@nezumi, 0.35); border: none; border-radius: 6px; min-width: 5px;"
-    "  min-height: 24px; }\n"
-    "scrollbar slider:hover { background: alpha(@nezumi, 0.6); }\n"
-    "tooltip, tooltip.background { background: @ai_lift; color: @kinari; border: 1px solid @seam; }\n"
-    "separator { background: @seam; min-height: 1px; min-width: 1px; }\n";
-
-/* The same colours for drawing. */
-typedef struct {
-    double r, g, b;
-} rgb_t;
-#define HEX_RGB(h) { ((h) >> 16 & 255) / 255.0, ((h) >> 8 & 255) / 255.0, ((h) & 255) / 255.0 }
-static const rgb_t C_AI = HEX_RGB(0x141b2e), C_SEAM = HEX_RGB(0x2d3957), C_KINARI = HEX_RGB(0xece5d6),
-                   C_KIHADA = HEX_RGB(0xedb146), C_SHU = HEX_RGB(0xef5d47), C_ICON = HEX_RGB(0x182139);
-
-static void set_rgb(cairo_t *cr, rgb_t c, double a)
-{
-    cairo_set_source_rgba(cr, c.r, c.g, c.b, a);
-}
-
-static void rounded(cairo_t *cr, double x, double y, double w, double h, double r)
-{
-    cairo_new_sub_path(cr);
-    cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
-    cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
-    cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
-    cairo_close_path(cr);
-}
-
-/* The delta: an outlined triangle around a solid one (as in
- * packaging/icons/delta-t.svg).  tile: on the app icon's rounded square. */
-static void draw_logo(cairo_t *cr, double size, bool tile)
-{
-    cairo_save(cr);
-    cairo_scale(cr, size / 256.0, size / 256.0);
-    if (tile) {
-        rounded(cr, 8, 8, 240, 240, 56);
-        set_rgb(cr, C_ICON, 1);
-        cairo_fill(cr);
-        rounded(cr, 8.75, 8.75, 238.5, 238.5, 55.25);
-        set_rgb(cr, C_SEAM, 1);
-        cairo_set_line_width(cr, 1.5);
-        cairo_stroke(cr);
-    }
-    set_rgb(cr, C_KIHADA, 1);
-    cairo_move_to(cr, 128, 58);
-    cairo_line_to(cr, 198, 186);
-    cairo_line_to(cr, 58, 186);
-    cairo_close_path(cr);
-    cairo_set_line_width(cr, 20);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    cairo_stroke(cr);
-    cairo_move_to(cr, 128, 122);
-    cairo_line_to(cr, 152, 166);
-    cairo_line_to(cr, 104, 166);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_restore(cr);
-}
-
-static GdkPixbuf *logo_pixbuf(int size)
-{
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
-    cairo_t *cr = cairo_create(s);
-    draw_logo(cr, size, true);
-    cairo_destroy(cr);
-    GdkPixbuf *pb = gdk_pixbuf_get_from_surface(s, 0, 0, size, size);
-    cairo_surface_destroy(s);
-    return pb;
-}
-
-static gboolean on_mark_draw(GtkWidget *w, cairo_t *cr, gpointer d)
-{
-    (void)d;
-    draw_logo(cr, gtk_widget_get_allocated_width(w), false);
-    return FALSE;
-}
-
+#include "metal.h"
 
 /* ---------------------------------------------------------------------
  * State
@@ -450,6 +251,15 @@ static void busy_track(GtkWidget *w)
     g_ptr_array_add(busy_widgets, w);
 }
 
+/* A window's own title bar, with its close button. */
+static void title_bar(GtkWidget *w, const char *title)
+{
+    GtkWidget *hb = gtk_header_bar_new();
+    gtk_header_bar_set_title(GTK_HEADER_BAR(hb), title);
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
+    gtk_window_set_titlebar(GTK_WINDOW(w), hb);
+}
+
 static void message(GtkMessageType type, const char *title, const char *text)
 {
     GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, type,
@@ -462,7 +272,7 @@ static void message(GtkMessageType type, const char *title, const char *text)
 static bool confirm(const char *title, const char *text, const char *yes, bool danger)
 {
     GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-                                          GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", title);
+                                          GTK_MESSAGE_OTHER, GTK_BUTTONS_NONE, "%s", title);
     if (text) gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "%s", text);
     gtk_dialog_add_button(GTK_DIALOG(d), "Cancel", GTK_RESPONSE_CANCEL);
     GtkWidget *b = gtk_dialog_add_button(GTK_DIALOG(d), yes, GTK_RESPONSE_ACCEPT);
@@ -522,8 +332,8 @@ static int out_pipe[2] = { -1, -1 };
  * The wire: a row of identical cells in the footer, as every datagram
  * Delta-T sends is the same size and looks the same.  Dim when idle; one
  * cell sweeps while it waits for the other side; cells flicker at random
- * while data flows (data and decoys cannot be told apart); vermilion after
- * a failure.
+ * while data flows (data and decoys cannot be told apart); red after a
+ * failure.
  * --------------------------------------------------------------------- */
 enum { WIRE_IDLE,
        WIRE_WAIT,
@@ -583,27 +393,29 @@ static gboolean on_wire_draw(GtkWidget *w, cairo_t *cr, gpointer d)
     int head = moving ? (int)(wire.step % (WIRE_CELLS + 5)) : 0;
     for (int i = 0; i < WIRE_CELLS; i++) {
         double x = i * (WIRE_CW + WIRE_GAP), a = 0;
-        rgb_t c = C_KIHADA;
         switch (wire.state) {
         case WIRE_WAIT:
             if (head - i >= 0 && head - i < 4) a = 1.0 - (head - i) * 0.28;
             break;
         case WIRE_LIVE: a = (moving ? wire.on[i] : i % 2 == 0) ? 1 : 0; break;
-        case WIRE_DONE: a = 1; break;
-        case WIRE_FAIL:
-            c = C_SHU;
-            a = 1;
-            break;
+        case WIRE_DONE:
+        case WIRE_FAIL: a = 1; break;
         default: break;
         }
-        set_rgb(cr, C_SEAM, 1);
-        cairo_rectangle(cr, x, y, WIRE_CW, ch);
-        cairo_fill(cr);
-        if (a > 0) {
-            set_rgb(cr, c, a);
-            cairo_rectangle(cr, x, y, WIRE_CW, ch);
-            cairo_fill(cr);
+        smooth_rect(cr, x, y, WIRE_CW, ch, 1.2);
+        set_grey(cr, 0.19, 1);
+        cairo_fill_preserve(cr);
+        if (a > 0 && wire.state == WIRE_FAIL) {
+            set_fault(cr, 1);
+            cairo_fill_preserve(cr);
+        } else if (a > 0) {
+            cairo_save(cr);
+            cairo_clip_preserve(cr);
+            SET_STEEL(cr, y, y + ch, CHROME);
+            cairo_paint_with_alpha(cr, a);
+            cairo_restore(cr);
         }
+        cairo_new_path(cr);
     }
     return FALSE;
 }
@@ -1548,7 +1360,7 @@ static void on_drop(GtkWidget *w, GdkDragContext *ctx, gint x, gint y, GtkSelect
     }
     g_strfreev(uris);
     gtk_drag_finish(ctx, TRUE, FALSE, time);
-    gtk_style_context_remove_class(gtk_widget_get_style_context(snd.drop), "hover");
+    paint_class(snd.drop, "hover", false);
 }
 
 static gboolean on_drag_motion(GtkWidget *w, GdkDragContext *c, gint x, gint y, guint t, gpointer d)
@@ -1559,7 +1371,7 @@ static gboolean on_drag_motion(GtkWidget *w, GdkDragContext *c, gint x, gint y, 
     (void)y;
     (void)t;
     (void)d;
-    add_class(snd.drop, "hover");
+    paint_class(snd.drop, "hover", true);
     return FALSE;
 }
 
@@ -1569,7 +1381,7 @@ static void on_drag_leave(GtkWidget *w, GdkDragContext *c, guint t, gpointer d)
     (void)c;
     (void)t;
     (void)d;
-    gtk_style_context_remove_class(gtk_widget_get_style_context(snd.drop), "hover");
+    paint_class(snd.drop, "hover", false);
 }
 
 static bool lg_is_transfer(const lg_entry_t *e)
@@ -1607,10 +1419,8 @@ static void person_show(void)
     if (reach) dt3_hostport(c->host, c->port, hp, sizeof(hp));
     if (paired) dt3_id_fp(c->pk, fp);
     label_text(pp.name, c ? c->alias : "Someone with a code");
-    GtkStyleContext *sc = gtk_widget_get_style_context(pp.seal);
-    gtk_style_context_remove_class(sc, "open");
-    gtk_style_context_remove_class(sc, "code");
-    if (!paired) gtk_style_context_add_class(sc, c ? "open" : "code");
+    paint_class(pp.seal, "open", !paired && c);
+    paint_class(pp.seal, "code", !paired && !c);
     label_text(pp.state, paired ? "Paired" : c ? "Address only" : "Not in your contacts: both sides type the same one-time code");
     gtk_widget_set_tooltip_text(pp.state, paired ? "No code needed: its identity key is checked on every transfer"
                                           : c   ? "Each transfer needs a one-time code. Pair to stop needing one."
@@ -1647,6 +1457,7 @@ static void person_show(void)
 static GtkWidget *people_row(const char *alias, const char *title, const char *sub, const char *seal, int queued)
 {
     GtkWidget *row = gtk_list_box_row_new(), *h = hbox(10), *txt = vbox(1), *s = hbox(0);
+    add_class(row, "person-row");
     add_class(s, "seal");
     if (seal) add_class(s, seal);
     gtk_widget_set_valign(s, GTK_ALIGN_CENTER);
@@ -1702,9 +1513,7 @@ static void people_fill(void)
 
     mpcp_contact_t *tmp[MAX_CONTACTS];
     gtk_widget_set_visible(pp.any, dt3_paired_list(tmp, false) > 0);
-    GtkStyleContext *pc = gtk_widget_get_style_context(pp.pair);
-    if (contact_count) gtk_style_context_remove_class(pc, "suggested-action");
-    else gtk_style_context_add_class(pc, "suggested-action");
+    paint_class(pp.pair, "suggested-action", !contact_count);
     uint8_t sk[64], pk[32];
     if (dt3_identity(&g_cfg, sk, pk) == MPCP_OK) {
         char fp[20];
@@ -1963,6 +1772,7 @@ static bool ask_two(const char *title, const char *l1, char *v1, size_t c1, cons
                                                "Cancel", GTK_RESPONSE_CANCEL, ok, GTK_RESPONSE_ACCEPT, NULL);
     add_class(gtk_dialog_get_widget_for_response(GTK_DIALOG(d), GTK_RESPONSE_ACCEPT), "suggested-action");
     gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_ACCEPT);
+    title_bar(d, title);
     GtkWidget *box = vbox(10), *e1 = NULL, *e2 = NULL;
     gtk_container_set_border_width(GTK_CONTAINER(box), 18);
     if (l1) {
@@ -2262,10 +2072,7 @@ static void pair_open(GtkButton *b, gpointer d)
     gtk_window_set_default_size(GTK_WINDOW(pr.win), 520, -1);
     gtk_window_set_resizable(GTK_WINDOW(pr.win), FALSE);
     gtk_window_set_position(GTK_WINDOW(pr.win), GTK_WIN_POS_CENTER_ON_PARENT);
-    GtkWidget *hb = gtk_header_bar_new();
-    gtk_header_bar_set_title(GTK_HEADER_BAR(hb), "Pair a device");
-    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
-    gtk_window_set_titlebar(GTK_WINDOW(pr.win), hb);
+    title_bar(pr.win, "Pair a device");
     g_signal_connect(pr.win, "destroy", G_CALLBACK(pair_destroyed), NULL);
     pr.stack = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(pr.stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
@@ -2287,6 +2094,7 @@ static void pair_open(GtkButton *b, gpointer d)
     p = pair_page("Your pairing code", "Type this on the other device (or send it over a secure messenger). It works once.");
     pr.code_lbl = label("", "bigcode");
     gtk_label_set_selectable(GTK_LABEL(pr.code_lbl), TRUE);
+    gtk_widget_set_can_focus(pr.code_lbl, FALSE); /* else it opens with all of it selected */
     gtk_box_pack_start(GTK_BOX(p), pr.code_lbl, FALSE, FALSE, 6);
     GtkWidget *cp = button("Copy code", NULL, G_CALLBACK(pair_copy_code), NULL);
     gtk_widget_set_halign(cp, GTK_ALIGN_START);
@@ -3643,14 +3451,15 @@ static GtkWidget *build_footer(void)
 }
 
 /* ---------------------------------------------------------------------
- * Start-up: noise - a field of identical cells, all a sniffer gets to see
- * - out of which the delta locks in, then the app.  About 1.2 s; a click or
- * a key skips to the end; not shown when the desktop turns animations off.
+ * Start-up: noise - a field of identical cells, all a sniffer gets to see.
+ * The delta locks in out of it, the cells fuse into steel, light runs over
+ * it once, then the app.  About 1.4 s; a click or a key skips to the end;
+ * not shown when the desktop turns animations off.
  * --------------------------------------------------------------------- */
 #define SP_PITCH 8
 #define SP_CELL 6
-#define SP_FADE_MS 980.0
-#define SP_END_MS 1260.0
+#define SP_FADE_MS 1140.0
+#define SP_END_MS 1400.0
 
 static struct {
     GtkWidget *area;
@@ -3658,7 +3467,7 @@ static struct {
     int w, h, cols, rows;
     float *r;      /* per cell: when it first shows, 0..1 */
     uint8_t *mark; /* per cell: part of the delta */
-    uint8_t *lv;   /* per cell, this frame: 0 off, 1..8 noise, 9..16 gold */
+    uint8_t *lv;   /* per cell, this frame: 0 off, 1..8 noise, 9..16 locked */
     double mx, my, ms;
 } sp;
 
@@ -3672,32 +3481,15 @@ static float sp_hash(uint32_t x)
     return (float)(x & 0xffffffU) / 16777216.0f;
 }
 
-/* Distance from p to the segment a-b. */
-static double sp_seg(double px, double py, const double *a, const double *b)
+/* How far t is from a to b, eased, 0..1. */
+static double sp_ease(double t, double a, double b)
 {
-    double vx = b[0] - a[0], vy = b[1] - a[1], wx = px - a[0], wy = py - a[1];
-    double t = (vx * wx + vy * wy) / (vx * vx + vy * vy);
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    double dx = wx - t * vx, dy = wy - t * vy;
-    return sqrt(dx * dx + dy * dy);
-}
-
-static bool sp_in(double px, double py, const double *v)
-{
-    bool neg = false, pos = false;
-    for (int i = 0; i < 3; i++) {
-        const double *a = v + 2 * i, *b = v + 2 * ((i + 1) % 3);
-        double c = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
-        neg |= c < 0;
-        pos |= c > 0;
-    }
-    return !(neg && pos);
+    double x = CLAMP((t - a) / (b - a), 0, 1);
+    return x * x * (3 - 2 * x);
 }
 
 static void sp_layout(int w, int h)
 {
-    /* the icon's geometry, on a 256 grid */
-    static const double outer[6] = { 128, 58, 198, 186, 58, 186 }, inner[6] = { 128, 122, 152, 166, 104, 166 };
     sp.w = w;
     sp.h = h;
     sp.cols = w / SP_PITCH + 1;
@@ -3709,49 +3501,47 @@ static void sp_layout(int w, int h)
     sp.r = g_new(float, n);
     sp.mark = g_new0(uint8_t, n);
     sp.lv = g_new0(uint8_t, n);
-    sp.ms = CLAMP(MIN(w, h) * 0.5, 140.0, 300.0);
+    sp.ms = CLAMP(MIN(w, h) * 0.62, 160.0, 360.0);
     sp.mx = (w - sp.ms) / 2;
     sp.my = (h - sp.ms) / 2 - sp.ms * 0.06;
-    for (int j = 0; j < sp.rows; j++)
-        for (int i = 0; i < sp.cols; i++) {
-            size_t k = (size_t)j * (size_t)sp.cols + (size_t)i;
-            double u = (i * SP_PITCH + SP_PITCH / 2.0 - sp.mx) * 256.0 / sp.ms;
-            double v = (j * SP_PITCH + SP_PITCH / 2.0 - sp.my) * 256.0 / sp.ms, d = 1e9;
-            for (int e = 0; e < 3; e++) d = MIN(d, sp_seg(u, v, outer + 2 * e, outer + 2 * ((e + 1) % 3)));
-            sp.mark[k] = d <= 11.0 || sp_in(u, v, inner);
-            sp.r[k] = sp_hash((uint32_t)k * 2654435761U + 17U);
-        }
+    for (size_t k = 0; k < n; k++) sp.r[k] = sp_hash((uint32_t)k * 2654435761U + 17U);
+    /* the delta drawn with a pixel per cell says which cells are its own */
+    cairo_surface_t *grid = cairo_image_surface_create(CAIRO_FORMAT_A8, sp.cols, sp.rows);
+    cairo_t *cr = cairo_create(grid);
+    cairo_scale(cr, 1.0 / SP_PITCH, 1.0 / SP_PITCH);
+    cairo_translate(cr, sp.mx, sp.my);
+    cairo_scale(cr, sp.ms / 256.0, sp.ms / 256.0);
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+    delta_outline(cr);
+    cairo_fill(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(grid);
+    const uint8_t *px = cairo_image_surface_get_data(grid);
+    const size_t stride = (size_t)cairo_image_surface_get_stride(grid);
+    for (size_t k = 0; px && k < n; k++)
+        sp.mark[k] = px[k / (size_t)sp.cols * stride + k % (size_t)sp.cols] >= 110;
+    cairo_surface_destroy(grid);
 }
 
-static gboolean sp_draw(GtkWidget *w, cairo_t *cr, gpointer d)
+/* The cells, as they are t ms in. */
+static void sp_cells(cairo_t *cr, double t)
 {
-    (void)d;
-    int W = gtk_widget_get_allocated_width(w), H = gtk_widget_get_allocated_height(w);
-    if (W != sp.w || H != sp.h) sp_layout(W, H);
-    double t = sp.t0 ? (double)(sp.now - sp.t0) / 1000.0 : 0;
-    double fade = t < SP_FADE_MS ? 1 : 1 - (t - SP_FADE_MS) / (SP_END_MS - SP_FADE_MS);
-    fade = fade < 0 ? 0 : fade * fade * (3 - 2 * fade);
-    double noise = t < 480 ? 1 : t > 860 ? 0 : 1 - (t - 480) / 380;
+    double noise = 1 - sp_ease(t, 440, 760);
     size_t n = (size_t)sp.cols * (size_t)sp.rows;
     uint32_t frame = (uint32_t)(t / 70.0);
     for (size_t k = 0; k < n; k++) {
-        double r = sp.r[k], lock = 360.0 + r * 380.0;
+        double r = sp.r[k], lock = 340.0 + r * 300.0;
         uint8_t lv = 0;
-        if (t >= r * 420.0) {
+        if (t >= r * 400.0) {
             if (sp.mark[k] && t >= lock) {
-                double g = MIN(1.0, (t - lock) / 140.0);
-                lv = (uint8_t)(9 + (int)(g * 7.0 + 0.5));
+                lv = (uint8_t)(9 + (int)(MIN(1.0, (t - lock) / 120.0) * 7.0 + 0.5));
             } else {
                 double a = (0.25 + 0.75 * sp_hash((uint32_t)k ^ (frame * 0x9e3779b9U))) * (sp.mark[k] ? 1 : noise);
-                int q = (int)(a * 8.0);
-                lv = (uint8_t)(q > 8 ? 8 : q);
+                lv = (uint8_t)MIN(8, (int)(a * 8.0));
             }
         }
         sp.lv[k] = lv;
     }
-    cairo_push_group(cr);
-    set_rgb(cr, C_AI, 1);
-    cairo_paint(cr);
     const double off = (SP_PITCH - SP_CELL) / 2.0;
     for (int lv = 1; lv <= 16; lv++) {
         bool any = false;
@@ -3762,11 +3552,52 @@ static gboolean sp_draw(GtkWidget *w, cairo_t *cr, gpointer d)
             any = true;
         }
         if (!any) continue;
-        if (lv <= 8) set_rgb(cr, C_KINARI, lv / 8.0 * 0.22);
-        else set_rgb(cr, C_KIHADA, (lv - 8) / 8.0);
+        set_grey(cr, lv <= 8 ? 0.8 : 0.92, lv <= 8 ? lv / 8.0 * 0.26 : (lv - 8) / 8.0);
         cairo_fill(cr);
     }
-    if (t > 640) {
+}
+
+/* The finished delta, with a band of light at `at` (0..1) of its way over. */
+static void sp_steel(cairo_t *cr, double at)
+{
+    cairo_save(cr);
+    cairo_translate(cr, sp.mx, sp.my);
+    cairo_scale(cr, sp.ms / 256.0, sp.ms / 256.0);
+    draw_delta(cr, true);
+    if (at > 0 && at < 1) {
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        delta_outline(cr);
+        cairo_clip(cr);
+        double x = -20 + at * 300;
+        cairo_pattern_t *p = cairo_pattern_create_linear(x - 38, 96, x + 38, 134);
+        cairo_pattern_add_color_stop_rgba(p, 0, 1, 1, 1, 0);
+        cairo_pattern_add_color_stop_rgba(p, 0.5, 1, 1, 1, 1);
+        cairo_pattern_add_color_stop_rgba(p, 1, 1, 1, 1, 0);
+        cairo_set_source(cr, p);
+        cairo_paint(cr);
+        cairo_pattern_destroy(p);
+    }
+    cairo_restore(cr);
+}
+
+static gboolean sp_draw(GtkWidget *w, cairo_t *cr, gpointer d)
+{
+    (void)d;
+    int W = gtk_widget_get_allocated_width(w), H = gtk_widget_get_allocated_height(w);
+    if (W != sp.w || H != sp.h) sp_layout(W, H);
+    double t = sp.t0 ? (double)(sp.now - sp.t0) / 1000.0 : 0;
+    double steel = sp_ease(t, 640, 840);
+    cairo_push_group(cr);
+    set_grey(cr, 0, 1); /* @ground */
+    cairo_paint(cr);
+    if (steel < 1) sp_cells(cr, t);
+    if (steel > 0) {
+        cairo_push_group(cr);
+        sp_steel(cr, sp_ease(t, 780, 1180));
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, steel);
+    }
+    if (t > 700) {
         PangoLayout *pl = gtk_widget_create_pango_layout(w, "Delta-T");
         PangoFontDescription *fd = pango_font_description_copy(
             pango_context_get_font_description(gtk_widget_get_pango_context(w)));
@@ -3775,14 +3606,14 @@ static gboolean sp_draw(GtkWidget *w, cairo_t *cr, gpointer d)
         pango_layout_set_font_description(pl, fd);
         int lw, lh;
         pango_layout_get_pixel_size(pl, &lw, &lh);
-        cairo_move_to(cr, (W - lw) / 2.0, sp.my + sp.ms * 0.80);
-        set_rgb(cr, C_KINARI, MIN(1.0, (t - 640) / 240.0));
+        cairo_move_to(cr, (W - lw) / 2.0, sp.my + sp.ms * 0.86);
+        set_grey(cr, 0.96, sp_ease(t, 700, 900));
         pango_cairo_show_layout(cr, pl);
         pango_font_description_free(fd);
         g_object_unref(pl);
     }
     cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, fade);
+    cairo_paint_with_alpha(cr, 1 - sp_ease(t, SP_FADE_MS, SP_END_MS));
     return TRUE;
 }
 
@@ -3937,17 +3768,7 @@ static void on_activate(GtkApplication *app, gpointer d)
         gtk_window_present(GTK_WINDOW(win));
         return;
     }
-    GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css, app_css, -1, NULL);
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
-                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(css);
-    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
-    GList *icons = NULL;
-    static const int sizes[] = { 16, 24, 32, 48, 64, 128, 256 };
-    for (size_t i = 0; i < G_N_ELEMENTS(sizes); i++) icons = g_list_append(icons, logo_pixbuf(sizes[i]));
-    gtk_window_set_default_icon_list(icons);
-    g_list_free_full(icons, g_object_unref);
+    look_init();
     build_window(app);
     g_timeout_add(120, progress_tick, NULL);
     if (g_getenv("DELTA_T_SMOKE")) g_timeout_add(1500, smoke_quit, NULL);

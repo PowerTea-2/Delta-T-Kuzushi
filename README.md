@@ -143,7 +143,7 @@ On Windows, run `make` in the *MSYS2 UCRT64* shell. `packaging/windows/bundle.sh
 
 Start **Delta-T** from your app launcher or the Start menu. It opens with a short animation; a click or a key skips it, and it is left out when your desktop turns animations off.
 
-- **People.** Your contacts are on the left, with *Someone with a code* for everyone else. A gold square marks a paired contact. Pick one to send to them, wait for them, and see what passed between you.
+- **People.** Your contacts are on the left, with *Someone with a code* for everyone else. A steel seal marks a paired contact; a contact with only an address has an outline. Pick one to send to them, wait for them, and see what passed between you.
 - **Send.** Drop a file or folder on the page, or choose one, then press **Send**. For *Someone with a code*, type their address and a one-time code: press **New** and pass the code on.
 - **Receive.** Press **Wait for &lt;name&gt;**, or **Wait for any contact** above the list. For *Someone with a code*, both sides type the same code. The addresses to give the sender appear at the bottom of the window.
 - **Collect from a server.** For a paired contact with an address, **Collect** fetches what their server queued for you, oldest first: everything, or with the switch off only the oldest item. The bottom bar says when nothing is queued, or when the server does not answer.
