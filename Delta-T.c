@@ -258,7 +258,9 @@ typedef enum {
     MPCP_ERR_NAT = -10,
     MPCP_ERR_ABORTED = -11,
     MPCP_ERR_NOSPACE = -12,
-    MPCP_ERR_CONFINE = -13, /* the lowest */
+    MPCP_ERR_CONFINE = -13,
+    MPCP_ERR_VERSION = -14,
+    MPCP_ERR_MIDDLE = -15, /* the lowest */
 } mpcp_err_t;
 
 extern const char *mpcp_strerror(mpcp_err_t err);
@@ -519,6 +521,8 @@ const char *mpcp_strerror(mpcp_err_t err)
     case MPCP_ERR_ABORTED: return "the other side stopped the transfer";
     case MPCP_ERR_NOSPACE: return "not enough free disk space on the receiving side";
     case MPCP_ERR_CONFINE: return "the session could not be sandboxed";
+    case MPCP_ERR_VERSION: return "the other device runs a different Delta-T version, or is not pairing";
+    case MPCP_ERR_MIDDLE: return "the other device changed its values midway - someone may be in between";
     default: return "unknown error";
     }
 }
@@ -548,6 +552,8 @@ static void mpcp_perror(const char *stage, int rc)
     case MPCP_ERR_ALLOC: hint = "out of memory"; break;
     case MPCP_ERR_UNSUPPORTED: hint = "this system lacks a needed feature"; break;
     case MPCP_ERR_PARAM: hint = "invalid input"; break;
+    case MPCP_ERR_VERSION: hint = "update Delta-T on both devices, then pair again with a new code"; break;
+    case MPCP_ERR_MIDDLE: hint = "nothing was saved - pair again with a new code, over a channel you trust"; break;
     default: break;
     }
     if (hint) {
@@ -2059,6 +2065,7 @@ static char *expand_tilde(const char *path, char *buf, size_t bufsz)
  *    address a way to kill transfers.
  * ========================================================================= */
 #define DT3_VERSION   5u
+#define DT3_PAIR_VERSION 6u /* pairing: with commitments; contacts from before stay valid */
 #define DT3_WIRE      1280u /* bytes per datagram  */
 #define DT3_NONCE     24u
 #define DT3_TAG       16u
@@ -2068,7 +2075,7 @@ static char *expand_tilde(const char *path, char *buf, size_t bufsz)
 #define DT3_WIN       8192u              /* packets in flight   */
 #define DT3_TXQ       (DT3_WIN * 4u)
 #define DT3_REPLAY    8192u /* replay window, packets: as many as can be in flight */
-/* role, version, flags, 0 | eph | nonce | nonce seen | time | signature */
+/* role, version, flags, 0 (pairing: see dt3_send_hello) | eph | nonce | nonce seen | time | signature */
 #define DT3_HELLO_LEN (4u + 32u + 32u + 32u + 8u + 64u)
 #define DT3_IDLE_NS   (45ULL * 1000000000ULL) /* peer silence limit  */
 #define DT3_MAX_RETX  60u
@@ -2083,7 +2090,8 @@ enum {
     DT3_T_FIN,
     DT3_T_FIN_ACK,
     DT3_T_ABORT,
-    DT3_T_PAIR
+    DT3_T_PAIR_COMMIT = 11, /* 10: pairing before version 6 */
+    DT3_T_PAIR_REVEAL
 };
 
 enum { DT3_ROLE_SENDER = 1,
@@ -2472,6 +2480,8 @@ typedef struct {
     uint64_t rx_top; /* 1 + highest counter accepted, 0 = none yet */
     uint64_t rx_win[DT3_REPLAY / 64u];
     bool role_clash, bad_sig, ver_clash, stale_hello;
+    bool pairing; /* HELLOs carry the version of pairing */
+    uint32_t hellos; /* ... sent so far */
     bool tripped;
     uint32_t loss_ppm; /* test hook: simulated packet loss    */
 } dt3_link_t;
@@ -3099,7 +3109,13 @@ static void dt3_send_hello(dt3_link_t *L)
     uint8_t b[DT3_HELLO_LEN];
     memset(b, 0, sizeof(b));
     b[0] = L->is_sender ? DT3_ROLE_SENDER : DT3_ROLE_RECEIVER;
-    b[1] = DT3_VERSION;
+    b[1] = L->pairing ? DT3_PAIR_VERSION : DT3_VERSION;
+    if (L->pairing && !L->have_keys && !L->ver_clash && ++L->hellos % 5u == 0) {
+        /* A device from before version 6 that waits says nothing to ours.
+         * Ask in its own, marked: only to tell the user what is wrong. */
+        b[1] = DT3_VERSION;
+        b[3] = DT3_PAIR_VERSION;
+    }
     b[2] = L->ed_auth ? 1u : 0u;
     memcpy(b + 4, L->eph_pk, 32);
     memcpy(b + 36, L->my_nonce, 32);
@@ -3163,8 +3179,13 @@ static bool dt3_on_hello(dt3_link_t *L, const uint8_t *b, size_t blen,
                          const dt3_addr_t *from)
 {
     if (blen < DT3_HELLO_LEN) return false;
-    if (b[1] != DT3_VERSION) {
+    if (L->pairing && b[1] == DT3_VERSION && b[3] == DT3_PAIR_VERSION) return false; /* it pairs as we do */
+    if (b[1] != (L->pairing ? DT3_PAIR_VERSION : DT3_VERSION)) {
         L->ver_clash = true;
+        if (L->pairing && !L->have_keys) { /* it is told, see dt3_handshake */
+            L->peer = *from;
+            L->peer_known = true;
+        }
         return false;
     }
     uint8_t my_role = L->is_sender ? DT3_ROLE_SENDER : DT3_ROLE_RECEIVER;
@@ -3378,6 +3399,10 @@ static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
     uint64_t deadline = timeout_s ? start + (uint64_t)timeout_s * 1000000000ULL : UINT64_MAX;
     while (!(L->have_keys && L->confirmed)) {
         if (g_dt3_interrupted) return MPCP_ERR_IO;
+        if (L->pairing && L->ver_clash && !L->have_keys) {
+            for (int i = 0; i < 3; i++) dt3_send_hello(L); /* so that the other side can tell, too */
+            return MPCP_ERR_VERSION;
+        }
         uint64_t now = mpcp_now_ns();
         if (now >= deadline) {
             if (L->ver_clash)
@@ -8138,7 +8163,7 @@ static void ut_link(void)
     const char marker[] = "PLAINTEXT-MARKER-0123456789";
     uint8_t w[2048];
     bool sizes_ok = true, leak = false;
-    uint8_t types[] = { DT3_T_DATA, DT3_T_GHOST, DT3_T_ACK, DT3_T_FIN, DT3_T_PAIR };
+    uint8_t types[] = { DT3_T_DATA, DT3_T_GHOST, DT3_T_ACK, DT3_T_FIN, DT3_T_PAIR_COMMIT, DT3_T_PAIR_REVEAL };
     for (size_t i = 0; i < sizeof(types); i++) {
         dt3_send(&S, types[i], 0, 7, marker, sizeof(marker));
         ssize_t n = ut_raw_recv(spy, w, sizeof(w), 500);
@@ -9018,6 +9043,7 @@ static void ut_upnp(void)
 #endif
 
 static void ut_picker(void); /* after the picker, further down */
+static void ut_pairing(void); /* after the pairing */
 #ifndef _WIN32
 static void ut_server(void); /* after the server loop */
 #endif
@@ -9044,6 +9070,7 @@ static int main_test(void)
     ut_paths();
     ut_config();
     ut_picker();
+    ut_pairing();
     ut_sandbox();
 #ifndef _WIN32
     ut_firewall();
@@ -10225,68 +10252,114 @@ static void ut_picker(void)
  * Pairing: once, over a one-time PSK session, both sides exchange their
  * identity keys and agree a 256-bit pair secret.  A 12-digit safety code
  * derived from the session lets both people confirm nobody sat between.
+ *
+ * Someone in between who knows the one-time code must not get to see both
+ * sides' values before choosing its own: it could search for ones that
+ * make the two safety codes equal.  So each side first sends a commitment
+ * to its values, and the values only once it holds the other side's
+ * commitment.  That leaves one blind guess, 1 in 10^12.  Values that do
+ * not fit their commitment end the pairing.
  * --------------------------------------------------------------------- */
+#define DT3_PAIR_VALUES 66u /* identity key | random | port */
+
+/* The commitment of the side in this role, good for this session only. */
+static void dt3_pair_commit(uint8_t out[32], const dt3_link_t *L, uint8_t role, const uint8_t v[DT3_PAIR_VALUES])
+{
+    uint8_t ctx[1 + DT3_PAIR_VALUES];
+    ctx[0] = role;
+    memcpy(ctx + 1, v, DT3_PAIR_VALUES);
+    dt3_kdf(out, L->sec->exporter, "dt3 pair commit v1", ctx, sizeof(ctx));
+    sodium_memzero(ctx, sizeof(ctx));
+}
+
 static int dt3_pair_exchange(dt3_link_t *L, const uint8_t my_pk[32], uint16_t my_port,
                              dt3_pairing_t *out)
 {
-    uint8_t contrib[32], peer_pk[32] = { 0 }, peer_contrib[32] = { 0 };
-    randombytes_buf(contrib, sizeof(contrib));
-    uint16_t peer_port = 0;
-    bool have = false, peer_has = false;
-    int linger = -1;
+    uint8_t mine[DT3_PAIR_VALUES + 1], theirs[DT3_PAIR_VALUES] = { 0 }; /* mine: and "I have yours" */
+    uint8_t my_commit[32], peer_commit[32] = { 0 }, check[32];
+    const uint8_t my_role = L->is_sender ? DT3_ROLE_SENDER : DT3_ROLE_RECEIVER;
+    const uint8_t peer_role = L->is_sender ? DT3_ROLE_RECEIVER : DT3_ROLE_SENDER;
+    memcpy(mine, my_pk, 32);
+    randombytes_buf(mine + 32, 32);
+    dt3_put16(mine + 64, my_port);
+    dt3_pair_commit(my_commit, L, my_role, mine);
+    bool committed = false, have = false, peer_has = false, done = false;
+    int linger = -1, rc = MPCP_OK;
     uint64_t t0 = mpcp_now_ns(), last = 0;
     L->locked = true;
-    while (mpcp_now_ns() - t0 < 30000000000ULL) {
-        if (g_dt3_interrupted) return MPCP_ERR_IO;
+    while (rc == MPCP_OK && !done) {
         uint64_t now = mpcp_now_ns();
-        if (now - last > 200000000ULL) {
-            uint8_t b[67];
-            memcpy(b, my_pk, 32);
-            memcpy(b + 32, contrib, 32);
-            dt3_put16(b + 64, my_port);
-            b[66] = have ? 1u : 0u;
-            (void)dt3_send(L, DT3_T_PAIR, 0, 0, b, sizeof(b));
-            sodium_memzero(b, sizeof(b));
+        if (g_dt3_interrupted) rc = MPCP_ERR_IO;
+        else if (now - t0 > 30000000000ULL) rc = MPCP_ERR_TIMEOUT;
+        if (rc != MPCP_OK) break;
+        if (now - last > (linger > 0 ? 40000000ULL : 200000000ULL)) {
+            /* the other side shows its values only once it has our commitment */
+            if (!have) (void)dt3_send(L, DT3_T_PAIR_COMMIT, 0, 0, my_commit, sizeof(my_commit));
+            mine[DT3_PAIR_VALUES] = have ? 1u : 0u;
+            if (committed) (void)dt3_send(L, DT3_T_PAIR_REVEAL, 0, 0, mine, sizeof(mine));
             last = now;
-            if (linger > 0 && --linger == 0) break;
+            done = linger > 0 && --linger == 0;
         }
         dt3_pkt_t pk;
-        int r = dt3_rx(L, 50000000ULL, &pk);
-        if (r < 0) return r;
-        if (r == 1 && pk.type == DT3_T_PAIR && pk.blen >= 67) {
-            memcpy(peer_pk, pk.body, 32);
-            memcpy(peer_contrib, pk.body + 32, 32);
-            peer_port = dt3_get16(pk.body + 64);
+        int r = done ? 0 : dt3_rx(L, 50000000ULL, &pk);
+        if (r < 0) rc = r;
+        if (r != 1) continue;
+        if (pk.type == DT3_T_PAIR_COMMIT && pk.blen >= sizeof(peer_commit)) {
+            if (!committed) {
+                memcpy(peer_commit, pk.body, sizeof(peer_commit));
+                committed = true;
+                last = 0;
+            } else if (sodium_memcmp(peer_commit, pk.body, sizeof(peer_commit)) != 0) {
+                rc = MPCP_ERR_MIDDLE;
+            }
+        } else if (pk.type == DT3_T_PAIR_REVEAL && pk.blen >= sizeof(mine) && committed) {
+            /* one that overtook its commitment is dropped: it comes again */
+            dt3_pair_commit(check, L, peer_role, pk.body);
+            if (sodium_memcmp(check, peer_commit, sizeof(check)) != 0) rc = MPCP_ERR_MIDDLE;
+            if (!have) last = 0;
+            memcpy(theirs, pk.body, sizeof(theirs));
             have = true;
-            if (pk.body[66] & 1u) peer_has = true;
-            sodium_memzero(pk.body, 67);
-        } else if (r == 1 && pk.type == DT3_T_ABORT) {
-            return MPCP_ERR_IO;
+            if (pk.body[DT3_PAIR_VALUES] & 1u) peer_has = true;
+        } else if (pk.type == DT3_T_ABORT) {
+            rc = MPCP_ERR_IO;
         }
-        if (have && peer_has && linger < 0) linger = 3; /* let the peer finish too */
+        sodium_memzero(&pk, sizeof(pk));
+        if (have && peer_has && linger < 0) linger = 10; /* let the peer finish too */
     }
-    if (!(have && peer_has)) return MPCP_ERR_TIMEOUT;
-    if (sodium_memcmp(peer_pk, my_pk, 32) == 0) return MPCP_ERR_PROTO;
-    uint8_t ctx[128];
-    memcpy(ctx, L->is_sender ? my_pk : peer_pk, 32);
-    memcpy(ctx + 32, L->is_sender ? peer_pk : my_pk, 32);
-    memcpy(ctx + 64, L->is_sender ? contrib : peer_contrib, 32);
-    memcpy(ctx + 96, L->is_sender ? peer_contrib : contrib, 32);
-    uint8_t code[32];
-    dt3_kdf(out->secret, L->sec->exporter, "dt3 pair secret v1", ctx, sizeof(ctx));
-    dt3_kdf(code, L->sec->exporter, "dt3 pair code v1", ctx, sizeof(ctx));
-    uint64_t v = 0;
-    for (int i = 0; i < 8; i++) v = (v << 8) | code[i];
-    v %= 1000000000000ULL;
-    snprintf(out->code, sizeof(out->code), "%04u %04u %04u", (unsigned)(v / 100000000ULL),
-             (unsigned)(v / 10000ULL % 10000ULL), (unsigned)(v % 10000ULL));
-    memcpy(out->pk, peer_pk, 32);
-    out->port = peer_port ? peer_port : 10000;
-    sodium_memzero(ctx, sizeof(ctx));
-    sodium_memzero(code, sizeof(code));
-    sodium_memzero(contrib, sizeof(contrib));
-    sodium_memzero(peer_contrib, sizeof(peer_contrib));
-    return MPCP_OK;
+    if (rc == MPCP_OK && sodium_memcmp(theirs, my_pk, 32) == 0) rc = MPCP_ERR_PROTO;
+    if (rc == MPCP_OK) {
+        const uint8_t *snd = L->is_sender ? mine : theirs, *rcv = L->is_sender ? theirs : mine;
+        uint8_t ctx[128], code[32];
+        memcpy(ctx, snd, 32);
+        memcpy(ctx + 32, rcv, 32);
+        memcpy(ctx + 64, snd + 32, 32);
+        memcpy(ctx + 96, rcv + 32, 32);
+        dt3_kdf(out->secret, L->sec->exporter, "dt3 pair secret v1", ctx, sizeof(ctx));
+        dt3_kdf(code, L->sec->exporter, "dt3 pair code v1", ctx, sizeof(ctx));
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v = (v << 8) | code[i];
+        v %= 1000000000000ULL;
+        snprintf(out->code, sizeof(out->code), "%04u %04u %04u", (unsigned)(v / 100000000ULL),
+                 (unsigned)(v / 10000ULL % 10000ULL), (unsigned)(v % 10000ULL));
+        memcpy(out->pk, theirs, 32);
+        out->port = dt3_get16(theirs + 64);
+        if (!out->port) out->port = 10000;
+        sodium_memzero(ctx, sizeof(ctx));
+        sodium_memzero(code, sizeof(code));
+    }
+    sodium_memzero(mine, sizeof(mine));
+    sodium_memzero(theirs, sizeof(theirs));
+    return rc;
+}
+
+/* Handshake and exchange with the other device.  Its version is that of
+ * pairing: a device from before the commitments is refused at once. */
+static int dt3_pair_session(dt3_link_t *L, uint32_t timeout_s, const uint8_t my_pk[32], uint16_t my_port,
+                            dt3_pairing_t *out)
+{
+    L->pairing = true;
+    int rc = dt3_handshake(L, timeout_s);
+    return rc == MPCP_OK ? dt3_pair_exchange(L, my_pk, my_port, out) : rc;
 }
 
 /* The network half of pairing: a session on the one-time code in cfg->psk
@@ -10807,8 +10880,7 @@ static void dt3_job_do(dt3_job_t *J, dt3_link_t *L, const dt3_server_t *sv, dt3_
         snprintf(O->saved, sizeof(O->saved), "%s", J->s.saved);
         break;
     case DT3_JOB_PAIR:
-        O->rc = dt3_handshake(L, J->s.timeout_s);
-        if (O->rc == MPCP_OK) O->rc = dt3_pair_exchange(L, J->my_pk, J->cfg.port_base, &O->pair);
+        O->rc = dt3_pair_session(L, J->s.timeout_s, J->my_pk, J->cfg.port_base, &O->pair);
         break;
     case DT3_JOB_SERVER: O->rc = dt3_server_loop(sv); break;
     }
@@ -11030,7 +11102,7 @@ static bool dt3_host_msg(dt3_host_t *H, const dt3_msg_t *msg, size_t size)
     m.what[sizeof(m.what) - 1] = m.name[sizeof(m.name) - 1] = '\0';
     m.text[sizeof(m.text) - 1] = m.path[sizeof(m.path) - 1] = '\0';
     if ((m.type == DT3_M_READY) == H->ready || H->done) return false; /* once, and first */
-    if (m.rc > 0 || m.rc < MPCP_ERR_CONFINE) return false;
+    if (m.rc > 0 || m.rc < MPCP_ERR_MIDDLE) return false;
     if (m.addr.sin6_family != AF_INET6 && m.addr.sin6_family != 0) return false;
     const dt3_addr_t *addr = m.addr.sin6_family ? &m.addr : NULL;
     char text[sizeof(m.text)];
@@ -11439,6 +11511,147 @@ static void dt3_job_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3
 #endif
 }
 
+/* Pairing on loopback, with another device or with someone in between. */
+typedef struct {
+    dt3_link_t L;
+    uint8_t pk[32];
+    dt3_pairing_t P;
+    int rc;
+    double took;
+} ut_pair_t;
+
+static void *ut_pair_thread(void *arg)
+{
+    ut_pair_t *u = arg;
+    uint64_t t0 = mpcp_now_ns();
+    u->rc = dt3_pair_session(&u->L, 10, u->pk, 10000, &u->P);
+    u->took = (double)(mpcp_now_ns() - t0) / 1e9;
+    return NULL;
+}
+
+/* A device that waits, and a link that dials it. */
+static bool ut_pair_open(const mpcp_config_t *cfg, ut_pair_t *u, dt3_link_t *M)
+{
+    memset(u, 0, sizeof(*u));
+    randombytes_buf(u->pk, 32);
+    if (dt3_link_open(&u->L, cfg, false, 0) != MPCP_OK) return false;
+    if (dt3_link_open(M, cfg, true, 0) != MPCP_OK) {
+        dt3_link_close(&u->L);
+        return false;
+    }
+    dt3_lo_addr(&M->peer, u->L.local_port, false);
+    M->peer_known = true;
+    M->pairing = true;
+    return true;
+}
+
+/* What the device sends within ms: 1 = its commitment, 2 = its values. */
+static int ut_pair_hear(dt3_link_t *M, uint32_t ms)
+{
+    int got = 0;
+    for (uint64_t t0 = mpcp_now_ns(); mpcp_now_ns() - t0 < ms * 1000000ULL;) {
+        dt3_pkt_t pk;
+        if (dt3_rx(M, 20000000ULL, &pk) != 1) continue;
+        got |= pk.type == DT3_T_PAIR_COMMIT ? 1 : pk.type == DT3_T_PAIR_REVEAL ? 2 : 0;
+    }
+    return got;
+}
+
+static void ut_pairing(void)
+{
+    mpcp_config_t cfg;
+    mpcp_config_defaults(&cfg);
+    snprintf(cfg.psk, sizeof(cfg.psk), "pairing-coral-tandem-velvet-orbit-atlas-drum-ember");
+    cfg.psk_len = strlen(cfg.psk);
+    static ut_pair_t a, b;
+    static dt3_link_t M;
+    pthread_t ta, tb;
+    char last[sizeof(a.P.code)] = "";
+    for (int lossy = 0; lossy < 2; lossy++) {
+        if (!ut_pair_open(&cfg, &a, &b.L)) {
+            UT("pairing: links", false);
+            return;
+        }
+        randombytes_buf(b.pk, 32);
+        a.L.loss_ppm = b.L.loss_ppm = lossy ? 200000u : 0u;
+        pthread_create(&ta, NULL, ut_pair_thread, &a);
+        pthread_create(&tb, NULL, ut_pair_thread, &b);
+        pthread_join(ta, NULL);
+        pthread_join(tb, NULL);
+        dt3_link_close(&a.L);
+        dt3_link_close(&b.L);
+        bool ok = a.rc == MPCP_OK && b.rc == MPCP_OK && !strcmp(a.P.code, b.P.code) && strcmp(a.P.code, last) != 0 &&
+                  memcmp(a.P.secret, b.P.secret, 32) == 0 && memcmp(a.P.pk, b.pk, 32) == 0 &&
+                  memcmp(b.P.pk, a.pk, 32) == 0;
+        UT(lossy ? "pairing: works with a fifth of the packets lost" : "pairing: both sides get the same code and secret",
+           ok);
+        snprintf(last, sizeof(last), "%s", a.P.code);
+    }
+
+    /* someone in between: 0 = other values than committed to, 1 = a second
+     * commitment, 2 = values before the commitment, then by the rules */
+    for (int how = 0; how < 3; how++) {
+        if (!ut_pair_open(&cfg, &a, &M)) {
+            UT("pairing: links", false);
+            return;
+        }
+        uint8_t v[DT3_PAIR_VALUES + 1], c[32];
+        randombytes_buf(v, sizeof(v));
+        v[DT3_PAIR_VALUES] = 1;
+        pthread_create(&ta, NULL, ut_pair_thread, &a);
+        bool ok = dt3_handshake(&M, 10) == MPCP_OK;
+        M.locked = true;
+        dt3_pair_commit(c, &M, DT3_ROLE_SENDER, v);
+        if (how == 0) {
+            int early = ut_pair_hear(&M, 600);
+            (void)dt3_send(&M, DT3_T_PAIR_COMMIT, 0, 0, c, sizeof(c));
+            int late = ut_pair_hear(&M, 300);
+            UT("pairing: shows its values only to a side that has committed", ok && early == 1 && (late & 2));
+            v[32] ^= 1u;
+            (void)dt3_send(&M, DT3_T_PAIR_REVEAL, 0, 0, v, sizeof(v));
+        } else if (how == 1) {
+            (void)dt3_send(&M, DT3_T_PAIR_COMMIT, 0, 0, c, sizeof(c));
+            c[0] ^= 1u;
+            (void)dt3_send(&M, DT3_T_PAIR_COMMIT, 0, 0, c, sizeof(c));
+        } else {
+            (void)dt3_send(&M, DT3_T_PAIR_REVEAL, 0, 0, v, sizeof(v));
+            (void)ut_pair_hear(&M, 100);
+            (void)dt3_send(&M, DT3_T_PAIR_COMMIT, 0, 0, c, sizeof(c));
+            (void)dt3_send(&M, DT3_T_PAIR_REVEAL, 0, 0, v, sizeof(v));
+        }
+        pthread_join(ta, NULL);
+        if (how < 2) {
+            UT(how ? "pairing: a second commitment ends it" : "pairing: values other than those committed to end it",
+               ok && a.rc == MPCP_ERR_MIDDLE && !a.P.code[0] && a.took < 5.0);
+        } else UT("pairing: values that overtake their commitment are waited for", ok && a.rc == MPCP_OK);
+        dt3_link_close(&a.L);
+        dt3_link_close(&M);
+    }
+
+    /* a device from before: its HELLO carries the version of transfers */
+    for (int waits = 0; waits < 2; waits++) {
+        if (!ut_pair_open(&cfg, &a, &M)) {
+            UT("pairing: links", false);
+            return;
+        }
+        M.pairing = false;
+        if (waits) {
+            dt3_lo_addr(&a.L.peer, M.local_port, false);
+            a.L.peer_known = true;
+            M.peer_known = false;
+        }
+        pthread_create(&ta, NULL, ut_pair_thread, &a);
+        if (!waits) dt3_send_hello(&M);
+        dt3_pkt_t pk;
+        for (int i = 0; i < 60; i++) (void)dt3_rx(&M, 50000000ULL, &pk);
+        pthread_join(ta, NULL);
+        UT(waits ? "pairing: an older version that only waits is noticed" : "pairing: an older version is refused at once, and told",
+           a.rc == MPCP_ERR_VERSION && a.took < 3.0 && M.ver_clash && !M.confirmed);
+        dt3_link_close(&a.L);
+        dt3_link_close(&M);
+    }
+}
+
 #ifndef _WIN32
 /* A server on loopback, and contacts that behave well or badly. */
 static atomic_int g_ut_dns; /* what the fake name server answers: 127.0.0.<n>, 0 = nothing */
@@ -11776,11 +11989,11 @@ static void *ut_peer(void *arg)
         dt3_lo_addr(&L.peer, u->port, false);
         L.peer_known = true;
     }
-    if (u->rc == MPCP_OK) u->rc = dt3_handshake(&L, 10);
+    if (u->rc == MPCP_OK && !u->pair) u->rc = dt3_handshake(&L, 10);
     if (u->rc == MPCP_OK && u->pair) {
         uint8_t pk[32], sk[64];
         (void)dt3_identity(u->cfg, sk, pk);
-        u->rc = dt3_pair_exchange(&L, pk, 10000, &u->P);
+        u->rc = dt3_pair_session(&L, 10, pk, 10000, &u->P);
     } else if (u->rc == MPCP_OK) {
         char to[600];
         snprintf(to, sizeof(to), "%s/back", u->dir);
@@ -12070,7 +12283,7 @@ static void ut_worker(void)
         { .type = DT3_M_READY },
         { .type = 99 },
         { .type = DT3_M_DONE, .rc = 1 },
-        { .type = DT3_M_DONE, .rc = MPCP_ERR_CONFINE - 1 },
+        { .type = DT3_M_DONE, .rc = MPCP_ERR_MIDDLE - 1 },
         { .type = DT3_M_DONE, .addr = { .sin6_family = AF_INET } },
         { .type = DT3_M_LOG, .what = "PAIR" },
         { .type = DT3_M_LOG, .what = "RECV", .has_id = 1 },

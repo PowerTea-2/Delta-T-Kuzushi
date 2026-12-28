@@ -3349,7 +3349,7 @@ static void settings_sync(void)
     mpcp_config_path(p, sizeof(p));
     path_set(st.conf_path, p);
     path_set(st.log_path, g_cfg.log_file);
-    snprintf(t, sizeof(t), "Delta-T 5.0, protocol version %d", DT3_VERSION);
+    snprintf(t, sizeof(t), "Delta-T 5.0, protocol version %u, pairing %u", DT3_VERSION, DT3_PAIR_VERSION);
     label_text(st.conf, t);
     label_text(st.me, gtk_label_get_text(GTK_LABEL(pp.me)));
     st.syncing = false;

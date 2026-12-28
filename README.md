@@ -359,8 +359,12 @@ Other files:
   - Fixed-size random-looking UDP datagrams between two addresses, plus the timing and total volume.
   - It does not see file names, types or exact sizes, and cannot tell handshake, data, acknowledgements and decoys apart.
 - **Offline attacks.** Paired sessions have nothing to brute-force offline: the outer key is the 256-bit pair secret. One-time code sessions rely on Argon2id plus a 64-bit generated code.
-- **Versions.** Both sides must run the same version (5). An older peer is recognised and reported.
+- **Versions.** Both sides must run the same protocol version: 5 for transfers, 6 for pairing. An older peer is recognised and reported.
+  - Pairing changed with version 6. A device with an older Delta-T cannot pair with a newer one: the newer one says so within seconds, the older one only when it gives up. Update both, then pair with a new code.
+  - Contacts paired before stay valid, and transfers between older and newer devices work.
 - **Pairing.** Pairing is the one step a man-in-the-middle could target. Comparing the safety code defeats that, so do it. In the terminal the question defaults to *no*: only a typed `y` saves the contact.
+  - This holds even if the one in between knows the pairing code. Each device first commits to its key and a random number, and shows them only once it has the other's commitment. So nobody can search for values that make the two safety codes match: there is one blind guess per pairing, 1 in 1,000,000,000,000. Values that do not fit their commitment end the pairing.
+  - Before version 6 the codes could be forced to match by someone who knew the pairing code. If you sent such a code over a channel that others could read, pair that contact again.
 - **Replays.** Each packet's counter is inside the encryption and accepted once. Each handshake carries the sender's clock time inside its signature, and a handshake older than one already seen from that key is refused. If a device's clock is set back, a long-running server refuses it until restarted; the error says so.
 - **What a stranger on the network can do.** Send packets. Without the code or the pair secret nothing decrypts, so they are dropped unread. A server answers nobody but its contacts, from their stored addresses. A recorded handshake played to a server holds it for about a second.
 - **What the other side of a transfer can do.** Only send the file it announced:
