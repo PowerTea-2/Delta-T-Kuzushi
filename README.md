@@ -286,6 +286,10 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
   - When that contact runs `recv --from <server alias>`, it gets the oldest item. In the desktop app, *Receive → Collect from &lt;name&gt;'s server* gets all of them.
   - The item then moves to `outbox/<alias>/sent/`.
   - An empty outbox answers "nothing queued".
+- **Names (dynamic DNS).** Contacts' host names are looked up again every two minutes while the server runs. If a lookup fails, the last address that worked stays valid, and the server goes on waiting.
+- **Removing a contact** takes effect within a few seconds, also in the middle of a transfer. An added contact or an edited address needs a server restart.
+- **One contact at a time.** A contact that sends no real data for two minutes (decoys do not count, and less than about 2.6 KB/s is treated the same) is cut off, and the others go first. A partial file is kept and resumed.
+- **Refused packets** are summed up in the log, at most one line in ten minutes. Handshake attempts are limited per address and in total, before anything is decrypted.
 - **Reachability.** The server must be reachable:
   - IPv4: a LAN, a port forward or UPnP;
   - IPv6: allow inbound UDP 10000 to the server in the router's IPv6 firewall. No port forward is needed.

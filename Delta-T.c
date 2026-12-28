@@ -74,6 +74,7 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1662,8 +1663,8 @@ typedef struct {
 } dt3_reach_t;
 
 typedef int (*dt3_confined_fn)(void *arg, bool *flag);
-typedef struct dt3_upnp_s dt3_upnp_t;
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp_t *upnp, dt3_confined_fn fn,
+typedef struct dt3_side_s dt3_side_t;
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, const dt3_side_t *side, dt3_confined_fn fn,
                         void *arg, bool *flag);
 
 #ifdef __linux__
@@ -1825,6 +1826,24 @@ static bool contact_alias_ok(const char *a)
     return a[0] != '.';
 }
 
+/* One line of the contacts file.  false: a comment, or not a contact. */
+static bool contact_parse(const char *line, mpcp_contact_t *c)
+{
+    if (line[0] == '#' || line[0] == '\n') return false;
+    memset(c, 0, sizeof(*c));
+    unsigned port = 10000;
+    char pkh[80] = { 0 }, sh[80] = { 0 };
+    int n = sscanf(line, "%63s %127s %u %79s %79s", c->alias, c->host, &port, pkh, sh);
+    if (n < 2 || !contact_alias_ok(c->alias) || port == 0 || port > 65535) return false;
+    c->port = (uint16_t)port;
+    if (n == 5 &&
+        sodium_hex2bin(c->pk, 32, pkh, strlen(pkh), NULL, NULL, NULL) == 0 &&
+        sodium_hex2bin(c->secret, 32, sh, strlen(sh), NULL, NULL, NULL) == 0)
+        c->paired = true;
+    sodium_memzero(sh, sizeof(sh));
+    return true;
+}
+
 static void contacts_load(void)
 {
     static bool locked = false;
@@ -1845,19 +1864,7 @@ static void contacts_load(void)
 #endif
     char line[512];
     while (fgets(line, sizeof(line), f) && contact_count < MAX_CONTACTS) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        mpcp_contact_t *c = &contacts[contact_count];
-        memset(c, 0, sizeof(*c));
-        unsigned port = 10000;
-        char pkh[80] = { 0 }, sh[80] = { 0 };
-        int n = sscanf(line, "%63s %127s %u %79s %79s", c->alias, c->host, &port, pkh, sh);
-        if (n < 2 || !contact_alias_ok(c->alias) || port == 0 || port > 65535) continue;
-        c->port = (uint16_t)port;
-        if (n == 5 &&
-            sodium_hex2bin(c->pk, 32, pkh, strlen(pkh), NULL, NULL, NULL) == 0 &&
-            sodium_hex2bin(c->secret, 32, sh, strlen(sh), NULL, NULL, NULL) == 0)
-            c->paired = true;
-        sodium_memzero(sh, sizeof(sh));
+        if (!contact_parse(line, &contacts[contact_count])) continue;
         contact_count++;
     }
     sodium_memzero(line, sizeof(line));
@@ -2378,6 +2385,54 @@ static bool dt3_contact_set_addr(mpcp_contact_t *c, const char *in, uint16_t def
     return true;
 }
 
+/* Handshake attempts are limited before anything is decrypted: per source
+ * (an IPv4 address or an IPv6 /64) and in all.  Far above what peers send
+ * (5 HELLOs a second to each address), far below what a flood costs. */
+#define DT3_LIM_SRC   200.0  /* a second; twice that at once */
+#define DT3_LIM_ALL   2000.0
+#define DT3_LIM_SLOTS 32
+
+typedef struct {
+    uint8_t net[16];
+    double tokens;
+    uint64_t ns; /* last used, 0 = never */
+} dt3_bucket_t;
+
+typedef struct {
+    dt3_bucket_t src[DT3_LIM_SLOTS], all;
+} dt3_limit_t;
+
+static bool dt3_bucket_take(dt3_bucket_t *b, double rate, uint64_t now)
+{
+    double t = b->ns ? b->tokens + (double)(now - b->ns) / 1e9 * rate : 2.0 * rate;
+    if (t > 2.0 * rate) t = 2.0 * rate;
+    bool ok = t >= 1.0;
+    b->tokens = ok ? t - 1.0 : t;
+    b->ns = now;
+    return ok;
+}
+
+static bool dt3_limit_ok(dt3_limit_t *m, const dt3_addr_t *from, uint64_t now)
+{
+    uint8_t net[16] = { 0 };
+    memcpy(net, &from->sin6_addr, dt3_addr_is_v4(from) ? 16 : 8);
+    dt3_bucket_t *b = &m->src[0]; /* its slot, or the one unused for longest */
+    for (int i = 0; i < DT3_LIM_SLOTS; i++) {
+        if (m->src[i].ns && memcmp(m->src[i].net, net, 16) == 0) {
+            b = &m->src[i];
+            break;
+        }
+        if (m->src[i].ns < b->ns) b = &m->src[i];
+    }
+    if (!b->ns || memcmp(b->net, net, 16) != 0) {
+        memcpy(b->net, net, 16);
+        b->ns = 0;
+    }
+    return dt3_bucket_take(b, DT3_LIM_SRC, now) && dt3_bucket_take(&m->all, DT3_LIM_ALL, now);
+}
+
+typedef struct dt3_srv_s dt3_srv_t; /* server mode, further down */
+
 typedef struct {
     int fd;
     int fam; /* AF_INET6 (dual-stack) or AF_INET    */
@@ -2408,6 +2463,12 @@ typedef struct {
     uint8_t cand_nip[MAX_CONTACTS];
     bool cand_ip_check[MAX_CONTACTS];
     uint32_t ip_rejects; /* datagrams from non-contact addresses */
+    uint32_t limited;    /* ... dropped by the handshake limit   */
+    dt3_limit_t lim;
+    dt3_srv_t *srv;      /* server mode, or NULL                 */
+    uint32_t names_gen;  /* version of the contacts' addresses   */
+    uint64_t sel_ns;     /* when sel was chosen                  */
+    bool stalled;        /* the peer kept it open without progress */
     dt3_addr_t last_reject;
     /* key ratchet */
     uint64_t rekey_ns, tx_epoch_ns;
@@ -2640,6 +2701,7 @@ static void dt3_select(dt3_link_t *L, int i, bool peer_is_sender)
     memcpy(L->ed_peer_pk, L->cand_pk[i], 32);
     L->ed_auth = true;
     L->sel = i;
+    L->sel_ns = mpcp_now_ns();
     dt3_set_boot(L);
 }
 
@@ -2647,6 +2709,146 @@ static void dt3_select(dt3_link_t *L, int i, bool peer_is_sender)
  * Several: whichever contact's key opens an incoming HELLO is selected
  * (responder / server).  ip_check: also require the contact's stored
  * address as the packet source. */
+/* ---------------------------------------------------------------------
+ * Server mode: what outlasts a single session.
+ *
+ * Contacts' names are looked up by a thread of their own, again and again,
+ * so a DNS outage or a new dynamic address needs no restart and packets
+ * never wait for a name server.
+ * --------------------------------------------------------------------- */
+typedef struct {
+    pthread_mutex_t mu;
+    int refs;
+    bool stop;
+    int n;
+    uint32_t gen; /* changes with any address */
+    struct {
+        char alias[ALIAS_LEN], host[128];
+        uint16_t port;
+        dt3_addr_t ip[DT3_MAX_ADDR]; /* the last ones that worked */
+        int nip;
+        bool failing;
+        uint64_t due, wait; /* ns */
+    } e[MAX_CONTACTS];
+} dt3_names_t;
+
+static uint64_t g_dt3_names_every = 120000000000ULL; /* between lookups of a name that works */
+static uint64_t g_dt3_names_retry = 2000000000ULL;   /* ... doubling up to that when it fails */
+static int (*g_dt3_lookup)(const char *, uint16_t, dt3_addr_t *, int) = dt3_resolve; /* tests: a fake */
+
+struct dt3_srv_s {
+    const mpcp_config_t *cfg;
+    dt3_names_t *names;
+    atomic_uchar *revoked;            /* by place in the contact list; set from outside  */
+    uint64_t hold_until[MAX_CONTACTS]; /* a contact that blocked the server waits a while */
+    uint32_t refused, garbage, limited; /* since the last report */
+    dt3_addr_t last;
+    uint64_t reported_ns;
+};
+
+static bool dt3_srv_out(const dt3_srv_t *v, int i, uint64_t now)
+{
+    return atomic_load(&v->revoked[i]) || now < v->hold_until[i];
+}
+
+static bool dt3_is_ip(const char *h)
+{
+    uint8_t a[16];
+    return inet_pton(AF_INET, h, a) == 1 || inet_pton(AF_INET6, h, a) == 1;
+}
+
+static void dt3_names_put(dt3_names_t *N)
+{
+    pthread_mutex_lock(&N->mu);
+    bool last = --N->refs == 0;
+    N->stop = true;
+    pthread_mutex_unlock(&N->mu);
+    if (!last) return;
+    pthread_mutex_destroy(&N->mu);
+    free(N);
+}
+
+static void *dt3_names_thread(void *arg)
+{
+    dt3_names_t *N = arg;
+    pthread_mutex_lock(&N->mu);
+    while (!N->stop) {
+        for (int i = 0; i < N->n && !N->stop; i++) {
+            if (dt3_is_ip(N->e[i].host) || mpcp_now_ns() < N->e[i].due) continue;
+            dt3_addr_t a[DT3_MAX_ADDR];
+            pthread_mutex_unlock(&N->mu); /* may take long */
+            int k = g_dt3_lookup(N->e[i].host, N->e[i].port, a, DT3_MAX_ADDR);
+            pthread_mutex_lock(&N->mu);
+            if (N->stop) break;
+            if (k > 0) {
+                if (N->e[i].failing) printf("  %s (%s) resolves again.\n", N->e[i].host, N->e[i].alias);
+                if (k != N->e[i].nip || memcmp(a, N->e[i].ip, sizeof(a[0]) * (size_t)k) != 0) {
+                    memcpy(N->e[i].ip, a, sizeof(a[0]) * (size_t)k);
+                    N->e[i].nip = k;
+                    N->gen++;
+                }
+                N->e[i].wait = 0;
+            } else if (!N->e[i].failing) {
+                fprintf(stderr, "  warning: cannot resolve %s for contact %s - %s, trying again\n", N->e[i].host,
+                        N->e[i].alias, N->e[i].nip ? "keeping the last address" : "refused until it resolves");
+            }
+            N->e[i].failing = k <= 0;
+            if (k <= 0) N->e[i].wait = N->e[i].wait ? N->e[i].wait * 2 : g_dt3_names_retry;
+            if (k > 0 || N->e[i].wait > g_dt3_names_every) N->e[i].wait = g_dt3_names_every;
+            N->e[i].due = mpcp_now_ns() + N->e[i].wait;
+            if (k > 0) N->e[i].wait = 0;
+            fflush(stdout);
+        }
+        pthread_mutex_unlock(&N->mu);
+        ui_sleep_ms(100);
+        pthread_mutex_lock(&N->mu);
+    }
+    pthread_mutex_unlock(&N->mu);
+    dt3_names_put(N);
+    return NULL;
+}
+
+/* The thread is never waited for: a lookup under way may take long. */
+static dt3_names_t *dt3_names_new(mpcp_contact_t *const *list, int n)
+{
+    dt3_names_t *N = calloc(1, sizeof(*N));
+    if (!N) return NULL;
+    pthread_mutex_init(&N->mu, NULL);
+    N->refs = 2;
+    N->n = n;
+    N->gen = 1;
+    for (int i = 0; i < n; i++) {
+        snprintf(N->e[i].alias, sizeof(N->e[i].alias), "%s", list[i]->alias);
+        snprintf(N->e[i].host, sizeof(N->e[i].host), "%s", list[i]->host);
+        N->e[i].port = list[i]->port;
+        if (dt3_is_ip(list[i]->host)) N->e[i].nip = dt3_resolve(list[i]->host, list[i]->port, N->e[i].ip, DT3_MAX_ADDR);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, dt3_names_thread, N) != 0) {
+        pthread_mutex_destroy(&N->mu);
+        free(N);
+        return NULL;
+    }
+    pthread_detach(th);
+    return N;
+}
+
+/* Bring the addresses each contact may come from up to date. */
+static void dt3_names_apply(dt3_link_t *L)
+{
+    dt3_names_t *N = L->srv->names;
+    pthread_mutex_lock(&N->mu);
+    if (L->names_gen != N->gen) {
+        for (int k = 0; k < L->ncand; k++) {
+            int i = L->cand_src[k];
+            memcpy(L->cand_ip[k], N->e[i].ip, sizeof(L->cand_ip[k]));
+            L->cand_nip[k] = (uint8_t)N->e[i].nip;
+        }
+        L->names_gen = N->gen;
+    }
+    pthread_mutex_unlock(&N->mu);
+}
+
 static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int n,
                                  bool flex_role, bool ip_check)
 {
@@ -2660,8 +2862,9 @@ static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int
     for (int i = 0; i < n; i++) {
         const mpcp_contact_t *c = list[i];
         if (!c->paired) continue;
-        bool check = false;
-        if (ip_check) {
+        bool check = L->srv != NULL; /* then the addresses come from dt3_names_apply */
+        if (L->srv && atomic_load(&L->srv->revoked[i])) continue;
+        if (ip_check && !L->srv) {
             int na = dt3_resolve(c->host, c->port, L->cand_ip[k], DT3_MAX_ADDR);
             if (na <= 0) {
                 fprintf(stderr, "  warning: cannot resolve %s for contact %s - skipped\n", c->host, c->alias);
@@ -2679,6 +2882,7 @@ static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int
     if (k == 0) return MPCP_ERR_PARAM;
     L->ncand = k;
     L->flex_role = flex_role;
+    if (L->srv) dt3_names_apply(L);
     if (k == 1 && !flex_role) dt3_select(L, 0, !L->is_sender);
     return MPCP_OK;
 }
@@ -2978,15 +3182,27 @@ static bool dt3_open(uint8_t pt[DT3_PT], const uint8_t *wire, const uint8_t key[
 /* Responder with several contacts: find whose key opens this HELLO. */
 static void dt3_try_candidates(dt3_link_t *L, const uint8_t *wire, const dt3_addr_t *from)
 {
-    bool ip_match = false;
+    bool ip_match = false, may[MAX_CONTACTS];
     uint8_t pt[DT3_PT], k[32];
+    uint64_t now = mpcp_now_ns();
+    for (int i = 0; i < L->ncand; i++) {
+        may[i] = !L->cand_ip_check[i];
+        for (int j = 0; !may[i] && j < L->cand_nip[i]; j++) may[i] = dt3_addr_net_eq(&L->cand_ip[i][j], from);
+        ip_match |= may[i];
+        if (L->srv && dt3_srv_out(L->srv, L->cand_src[i], now)) may[i] = false;
+    }
+    if (!ip_match) {
+        L->ip_rejects++;
+        L->last_reject = *from;
+        return;
+    }
+    if (!dt3_limit_ok(&L->lim, from, now)) {
+        L->limited++;
+        L->last_reject = *from;
+        return;
+    }
     for (int i = 0; i < L->ncand && L->sel < 0; i++) {
-        if (L->cand_ip_check[i]) {
-            bool known = false;
-            for (int j = 0; j < L->cand_nip[i]; j++) known |= dt3_addr_net_eq(&L->cand_ip[i][j], from);
-            if (!known) continue;
-        }
-        ip_match = true;
+        if (!may[i]) continue;
         for (int d = 0; d < 2; d++) {
             bool peer_is_sender = (d == 0);
             if (!L->flex_role && peer_is_sender == L->is_sender) continue;
@@ -3004,10 +3220,7 @@ static void dt3_try_candidates(dt3_link_t *L, const uint8_t *wire, const dt3_add
         }
     }
     sodium_memzero(pt, sizeof(pt));
-    if (!ip_match) {
-        L->ip_rejects++;
-        L->last_reject = *from;
-    } else L->noise++;
+    L->noise++;
 }
 
 /* Wait up to timeout_ns for one datagram.  Returns 1 with *pk filled for an
@@ -3039,6 +3252,12 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
     }
     /* responder: the contact it is half-way through a handshake with went
      * quiet (a lone replayed HELLO, or it gave up): let another one in */
+    if (L->srv && atomic_load(&L->srv->revoked[L->cand_src[L->sel]])) return MPCP_ERR_ABORTED;
+    if (!L->confirmed && L->flex_role && !dt3_limit_ok(&L->lim, &from, mpcp_now_ns())) {
+        L->limited++;
+        L->last_reject = from;
+        return 0;
+    }
     bool stale = (L->ncand > 1 || L->flex_role) && !L->confirmed && mpcp_now_ns() - L->last_rx_ns > 1000000000ULL;
     uint8_t pt[DT3_PT];
     bool sess = false;
@@ -3103,6 +3322,9 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
 /* Hole punching + key agreement.  Both peers fire HELLOs at each other every
  * 200 ms until each holds the session keys and knows the other does too.
  * The outbound HELLOs open the local NAT mapping; the peer's open theirs. */
+static uint64_t g_dt3_halfopen_ns = 15000000000ULL; /* a contact that started but never finished */
+static bool dt3_srv_tick(dt3_link_t *L);
+
 static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
 {
     uint64_t start = mpcp_now_ns();
@@ -3131,8 +3353,12 @@ static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
         }
         /* responder: a contact that started but never finished is dropped */
         if (L->ncand > 0 && (L->ncand > 1 || L->flex_role) && L->sel >= 0 &&
-            !L->confirmed && now - L->last_rx_ns > 15000000000ULL)
+            !L->confirmed && (now - L->last_rx_ns > g_dt3_halfopen_ns || now - L->sel_ns > g_dt3_halfopen_ns)) {
+            if (L->srv && L->ncand > 1) /* the others first */
+                L->srv->hold_until[L->cand_src[L->sel]] = now + g_dt3_halfopen_ns / 3;
             dt3_link_unselect(L);
+        }
+        if (L->srv && !dt3_srv_tick(L)) return MPCP_ERR_ABORTED;
         if (L->peer_known && now - L->last_hello_ns >= 200000000ULL &&
             (L->ncand == 0 || L->sel >= 0))
             dt3_send_hello(L);
@@ -3232,7 +3458,7 @@ static void dt3_stun_probe(dt3_link_t *L, dt3_stun_t *out)
     }
 }
 
-struct dt3_upnp_s {
+typedef struct {
     bool mapped;       /* the router forwards the port to this device  */
     bool ours;         /* ... because this session asked for it        */
     bool permanent_ok; /* user opted in to forwards that never expire  */
@@ -3245,7 +3471,7 @@ struct dt3_upnp_s {
     char svc[128];
     uint16_t ext_port;
     char ext_ip[INET_ADDRSTRLEN];
-};
+} dt3_upnp_t;
 
 #define UPNP_LEASE        7200u
 #define UPNP_NO_ENTRY     714 /* NoSuchEntryInArray                    */
@@ -5205,6 +5431,39 @@ typedef struct {
 #define DT3_META_NOTHING 0x04u /* server: nothing queued for this peer */
 
 /* META until META_ACK.  Returns the receiver's resume offset via *offset. */
+/* A server must not be kept busy by a contact that sends only decoys, or
+ * next to nothing: so many new packets have to arrive in this time (2.6
+ * KB/s; Delta-T never sends slower than ten times that by choice). */
+#define DT3_STALL_PKTS 256u
+static uint64_t g_dt3_stall_ns = 120000000000ULL;
+
+typedef struct {
+    uint64_t t0, mark_ns, mark;
+} dt3_stall_t;
+
+/* n: packets that count so far.  padded: the peer may append size padding,
+ * at most an eighth of the packets, which looks like silence here.  Only
+ * the end can be padding: data after a long silence means it was none. */
+static bool dt3_stalled(dt3_stall_t *w, uint64_t n, uint64_t now, bool padded)
+{
+    if (!w->t0) w->t0 = w->mark_ns = now;
+    uint64_t quiet = now - w->mark_ns;
+    if (n - w->mark >= DT3_STALL_PKTS && quiet <= g_dt3_stall_ns) {
+        w->mark = n;
+        w->mark_ns = now;
+        return false;
+    }
+    if (quiet <= g_dt3_stall_ns) return false;
+    return !padded || n - w->mark >= DT3_STALL_PKTS || quiet > g_dt3_stall_ns + (w->mark_ns - w->t0) / 4;
+}
+
+static void dt3_stall_end(dt3_link_t *L)
+{
+    fprintf(stderr, "\n  error: the contact keeps the server busy without a transfer going on - ended\n");
+    L->stalled = true;
+    (void)dt3_send(L, DT3_T_ABORT, 0, 0, NULL, 0);
+}
+
 static int dt3_meta_exchange(dt3_link_t *L, const uint8_t *meta, size_t mlen, uint64_t *offset)
 {
     uint64_t last = 0, t0 = mpcp_now_ns();
@@ -5212,7 +5471,10 @@ static int dt3_meta_exchange(dt3_link_t *L, const uint8_t *meta, size_t mlen, ui
     for (;;) {
         uint64_t now = mpcp_now_ns();
         if (g_dt3_interrupted) return MPCP_ERR_IO;
-        if (now - t0 > 30000000000ULL) return MPCP_ERR_TIMEOUT;
+        if (now - t0 > 30000000000ULL) {
+            L->stalled = true;
+            return MPCP_ERR_TIMEOUT;
+        }
         if (now - last > 300000000ULL) {
             (void)dt3_send(L, DT3_T_META, 0, 0, meta, mlen);
             last = now;
@@ -5348,6 +5610,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
     uint64_t last_progress_bytes = 0;
     bool padding = false;
     uint64_t pad_left = 0;
+    dt3_stall_t stall = { 0, 0, 0 };
     while (rc == MPCP_OK) {
         uint64_t now = mpcp_now_ns();
         if (g_dt3_interrupted) {
@@ -5383,6 +5646,11 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
                 padding = true;
             }
             if (pad_left == 0) break;
+        }
+        if (L->srv && !padding && dt3_stalled(&stall, T.base, now, false)) {
+            dt3_stall_end(L);
+            rc = MPCP_ERR_TIMEOUT;
+            break;
         }
         if (now - L->last_rx_ns > DT3_IDLE_NS) {
             rc = MPCP_ERR_TIMEOUT;
@@ -5954,7 +6222,10 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     while (!have_meta) {
         if (g_dt3_interrupted) return MPCP_ERR_IO;
         uint64_t now = mpcp_now_ns();
-        if (now - t0 > 30000000000ULL) return MPCP_ERR_TIMEOUT;
+        if (now - t0 > 30000000000ULL) {
+            L->stalled = true;
+            return MPCP_ERR_TIMEOUT;
+        }
         if (!L->confirmed && now - hello_last > 200000000ULL) {
             dt3_send_hello(L);
             hello_last = now;
@@ -6081,6 +6352,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     uint64_t linger_until = 0;
     uint8_t want_hash[32];
     uint32_t ghost_rx = 0;
+    dt3_stall_t stall = { 0, 0, 0 };
     dt3_progress_t prog = { .start_ns = mpcp_now_ns(), .last_ns = 0, .tty = isatty(STDOUT_FILENO) };
 
     while (rc == MPCP_OK) {
@@ -6092,6 +6364,11 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
             break;
         }
         if (!fin_status && now - L->last_rx_ns > DT3_IDLE_NS) {
+            rc = MPCP_ERR_TIMEOUT;
+            break;
+        }
+        if (L->srv && !fin_status && dt3_stalled(&stall, cum, now, true)) {
+            dt3_stall_end(L);
             rc = MPCP_ERR_TIMEOUT;
             break;
         }
@@ -8688,6 +8965,9 @@ static void ut_upnp(void)
 #endif
 
 static void ut_picker(void); /* after the picker, further down */
+#ifndef _WIN32
+static void ut_server(void); /* after the server loop */
+#endif
 
 static int main_test(void)
 {
@@ -8712,6 +8992,7 @@ static int main_test(void)
 #ifndef _WIN32
     ut_firewall();
     ut_upnp();
+    ut_server();
 #endif
     dt3_test_home(NULL);
     dt3_rm_rf(home);
@@ -9318,7 +9599,83 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
 /* Run fn(arg, flag) confined to R (see above).  Where the kernel cannot
  * confine, or a firewall rule must still be removed from this thread
  * (desktop app), it runs as it is. */
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp_t *upnp, dt3_confined_fn fn,
+/* A contact removed or paired anew while the server runs is let go at
+ * once: this side reads the contacts file, the session side sees a flag. */
+typedef struct {
+    mpcp_contact_t *const *list;
+    int n;
+    atomic_uchar *revoked;
+    pthread_t th;
+    bool running;
+    atomic_bool stop;
+} dt3_watch_t;
+
+static void dt3_watch_check(const dt3_watch_t *w)
+{
+    char path[512], line[512];
+    bool there[MAX_CONTACTS] = { false };
+    contacts_path(path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!f) {
+        if (fd >= 0) close(fd);
+        if (fd >= 0 || errno != ENOENT) return; /* not now; a file that is gone holds nobody */
+    }
+    mpcp_contact_t c;
+    while (f && fgets(line, sizeof(line), f)) {
+        if (!contact_parse(line, &c) || !c.paired) continue;
+        for (int i = 0; i < w->n; i++)
+            if (memcmp(c.pk, w->list[i]->pk, 32) == 0 && sodium_memcmp(c.secret, w->list[i]->secret, 32) == 0)
+                there[i] = true;
+    }
+    bool whole = !f || !ferror(f);
+    if (f) fclose(f);
+    sodium_memzero(line, sizeof(line));
+    sodium_memzero(&c, sizeof(c));
+    for (int i = 0; whole && i < w->n; i++)
+        if (!there[i] && !atomic_exchange(&w->revoked[i], 1))
+            printf("  %s is no longer a paired contact: refused from now on.\n", w->list[i]->alias);
+    fflush(stdout);
+}
+
+static void *dt3_watch_thread(void *arg)
+{
+    dt3_watch_t *w = arg;
+    for (unsigned t = 0; !atomic_load(&w->stop); t++) {
+        if (t % 10 == 0) dt3_watch_check(w);
+        ui_sleep_ms(100);
+    }
+    return NULL;
+}
+
+/* What goes on beside a session, outside its confinement. */
+struct dt3_side_s {
+    dt3_upnp_t *upnp;
+    dt3_watch_t *watch;
+};
+
+static void dt3_side_start(const dt3_side_t *side)
+{
+    if (!side) return;
+    dt3_upnp_keep_start(side->upnp);
+    dt3_watch_t *w = side->watch;
+    if (!w || w->running) return;
+    atomic_store(&w->stop, false);
+    w->running = pthread_create(&w->th, NULL, dt3_watch_thread, w) == 0;
+}
+
+static void dt3_side_stop(const dt3_side_t *side)
+{
+    if (!side) return;
+    dt3_upnp_keep_stop();
+    dt3_watch_t *w = side->watch;
+    if (!w || !w->running) return;
+    atomic_store(&w->stop, true);
+    pthread_join(w->th, NULL);
+    w->running = false;
+}
+
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, const dt3_side_t *side, dt3_confined_fn fn,
                         void *arg, bool *flag)
 {
     bool f = false;
@@ -9326,7 +9683,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp
     bool thread_mode = g_dt3_gui;
     int rs = thread_mode && g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
     if (rs >= 0 && thread_mode) {
-        dt3_upnp_keep_start(upnp); /* its thread stays outside */
+        dt3_side_start(side); /* its threads stay outside */
         (void)dt3_ll_enter(rs);
         close(rs);
     } else if (rs >= 0) {
@@ -9343,7 +9700,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp
         }
         close(rs);
         if (pid > 0) {
-            dt3_upnp_keep_start(upnp);
+            dt3_side_start(side);
             int st = 0;
             bool passed_on = false;
             while (waitpid(pid, &st, 0) < 0) {
@@ -9356,7 +9713,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp
                     passed_on = true;
                 }
             }
-            dt3_upnp_keep_stop();
+            dt3_side_stop(side);
             if (st != -1 && WIFEXITED(st)) {
                 if (flag) *flag = (WEXITSTATUS(st) & 64) != 0;
                 int c = WEXITSTATUS(st) & 63;
@@ -9373,9 +9730,9 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp
     (void)cfg;
     (void)R;
 #endif
-    dt3_upnp_keep_start(upnp);
+    dt3_side_start(side);
     int rc = fn(arg, &f);
-    dt3_upnp_keep_stop();
+    dt3_side_stop(side);
     if (flag) *flag = f;
     return rc;
 }
@@ -9421,7 +9778,8 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
             R.rw[0] = dir;
         }
         dt3_sess_call_t call = { cfg, s, &L };
-        rc = dt3_confined(cfg, &R, &upnp, dt3_sess_call, &call, &s->nothing);
+        dt3_side_t side = { &upnp, NULL };
+        rc = dt3_confined(cfg, &R, &side, dt3_sess_call, &call, &s->nothing);
         dt3_link_close(&L);
         dt3_upnp_unmap(&upnp);
     } else {
@@ -10140,6 +10498,7 @@ typedef struct {
     const mpcp_config_t *cfg;
     mpcp_contact_t **list;
     int n;
+    atomic_uchar *revoked; /* n of them */
 } dt3_server_t;
 
 static int dt3_server_loop(void *arg, bool *flag);
@@ -10189,12 +10548,76 @@ static int run_server(mpcp_config_t *cfg)
     dt3_reach_t R;
     memset(&R, 0, sizeof(R));
     R.rw[0] = cfg->server_dir;
-    dt3_server_t sv = { cfg, list, n };
-    (void)dt3_confined(cfg, &R, &upnp, dt3_server_loop, &sv, NULL);
+    /* a copy: the desktop app loads contacts[] again while the server runs */
+    mpcp_contact_t *own = sodium_malloc((size_t)n * sizeof(*own));
+    static atomic_uchar flags[MAX_CONTACTS];
+    atomic_uchar *revoked = flags;
+#ifdef __linux__ /* the session side may be another process */
+    revoked = mmap(NULL, sizeof(flags), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (revoked == MAP_FAILED) revoked = NULL;
+#endif
+    if (own && revoked) {
+        for (int i = 0; i < n; i++) {
+            own[i] = *list[i];
+            list[i] = &own[i];
+            atomic_store(&revoked[i], 0);
+        }
+        dt3_server_t sv = { cfg, list, n, revoked };
+        dt3_watch_t watch = { .list = list, .n = n, .revoked = revoked };
+        dt3_side_t side = { &upnp, &watch };
+        (void)dt3_confined(cfg, &R, &side, dt3_server_loop, &sv, NULL);
+    } else mpcp_perror("server", MPCP_ERR_ALLOC);
+    if (own) sodium_free(own);
+#ifdef __linux__
+    if (revoked) munmap(revoked, sizeof(flags));
+#endif
     dt3_upnp_unmap(&upnp);
     fw_cleanup();
     dt3_sigint_restore(&old_sa);
     return 0;
+}
+
+/* Refused packets: one log line right away, then at most one in ten
+ * minutes for all that came since. */
+static uint64_t g_dt3_report_ns = 600000000000ULL;
+
+static void dt3_srv_report(dt3_srv_t *v, bool last)
+{
+    uint64_t now = mpcp_now_ns();
+    if (!v->refused && !v->garbage && !v->limited) return;
+    if (!last && v->reported_ns && now - v->reported_ns < g_dt3_report_ns) return;
+    char note[200], ra[96] = "-";
+    size_t at = 0;
+    if (v->refused)
+        at = (size_t)snprintf(note, sizeof(note), "dropped %u datagram(s) from a non-contact address", v->refused);
+    if (v->garbage)
+        at += (size_t)snprintf(note + at, sizeof(note) - at, "%s%u that no contact's key opens",
+                               at ? ", " : "dropped ", v->garbage);
+    if (v->limited)
+        snprintf(note + at, sizeof(note) - at, "%s%u over the limit", at ? ", " : "dropped ", v->limited);
+    bool known = v->refused || v->limited;
+    if (known) dt3_addr_str(&v->last, false, ra, sizeof(ra));
+    printf("  [refused] %s (last %s)\n", note, ra);
+    fflush(stdout);
+    dt3_log(v->cfg, "REJECT", "-", known ? &v->last : NULL, NULL, NULL, MPCP_ERR_PROTO, note);
+    v->refused = v->garbage = v->limited = 0;
+    v->reported_ns = now;
+}
+
+/* Runs while the server waits for a contact.  false: none is left. */
+static bool dt3_srv_tick(dt3_link_t *L)
+{
+    dt3_srv_t *v = L->srv;
+    dt3_names_apply(L);
+    if (L->ip_rejects || L->limited) v->last = L->last_reject;
+    v->refused += L->ip_rejects;
+    v->garbage += L->noise;
+    v->limited += L->limited;
+    L->ip_rejects = L->noise = L->limited = 0;
+    dt3_srv_report(v, false);
+    for (int i = 0; i < L->ncand; i++)
+        if (!atomic_load(&v->revoked[L->cand_src[i]])) return true;
+    return false;
 }
 
 static int dt3_server_loop(void *arg, bool *flag)
@@ -10205,10 +10628,26 @@ static int dt3_server_loop(void *arg, bool *flag)
     mpcp_contact_t *const *list = sv->list;
     int n = sv->n, sessions = 0;
     char d[1200];
+    dt3_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.cfg = cfg;
+    srv.revoked = sv->revoked;
+    srv.names = dt3_names_new(list, n);
+    if (!srv.names) {
+        mpcp_perror("server", MPCP_ERR_ALLOC);
+        return MPCP_ERR_ALLOC;
+    }
     while (!g_dt3_interrupted) {
+        int left = 0;
+        for (int i = 0; i < n; i++) left += !atomic_load(&srv.revoked[i]);
+        if (!left) {
+            printf("  No paired contacts are left.\n");
+            break;
+        }
         dt3_link_t L;
         int rc = dt3_link_socket(&L, cfg, false, cfg->port_base);
         if (rc == MPCP_OK) {
+            L.srv = &srv;
             rc = dt3_link_use_contacts(&L, (mpcp_contact_t **)list, n, true, true);
             if (rc != MPCP_OK) dt3_link_close(&L);
         }
@@ -10220,14 +10659,7 @@ static int dt3_server_loop(void *arg, bool *flag)
         printf("  Waiting for a contact - Ctrl-C to stop...\n");
         fflush(stdout);
         rc = dt3_handshake(&L, 0);
-        if (L.ip_rejects) {
-            char ra[96];
-            dt3_addr_str(&L.last_reject, false, ra, sizeof(ra));
-            char note[96];
-            snprintf(note, sizeof(note), "dropped %u datagram(s) from a non-contact address", L.ip_rejects);
-            printf("  [refused] %s (last %s)\n", note, ra);
-            dt3_log(cfg, "REJECT", "-", &L.last_reject, NULL, NULL, MPCP_ERR_PROTO, note);
-        }
+        (void)dt3_srv_tick(&L);
         if (rc != MPCP_OK) {
             dt3_link_close(&L);
             continue;
@@ -10270,16 +10702,319 @@ static int dt3_server_loop(void *arg, bool *flag)
                 }
             }
         }
-        if (rc != MPCP_OK) mpcp_perror(L.is_sender ? "send" : "receive", rc);
+        if (rc != MPCP_OK && atomic_load(&srv.revoked[L.cand_src[L.sel]])) {
+            printf("\n  Ended: %s is no longer a paired contact.\n", c->alias);
+            note = "contact removed";
+        } else if (rc != MPCP_OK) mpcp_perror(L.is_sender ? "send" : "receive", rc);
+        if (L.stalled && n > 1) /* the others first */
+            srv.hold_until[L.cand_src[L.sel]] = mpcp_now_ns() + g_dt3_stall_ns / 2;
         dt3_log(cfg, L.is_sender ? "SEND" : "RECV", c->alias, &L.peer, c->pk, &x, rc, note);
         dt3_report_tamper(cfg, &L, c->alias, c->pk);
         dt3_link_close(&L);
         sessions++;
     }
+    dt3_srv_report(&srv, true);
+    dt3_names_put(srv.names);
     printf("\n  Server stopped after %d session(s).\n", sessions);
     fflush(stdout);
     return MPCP_OK;
 }
+
+#ifndef _WIN32
+/* A server on loopback, and contacts that behave well or badly. */
+static atomic_int g_ut_dns; /* what the fake name server answers: 127.0.0.<n>, 0 = nothing */
+
+static int ut_lookup(const char *host, uint16_t port, dt3_addr_t *out, int max)
+{
+    (void)host;
+    int v = atomic_load(&g_ut_dns);
+    if (v == 0 || max < 1) return 0;
+    struct in_addr a;
+    a.s_addr = htonl(0x7F000000u + (uint32_t)v);
+    dt3_addr_v4(out, a, htons(port));
+    return 1;
+}
+
+static void *ut_server_thread(void *arg)
+{
+    (void)dt3_server_loop(arg, NULL);
+    return NULL;
+}
+
+typedef enum { UT_PUSH, UT_DECOYS, UT_HELLO_ONLY } ut_how_t;
+typedef struct {
+    const mpcp_config_t *cfg;
+    mpcp_contact_t *to;
+    const char *file;
+    uint16_t port;
+    ut_how_t how;
+    uint32_t secs;
+    double took;
+    int rc;
+} ut_client_t;
+
+static void *ut_client(void *arg)
+{
+    ut_client_t *u = arg;
+    dt3_link_t C;
+    dt3_pkt_t pk;
+    uint64_t t0 = mpcp_now_ns();
+    if ((u->rc = dt3_link_socket(&C, u->cfg, true, 0)) != MPCP_OK) return NULL;
+    u->rc = dt3_link_use_contacts(&C, &u->to, 1, false, false);
+    dt3_lo_addr(&C.peer, u->port, false);
+    C.peer_known = true;
+    if (u->how == UT_HELLO_ONLY) { /* never shows that it saw an answer */
+        while (mpcp_now_ns() - t0 < (uint64_t)u->secs * 1000000000ULL) {
+            dt3_send_hello(&C);
+            ui_sleep_ms(50);
+        }
+    } else if (u->rc == MPCP_OK) u->rc = dt3_handshake(&C, u->secs);
+    if (u->rc == MPCP_OK && u->how == UT_PUSH) u->rc = dt3_send_file(&C, u->file, NULL);
+    if (u->rc == MPCP_OK && u->how == UT_DECOYS) { /* announces a file, then sends only decoys */
+        uint8_t meta[51] = { 0 };
+        uint64_t off;
+        dt3_put64(meta, 1000000);
+        dt3_put16(meta + 48, 1);
+        meta[50] = 'x';
+        u->rc = dt3_meta_exchange(&C, meta, sizeof(meta), &off);
+        while (u->rc == MPCP_OK && mpcp_now_ns() - t0 < (uint64_t)u->secs * 1000000000ULL) {
+            dt3_send_ghost(&C);
+            if (dt3_rx(&C, 20000000ULL, &pk) == 1 && pk.type == DT3_T_ABORT) u->rc = MPCP_ERR_ABORTED;
+        }
+    }
+    dt3_link_close(&C);
+    u->took = (double)(mpcp_now_ns() - t0) / 1e9;
+    return NULL;
+}
+
+static int ut_push(ut_client_t u, uint32_t secs)
+{
+    u.how = UT_PUSH;
+    u.secs = secs;
+    (void)ut_client(&u);
+    return u.rc;
+}
+
+/* Lines with word in the log. */
+static int ut_log_count(const char *path, const char *word)
+{
+    char line[1024];
+    int n = 0;
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof(line), f)) n += strstr(line, word) != NULL;
+    if (f) fclose(f);
+    return n;
+}
+
+static void ut_wait(int ms)
+{
+    for (; ms > 0; ms -= 100) ui_sleep_ms(100);
+}
+
+static void ut_server(void)
+{
+    char dir[512], kda[800], kdb[800], kdc[800], file[700];
+    mpcp_contact_t ab, ba, cb, bc;
+    uint8_t pc[32];
+    if (dt3_tmpdir(dir, sizeof(dir), "utsv") != 0) {
+        UT("server: temp dir", false);
+        return;
+    }
+    snprintf(kdc, sizeof(kdc), "%s/keys_c", dir);
+    if (dt3_test_pair(dir, kda, kdb, sizeof(kda), &ab, &ba) != 0 || mpcp_ed25519_keygen(kdc) != MPCP_OK ||
+        mpcp_ed25519_load_pk(kdc, pc) != MPCP_OK) {
+        UT("server: keys", false);
+        return;
+    }
+    cb = ab; /* carol's view of the server, and the other way round */
+    bc = ba;
+    randombytes_buf(cb.secret, 32);
+    memcpy(bc.secret, cb.secret, 32);
+    memcpy(bc.pk, pc, 32);
+    snprintf(bc.alias, sizeof(bc.alias), "carol");
+    snprintf(file, sizeof(file), "%s/hello.txt", dir);
+    dt3_put_text(file, "hello\n");
+    mpcp_config_t ca, cc, cs;
+    ut_cfg(&ca, "");
+    ut_cfg(&cs, "");
+    cc = ca;
+    snprintf(ca.auth_keydir, sizeof(ca.auth_keydir), "%.500s", kda);
+    snprintf(cs.auth_keydir, sizeof(cs.auth_keydir), "%.500s", kdb);
+    snprintf(cc.auth_keydir, sizeof(cc.auth_keydir), "%.500s", kdc);
+    snprintf(cs.server_dir, sizeof(cs.server_dir), "%.480s/srv", dir);
+    snprintf(cs.log_file, sizeof(cs.log_file), "%.480s/log", dir);
+    dt3_link_t probe;
+    if (dt3_link_socket(&probe, &cs, false, 0) != MPCP_OK) {
+        UT("server: port", false);
+        return;
+    }
+    uint16_t port = cs.port_base = probe.local_port;
+    dt3_link_close(&probe);
+    ut_client_t alice = { .cfg = &ca, .to = &ab, .file = file, .port = port };
+    ut_client_t carol = { .cfg = &cc, .to = &cb, .file = file, .port = port };
+    ut_client_t bad;
+    mpcp_contact_t *list[2] = { &ba, &bc };
+    static atomic_uchar revoked[2];
+    dt3_server_t sv = { &cs, list, 2, revoked };
+    const uint64_t every = g_dt3_names_every, retry = g_dt3_names_retry, half = g_dt3_halfopen_ns;
+    const uint64_t stall_ns = g_dt3_stall_ns;
+    pthread_t th, tb;
+
+    /* names: none resolves, later one does, then it changes, then fails */
+    g_dt3_lookup = ut_lookup;
+    g_dt3_names_every = g_dt3_names_retry = 200000000ULL;
+    atomic_store(&g_ut_dns, 0);
+    snprintf(ba.host, sizeof(ba.host), "alice.example");
+    snprintf(bc.host, sizeof(bc.host), "carol.example");
+    pthread_create(&th, NULL, ut_server_thread, &sv);
+    ut_wait(300);
+    bool ok = ut_push(alice, 1) != MPCP_OK; /* also: refused while waiting */
+    int lines = ut_log_count(cs.log_file, "REJECT");
+    UT("server: refused packets are logged while it waits, in one line", lines == 1);
+    atomic_store(&g_ut_dns, 1);
+    ut_wait(500);
+    UT("server: goes on waiting when no name resolves, and serves once one does", ok && ut_push(alice, 3) == MPCP_OK);
+    atomic_store(&g_ut_dns, 77);
+    ut_wait(500);
+    ok = ut_push(alice, 1) != MPCP_OK;
+    atomic_store(&g_ut_dns, 1);
+    ut_wait(500);
+    UT("server: a contact's new address is picked up while waiting", ok && ut_push(alice, 3) == MPCP_OK);
+    atomic_store(&g_ut_dns, 0);
+    ut_wait(500);
+    UT("server: the last good address is kept when DNS fails", ut_push(alice, 3) == MPCP_OK);
+
+    /* a contact that only keeps the server busy */
+    g_dt3_stall_ns = 1000000000ULL;
+    bad = alice;
+    bad.how = UT_DECOYS;
+    bad.secs = 8;
+    (void)ut_client(&bad);
+    UT("server: decoys without data do not hold it", bad.rc == MPCP_ERR_ABORTED && bad.took < 5.0);
+    UT("server: the next contact is served", ut_push(carol, 5) == MPCP_OK);
+    g_dt3_stall_ns = stall_ns;
+    g_dt3_halfopen_ns = 600000000ULL;
+    bad.how = UT_HELLO_ONLY;
+    bad.secs = 5;
+    pthread_create(&tb, NULL, ut_client, &bad);
+    ut_wait(200);
+    ok = ut_push(carol, 4) == MPCP_OK;
+    pthread_join(tb, NULL);
+    g_dt3_halfopen_ns = half;
+    UT("server: a contact that never completes the handshake does not hold it", ok);
+
+    /* removed while the server runs */
+    int had = contact_count;
+    mpcp_contact_t keep[2] = { contacts[0], contacts[1] };
+    contacts[0] = ba;
+    contacts[1] = bc;
+    contact_count = 2;
+    dt3_watch_t watch = { .list = list, .n = 2, .revoked = revoked };
+    dt3_side_t side = { NULL, &watch };
+    ok = contacts_save() == MPCP_OK;
+    dt3_side_start(&side);
+    ut_wait(300);
+    ok = ok && ut_push(alice, 3) == MPCP_OK;
+    contacts[0] = bc;
+    contact_count = 1;
+    (void)contacts_save();
+    ut_wait(1300);
+    ok = ok && ut_push(alice, 1) != MPCP_OK && ut_push(carol, 3) == MPCP_OK;
+    UT("server: a contact removed meanwhile is refused, the others are not", ok);
+    contact_count = 0;
+    bad = carol; /* in the middle of a session */
+    bad.how = UT_DECOYS;
+    bad.secs = 6;
+    pthread_create(&tb, NULL, ut_client, &bad);
+    ut_wait(500);
+    (void)contacts_save();
+    pthread_join(th, NULL); /* ends by itself: nobody is left */
+    UT("server: removal also ends a session under way", atomic_load(&revoked[1]) == 1);
+    dt3_side_stop(&side);
+    pthread_join(tb, NULL);
+    contacts[0] = keep[0];
+    contacts[1] = keep[1];
+    contact_count = had;
+    g_dt3_names_every = every;
+    g_dt3_names_retry = retry;
+    g_dt3_lookup = dt3_resolve;
+
+    /* a flood from an accepted address costs little, and leaves no trace */
+    dt3_link_t S;
+    dt3_pkt_t pk;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(port);
+    uint8_t junk[DT3_WIRE];
+    randombytes_buf(junk, sizeof(junk));
+    snprintf(ba.host, sizeof(ba.host), "127.0.0.1");
+    snprintf(bc.host, sizeof(bc.host), "127.0.0.1");
+    (void)dt3_link_socket(&S, &cs, false, port);
+    (void)dt3_link_use_contacts(&S, list, 2, true, true);
+    for (int i = 0; i < 20000; i++) {
+        (void)sendto(s, junk, sizeof(junk), 0, (struct sockaddr *)&to, sizeof(to));
+        (void)dt3_rx(&S, 0, &pk);
+    }
+    while (dt3_rx(&S, 0, &pk) != 0) {}
+    UT("server: a flood is dropped before decryption", S.noise >= 100 && S.noise < 2000 && S.limited > 15000);
+    dt3_link_close(&S);
+    close(s);
+    dt3_limit_t m;
+    memset(&m, 0, sizeof(m));
+    dt3_addr_t from;
+    int through = 0, one = 0;
+    for (uint32_t i = 0; i < 100000; i++) { /* a new source each time: the total still holds */
+        struct in_addr a = { .s_addr = htonl(0x0A000000u + i) };
+        dt3_addr_v4(&from, a, 1);
+        through += dt3_limit_ok(&m, &from, 1000000000ULL);
+    }
+    struct in_addr a = { .s_addr = htonl(0x0A000001u) };
+    dt3_addr_v4(&from, a, 1);
+    for (int i = 0; i < 100; i++) one += dt3_limit_ok(&m, &from, 3000000000ULL + (uint64_t)i * 50000000ULL);
+    UT("server: the limit holds over many sources, and lets a peer in after a flood",
+       through == (int)(2 * DT3_LIM_ALL) && one == 100);
+    atomic_store(&revoked[0], 0);
+    atomic_store(&revoked[1], 0);
+    pthread_create(&th, NULL, ut_server_thread, &sv);
+    s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    for (int i = 0; i < 20000; i++) (void)sendto(s, junk, sizeof(junk), 0, (struct sockaddr *)&to, sizeof(to));
+    close(s);
+    UT("server: a contact connects once a flood has stopped", ut_push(alice, 5) == MPCP_OK);
+    atomic_store(&revoked[0], 1);
+    ut_wait(1500);
+    ok = pthread_kill(th, 0) == 0; /* one is left */
+    atomic_store(&revoked[1], 1);
+    uint64_t t0 = mpcp_now_ns();
+    pthread_join(th, NULL);
+    UT("server: ends by itself while it waits, once no contact is left", ok && mpcp_now_ns() - t0 < 5000000000ULL);
+
+    /* what counts as progress, by a made-up clock */
+    const uint64_t sec = 1000000000ULL;
+    dt3_stall_t w = { 0, 0, 0 };
+    bool slow = false, pad = false, more, tail;
+    uint64_t t = sec, n = 0;
+    for (; t < 10000 * sec; t += sec) slow |= dt3_stalled(&w, n += 5, t, true); /* 6 KB/s for hours */
+    uint64_t end = t;
+    for (; t < end + 1250 * sec; t += sec) pad |= dt3_stalled(&w, n, t, true); /* an eighth as padding */
+    dt3_stall_t w2 = w;
+    more = dt3_stalled(&w2, n + 1000, t, true); /* data again: that was no padding */
+    tail = dt3_stalled(&w, n, end + 3000 * sec, true);
+    UT("server: slow transfers and size padding are no stall", !slow && !pad);
+    UT("server: silence longer than any padding, or data after it, is", more && tail);
+    w = (dt3_stall_t){ 0, 0, 0 };
+    slow = false;
+    for (t = sec, n = 0; t < 300 * sec; t += sec) slow |= dt3_stalled(&w, n += 1, t, true); /* a trickle */
+    UT("server: a trickle is a stall", slow);
+    sodium_memzero(&ab, sizeof(ab));
+    sodium_memzero(&ba, sizeof(ba));
+    sodium_memzero(&cb, sizeof(cb));
+    sodium_memzero(&bc, sizeof(bc));
+    dt3_rm_rf(dir);
+}
+#endif
 
 /* ---------------------------------------------------------------------
  * Inbox: list, release or delete quarantined files; view / verify the log
