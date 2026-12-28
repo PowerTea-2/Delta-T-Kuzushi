@@ -1170,19 +1170,13 @@ static bool dt3_which(const char *name, char *out, size_t cap)
 #endif
 }
 
-/* A system program, found only in the system's own directories: what may
- * run as root must not be whatever a writable PATH entry puts first. */
 #ifndef _WIN32
 static const char *g_dt3_fake_sys = NULL; /* tests: stand-ins for the tools, run without root */
-#endif
+
+/* A system program, found only in the system's own directories: what may
+ * run as root must not be whatever a writable PATH entry puts first. */
 static bool dt3_which_sys(const char *name, char *out, size_t cap)
 {
-#ifdef _WIN32
-    (void)name;
-    (void)out;
-    (void)cap;
-    return false;
-#else
     static const char *const dirs[] = { "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
     if (g_dt3_fake_sys && (size_t)snprintf(out, cap, "%s/%s", g_dt3_fake_sys, name) < cap && access(out, X_OK) == 0)
         return true;
@@ -1193,8 +1187,8 @@ static bool dt3_which_sys(const char *name, char *out, size_t cap)
             return true;
     }
     return false;
-#endif
 }
+#endif
 
 /* Run argv[0] (an absolute path, or looked up on PATH).  stdout goes to
  * out (if given), stderr and stdin to /dev/null.  Returns the exit status,
@@ -1255,14 +1249,11 @@ static int dt3_spawn(const char *const argv[], char *out, size_t cap)
 #endif
 }
 
+#ifndef _WIN32
 /* As dt3_spawn, as root: through sudo, or pkexec (a password window) in
  * the desktop app, which has no terminal to ask in. */
 static int dt3_spawn_root(const char *const argv[])
 {
-#ifdef _WIN32
-    (void)g_dt3_gui;
-    return dt3_spawn(argv, NULL, 0);
-#else
     char tool[512], helper[512];
     if (!dt3_which_sys(argv[0], tool, sizeof(tool))) return -1;
     const char *v[16] = { tool };
@@ -1276,8 +1267,8 @@ static int dt3_spawn_root(const char *const argv[])
     for (size_t i = 1; argv[i] && n < 14; i++) v[++n] = argv[i];
     v[n + 1] = NULL;
     return dt3_spawn(v, NULL, 0);
-#endif
 }
+#endif
 
 /* ---------------------------------------------------------------------
  * Firewall.  Only an active firewalld or ufw is offered to be opened:
@@ -1290,6 +1281,7 @@ typedef enum { FW_NONE,
                FW_UFW,
                FW_IPTABLES } fw_type_t;
 
+#ifndef _WIN32
 static fw_type_t fw_detect(void)
 {
     char tool[1024], ctl[512];
@@ -1318,6 +1310,7 @@ static const char *fw_name(fw_type_t fw)
     default: return "none";
     }
 }
+#endif
 
 static void contacts_path(char *out, size_t size);
 
@@ -10822,6 +10815,10 @@ static void dt3_job_do(dt3_job_t *J, dt3_link_t *L, const dt3_server_t *sv, dt3_
     if (J->kind != DT3_JOB_SERVER) O->peer = L->peer;
 }
 
+/* Before each line of the worker's in what the desktop app captures: it
+ * takes addresses and file names only from the program's own lines. */
+#define DT3_TEXT_MARK '\001'
+
 /* The desktop app shows these where they are seen. */
 static void (*g_dt3_warn_hook)(const char *text);
 
@@ -10930,10 +10927,6 @@ static bool dt3_job_send(int ctl, const dt3_job_t *J)
     }
     return true;
 }
-
-/* Before each line of the worker's in what the desktop app captures: it
- * takes addresses and file names only from the program's own lines. */
-#define DT3_TEXT_MARK '\001'
 
 /* A line of the worker's, as far as it is harmless: readable characters
  * and Delta-T's own colours.  Errors go to stderr, as when it was one
