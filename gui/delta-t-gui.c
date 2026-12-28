@@ -46,6 +46,7 @@ typedef struct {
     bool all;                /* collect: everything queued, not just the oldest */
     bool nothing;            /* out: the server had nothing queued */
     int got;                 /* out: items collected */
+    char saved[1024];        /* out: the last file or folder received */
     bool inviter;            /* pairing: showed the code */
     dt3_qitem_t item;        /* release */
     dt3_pairing_t P;         /* pairing result */
@@ -63,6 +64,7 @@ static char last_saved[PATH_MAX];
 
 /* footer */
 static GtkWidget *f_wire, *f_status, *f_detail, *f_bar, *f_rate, *f_info, *f_cancel, *f_open, *f_addrs, *f_addrs_row;
+static GtkWidget *f_warn;
 static GtkWidget *details_rev, *details_view;
 static GString *out_line, *addrs;
 
@@ -95,6 +97,7 @@ typedef struct {
 
 static GMutex prog_mu;
 static prog_t prog;
+static char warn_text[600]; /* under prog_mu: what to know about this session's sandbox */
 
 static void refresh_all(void);
 static void start_job(job_t *j);
@@ -465,7 +468,9 @@ static bool addrs_has(const char *item)
     return false;
 }
 
-static void out_handle_line(char *l)
+/* session: printed by the session process.  Whoever took that over could
+ * print anything, so nothing is acted on: it is only shown. */
+static void out_handle_line(char *l, bool session)
 {
     while (*l == ' ' || *l == '\r') l++;
     l[strcspn(l, "\r")] = '\0';
@@ -488,7 +493,7 @@ static void out_handle_line(char *l)
         }
         return;
     }
-    bool lan = !strncmp(l, "LAN ", 4), net = !strncmp(l, "INTERNET ", 9);
+    bool lan = !session && !strncmp(l, "LAN ", 4), net = !session && !strncmp(l, "INTERNET ", 9);
     if (lan || net) {
         char *a = l + (lan ? 4 : 9);
         while (*a == ' ') a++;
@@ -505,11 +510,10 @@ static void out_handle_line(char *l)
         g_free(item);
         return;
     }
-    if (!strncmp(l, "Saved to: ", 10)) snprintf(last_saved, sizeof(last_saved), "%s", l + 10);
-    if (!strncmp(l, "Released to ", 12)) snprintf(last_saved, sizeof(last_saved), "%s", l + 12);
+    if (!session && !strncmp(l, "Released to ", 12)) snprintf(last_saved, sizeof(last_saved), "%s", l + 12);
     char *c = strstr(l, " - Ctrl-C to stop");
     if (c) *c = '\0';
-    if (!strncmp(l, "Unpacked ", 9) && strstr(l, " into ")) {
+    if (!session && !strncmp(l, "Unpacked ", 9) && strstr(l, " into ")) {
         char *p = strstr(l, " into ") + 6, *q = strstr(p, " (unsafe");
         snprintf(last_saved, sizeof(last_saved), "%.*s", q ? (int)(q - p) : (int)strlen(p), p);
     }
@@ -518,18 +522,26 @@ static void out_handle_line(char *l)
 
 static gboolean on_output(gpointer data)
 {
-    char *s = data;
-    details_append(s);
+    static bool session; /* the current line has the mark */
+    char *s = data, *w = s;
     for (char *p = s; *p; p++) {
+        if (*p == DT3_TEXT_MARK) {
+            session = true;
+            continue;
+        }
+        *w++ = *p;
         if (*p == '\n') {
-            out_handle_line(out_line->str);
+            out_handle_line(out_line->str, session);
             g_string_truncate(out_line, 0);
+            session = false;
         } else if (*p != '\r' || p[1] == '\n') {
             g_string_append_c(out_line, *p);
         } else {
             g_string_truncate(out_line, 0); /* "\r" rewrites the line */
         }
     }
+    *w = '\0';
+    details_append(s);
     g_free(s);
     return G_SOURCE_REMOVE;
 }
@@ -593,10 +605,29 @@ static void progress_hook(bool sending, uint64_t done, uint64_t total, double ra
     g_mutex_unlock(&prog_mu);
 }
 
+static void warn_hook(const char *text)
+{
+    g_mutex_lock(&prog_mu);
+    snprintf(warn_text, sizeof(warn_text), "Careful: %s", text);
+    g_mutex_unlock(&prog_mu);
+}
+
+/* Stays until the next job starts. */
+static void warn_show(void)
+{
+    char t[sizeof(warn_text)];
+    g_mutex_lock(&prog_mu);
+    snprintf(t, sizeof(t), "%s", warn_text);
+    g_mutex_unlock(&prog_mu);
+    label_text(f_warn, t);
+    gtk_widget_set_visible(f_warn, t[0] != '\0');
+}
+
 static gboolean progress_tick(gpointer d)
 {
     (void)d;
     if (busy_op == OP_NONE) return G_SOURCE_CONTINUE;
+    warn_show();
     if (cancel_wanted) g_dt3_interrupted = 1; /* in case the session reset it while starting */
     g_mutex_lock(&prog_mu);
     bool fresh = prog.fresh;
@@ -645,6 +676,7 @@ static int job_session(job_t *j)
     }
     int rc = ui_run_session(&g_wcfg, &s);
     j->nothing = s.nothing;
+    snprintf(j->saved, sizeof(j->saved), "%s", s.saved);
     return rc;
 }
 
@@ -668,6 +700,7 @@ static int job_fetch(job_t *j)
             j->nothing = true;
             return MPCP_OK;
         }
+        snprintf(j->saved, sizeof(j->saved), "%s", s.saved);
         j->got++;
         if (!j->all || g_dt3_interrupted || cancel_wanted || j->got >= 10000) return MPCP_OK;
     }
@@ -763,7 +796,8 @@ static void start_job(job_t *j)
     g_cli_open_fw = false; /* only jobs that wait for the peer open the firewall */
     if (j->op == OP_RECV || j->op == OP_PAIR || j->op == OP_SERVER) firewall_ok();
     g_wcfg = g_cfg;
-    last_saved[0] = '\0';
+    last_saved[0] = warn_text[0] = '\0'; /* no job runs: nobody else uses it */
+    warn_show();
     g_string_truncate(addrs, 0);
     gtk_widget_hide(f_addrs_row);
     gtk_widget_hide(f_open);
@@ -798,10 +832,16 @@ static gboolean job_done(gpointer data)
     bool stopped = cancel_wanted;
     if (g_dt3_interrupted && !cancel_wanted) quit_after_job = true; /* SIGTERM / SIGHUP stopped the job */
     set_busy(OP_NONE);
+    warn_show();
+    if (j->saved[0]) snprintf(last_saved, sizeof(last_saved), "%s", j->saved);
     char msg[PATH_MAX + 64];
     const char *state = NULL, *hint = NULL;
     if (op == OP_SERVER) {
         snprintf(msg, sizeof(msg), "Server stopped");
+        if (j->rc != MPCP_OK && !stopped) {
+            hint = "It could not go on. Details says why.";
+            state = "error";
+        }
     } else if (op == OP_FETCH && j->got && (j->rc != MPCP_OK || stopped)) {
         if (stopped) snprintf(msg, sizeof(msg), "Stopped after collecting %d", j->got);
         else snprintf(msg, sizeof(msg), "Collected %d, then failed: %s", j->got, mpcp_strerror((mpcp_err_t)j->rc));
@@ -3445,6 +3485,10 @@ static GtkWidget *build_footer(void)
     for (GList *k = kids; k; k = k->next) gtk_widget_show(k->data);
     g_list_free(kids);
     gtk_box_pack_start(GTK_BOX(f), f_addrs_row, FALSE, FALSE, 0);
+    f_warn = label("", "small footer-row");
+    gtk_widget_set_margin_top(f_warn, -4);
+    gtk_widget_set_no_show_all(f_warn, TRUE);
+    gtk_box_pack_start(GTK_BOX(f), f_warn, FALSE, FALSE, 0);
     return f;
 }
 
@@ -3792,6 +3836,7 @@ int main(int argc, char **argv)
     g_noninteractive = true; /* the engine never reads the terminal */
     g_dt3_gui = true;
     g_dt3_progress_hook = progress_hook;
+    g_dt3_warn_hook = warn_hook;
     g_set_prgname("delta-t-gui");
 #ifdef _WIN32
     /* No D-Bus session on Windows: without this GLib goes looking for one

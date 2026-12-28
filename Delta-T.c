@@ -1656,8 +1656,7 @@ static void fw_cleanup(void)
  *   read:   those, and the file or folder being sent - not Delta-T's keys,
  *           contacts, settings or log, nor the rest of home;
  *   run:    nothing.
- * In the terminal each session runs in a process of its own (see "The
- * session process"); the desktop app confines the worker thread of the job.
+ * Each session runs in a process of its own (see "The session process").
  * --------------------------------------------------------------------- */
 typedef struct {
     const char *rw[4]; /* folders it may change (NULL = unused) */
@@ -1724,24 +1723,21 @@ static int dt3_ll_allow(int rs, const char *path, uint64_t rights, uint64_t hand
     return r == 0 ? 0 : -1;
 }
 
-/* A ruleset for R; -1 if a step fails, which one goes to why.  app: for a
- * thread of the desktop app, which also writes the log and reads settings;
- * NULL: a whole process, with no TCP and no reaching outside through
- * abstract sockets or signals either. */
-static int dt3_ll_ruleset(const dt3_reach_t *R, const mpcp_config_t *app, char *why, size_t cap)
+/* A ruleset for R: also no TCP, and no reaching outside through abstract
+ * sockets or signals.  -1 if a step fails: which one goes to why. */
+static int dt3_ll_ruleset(const dt3_reach_t *R, char *why, size_t cap)
 {
-    const bool whole_process = !app;
     int abi = dt3_ll_abi();
     struct dt3_ll_ruleset attr = { 0, 0, 0 };
     attr.fs = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR | LL_FS_REMOVE_DIR |
               LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SOCK |
               LL_FS_MAKE_FIFO | LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM | LL_FS_REFER | (abi >= 3 ? LL_FS_TRUNCATE : 0);
     size_t size = sizeof(uint64_t);
-    if (whole_process && abi >= 4) {
+    if (abi >= 4) {
         attr.net = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP; /* sessions are UDP only */
         size = 2 * sizeof(uint64_t);
     }
-    if (whole_process && abi >= 6) {
+    if (abi >= 6) {
         attr.scoped = LL_SCOPE_ABSTRACT | LL_SCOPE_SIGNAL;
         size = sizeof(attr);
     }
@@ -1760,26 +1756,6 @@ static int dt3_ll_ruleset(const dt3_reach_t *R, const mpcp_config_t *app, char *
         close(rs);
         return -1;
     }
-    if (!app) return rs;
-    /* Delta-T's own folder: contacts, log, tripwire log */
-    char own[3][600];
-    const char *src[3] = { app->log_file, app->canary_log, NULL };
-    char cp[600];
-    contacts_path(cp, sizeof(cp));
-    src[2] = cp;
-    for (int i = 0; i < 3; i++) {
-        snprintf(own[i], sizeof(own[i]), "%s", src[i]);
-        char *sl = strrchr(own[i], '/');
-        if (!sl || sl == own[i]) continue;
-        *sl = '\0';
-        (void)mkdir_p(own[i]);
-        (void)dt3_ll_allow(rs, own[i], rw, attr.fs);
-    }
-    /* the system's libraries, name service and locale files; terminals */
-    static const char *const sys[] = { "/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin",
-                                       "/opt", "/run", "/nix/store", "/gnu/store" };
-    for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++) (void)dt3_ll_allow(rs, sys[i], rd, attr.fs);
-    (void)dt3_ll_allow(rs, "/dev", LL_FS_READ_FILE | LL_FS_WRITE_FILE | LL_FS_TRUNCATE, attr.fs);
     return rs;
 }
 
@@ -1800,7 +1776,7 @@ static int dt3_confine(const dt3_reach_t *R, bool no_landlock, bool refuse, char
                                      : "this kernel has no Landlock, or it is switched off");
         return 0;
     }
-    int rs = dt3_ll_ruleset(R, NULL, why, cap);
+    int rs = dt3_ll_ruleset(R, why, cap);
     if (rs < 0) return -1;
     int rc = dt3_ll_enter(refuse ? -1 : rs);
     if (rc != 0) snprintf(why, cap, "entering the sandbox: %s", strerror(errno));
@@ -8533,7 +8509,7 @@ static void ut_sandbox(void)
     R.rw[0] = in;
     R.ro[0] = src;
     char why[256];
-    int rs = dt3_ll_ruleset(&R, NULL, why, sizeof(why)), pfd[2] = { -1, -1 };
+    int rs = dt3_ll_ruleset(&R, why, sizeof(why)), pfd[2] = { -1, -1 };
     if (rs < 0 || pipe(pfd) != 0) {
         UT("sandbox: ruleset", false);
         if (rs >= 0) close(rs);
@@ -10846,11 +10822,17 @@ static void dt3_job_do(dt3_job_t *J, dt3_link_t *L, const dt3_server_t *sv, dt3_
     if (J->kind != DT3_JOB_SERVER) O->peer = L->peer;
 }
 
+/* The desktop app shows these where they are seen. */
+static void (*g_dt3_warn_hook)(const char *text);
+
 /* The session can reach files of the user it should not: say so. */
 static void dt3_warn_open(const char *why)
 {
-    printf("  warning: this session is not sandboxed: %s.\n"
-           "           It works the same, but a flaw in Delta-T could reach all your files.\n", why);
+    char t[400];
+    snprintf(t, sizeof(t), "this session is not sandboxed: %s.", why);
+    if (g_dt3_warn_hook) g_dt3_warn_hook(t);
+    printf("  warning: %s\n"
+           "           It works the same, but a flaw in Delta-T could reach all your files.\n", t);
     fflush(stdout);
 }
 
@@ -10949,6 +10931,10 @@ static bool dt3_job_send(int ctl, const dt3_job_t *J)
     return true;
 }
 
+/* Before each line of the worker's in what the desktop app captures: it
+ * takes addresses and file names only from the program's own lines. */
+#define DT3_TEXT_MARK '\001'
+
 /* A line of the worker's, as far as it is harmless: readable characters
  * and Delta-T's own colours.  Errors go to stderr, as when it was one
  * process; the lines indented under one go with it. */
@@ -10973,6 +10959,7 @@ static void dt3_text_line(dt3_host_t *H, bool end)
     H->err = is_err;
     FILE *f = is_err ? stderr : stdout;
     if (is_err) fflush(stdout);
+    if (g_dt3_gui) putc(DT3_TEXT_MARK, f);
     for (size_t i = 0; i < n;) {
         size_t k = 0, l = 0;
         const size_t nk = sizeof(colour) / sizeof(colour[0]);
@@ -11428,8 +11415,11 @@ static void dt3_reach_check(const dt3_job_t *J)
         for (int k = 0; k < 2; k++) in |= own[k][0] && strncmp(own[k], dir, l) == 0 && (own[k][l] == '/' || !own[k][l]);
         if (!in) continue;
         bool all = !strcmp(dir, home);
-        printf("  warning: the sandbox covers %s%s, with Delta-T's own keys and contacts in it.\n"
-               "           %s\n", all ? "your whole home folder" : "all of ", all ? "" : dir,
+        char t[PATH_MAX + 100];
+        snprintf(t, sizeof(t), "the sandbox covers %s%s, with Delta-T's own keys and contacts in it.",
+                 all ? "your whole home folder" : "all of ", all ? "" : dir);
+        if (g_dt3_warn_hook) g_dt3_warn_hook(t);
+        printf("  warning: %s\n           %s\n", t,
                i ? "Receive into a folder of its own to keep them out of the session's reach."
                  : "They are part of what you send.");
     }
@@ -11443,32 +11433,17 @@ static void dt3_job_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3
     memset(O, 0, sizeof(*O));
 #ifdef __linux__
     dt3_reach_check(J);
-    if (!g_dt3_gui) {
-        dt3_host_run(J, L, side, O);
-        return;
-    }
-    dt3_reach_t R;
-    memset(&R, 0, sizeof(R));
-    for (size_t i = 0; i < sizeof(J->rw) / sizeof(J->rw[0]); i++) R.rw[i] = J->rw[i];
-    R.ro[0] = J->ro;
-    char why[256];
-    int rs = g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(&R, &J->cfg, why, sizeof(why));
+    dt3_host_run(J, L, side, O);
 #else
     dt3_warn_open("this system has no Landlock (Linux 5.19 and later have it)");
-#endif
     dt3_job_fix(J);
     mpcp_contact_t *list[MAX_CONTACTS];
     for (int i = 0; i < J->n; i++) list[i] = &J->list[i];
     dt3_server_t sv = { &J->cfg, list, J->n, side && side->watch ? side->watch->revoked : NULL, NULL };
     dt3_side_start(side);
-#ifdef __linux__
-    if (rs >= 0) {
-        (void)dt3_ll_enter(rs);
-        close(rs);
-    }
-#endif
     dt3_job_do(J, L, &sv, O);
     dt3_side_stop(side);
+#endif
 }
 
 #ifndef _WIN32
@@ -11942,9 +11917,10 @@ static void ut_worker(void)
     (void)contacts_save();
     (void)mpcp_config_set("port_base", "10000");
     dt3_log(&cs, "PAIR", "-", NULL, NULL, NULL, MPCP_OK, "");
-    const bool quiet = g_noninteractive, ll = dt3_ll_abi() >= 2;
+    const bool quiet = g_noninteractive, gui = g_dt3_gui, ll = dt3_ll_abi() >= 2;
     const uint64_t grace = g_dt3_worker_grace;
     g_noninteractive = g_cli_open_fw = true; /* every session opens a firewall port */
+    g_dt3_gui = false;
     g_dt3_fake_sys = bin;
     ut_sess_t u;
     memset(&u, 0, sizeof(u));
@@ -11958,11 +11934,18 @@ static void ut_worker(void)
     if (!ll) printf("  [SKIP] worker: confinement (this kernel has no Landlock, or it is switched off)\n");
     if (ll) {
         g_dt3_fault = DT3_FAULT_PROBE;
-        g_dt3_probe = 0;
-        (void)ut_sess(&u);
+        for (int app = 0; app < 2; app++) {
+            g_dt3_gui = app;
+            g_dt3_probe = 0;
+            const int before = ut_log_count(p, "iptables -I INPUT");
+            (void)ut_sess(&u);
+            g_dt3_gui = false;
+            ok = u.rc == MPCP_OK && g_dt3_probe == 256 && ut_log_count(p, "iptables -I INPUT") > before;
+            UT(app ? "worker: the desktop app's, too"
+                   : "worker: with a firewall rule open, it can save, but not reach keys, contacts, settings, log or system",
+               ok);
+        }
         g_dt3_fault = 0;
-        UT("worker: with a firewall rule open, it can save, but not reach keys, contacts, settings, log or system",
-           u.rc == MPCP_OK && g_dt3_probe == 256 && ut_log_count(p, "iptables -I INPUT") > 0);
         ok = ut_confine(&cs, &ba, DT3_FAULT_ENTER, "", &unread) == MPCP_ERR_CONFINE;
         UT("worker: a sandbox that cannot be entered ends the session before it reads the network", ok && unread);
         ok = ut_confine(&cs, &ba, 0, "/nonexistent/x", &unread) == MPCP_ERR_CONFINE;
@@ -11976,15 +11959,20 @@ static void ut_worker(void)
        ut_shown(keep, out, "warning: this session is not sandboxed: this kernel has no Landlock") && ok && !unread);
 
     /* killed, or deaf to Ctrl-C */
-    pthread_create(&th, NULL, ut_sess, &u);
-    for (int i = 0; i < 100 && !atomic_load(&g_dt3_worker_pid); i++) ui_sleep_ms(20);
-    ut_wait(300);
-    ok = dt3_has_text(rules, "") ? false : atomic_load(&g_dt3_worker_pid) > 0;
-    if (ok) kill(atomic_load(&g_dt3_worker_pid), SIGKILL);
-    else g_dt3_interrupted = 1;
-    pthread_join(th, NULL);
-    UT("worker: killed, its firewall rule is removed all the same",
-       ok && u.rc == MPCP_ERR_IO && u.took < 5.0 && dt3_has_text(rules, ""));
+    for (int app = 0; app < 2; app++) {
+        g_dt3_gui = app;
+        pthread_create(&th, NULL, ut_sess, &u);
+        for (int i = 0; i < 100 && !atomic_load(&g_dt3_worker_pid); i++) ui_sleep_ms(20);
+        ut_wait(300);
+        ok = !dt3_has_text(rules, "") && atomic_load(&g_dt3_worker_pid) > 0;
+        if (ok) kill(atomic_load(&g_dt3_worker_pid), SIGKILL);
+        else g_dt3_interrupted = 1;
+        pthread_join(th, NULL);
+        g_dt3_gui = false;
+        ok = ok && u.rc == MPCP_ERR_IO && u.took < 5.0 && dt3_has_text(rules, "");
+        UT(app ? "worker: killed, the desktop app cleans up as well"
+               : "worker: killed, its firewall rule is removed all the same", ok);
+    }
     g_dt3_worker_grace = 300000000ULL;
     g_dt3_fault = DT3_FAULT_DEAF;
     pthread_create(&th, NULL, ut_sess, &u);
@@ -12128,7 +12116,14 @@ static void ut_worker(void)
     static const char evil[] = "\033]0;x\007a\033[2Jb\302\233c\xff\n";
     keep = ut_capture(out);
     dt3_text_take(&H, evil, sizeof(evil) - 1);
-    UT("worker: what it prints cannot drive the terminal", ut_shown(keep, out, "]0;x_a[2Jb_c_\n") && dt3_has_text(out, "]0;x_a[2Jb_c_\n"));
+    UT("worker: what it prints cannot drive the terminal",
+       ut_shown(keep, out, "") && dt3_has_text(out, "]0;x_a[2Jb_c_\n"));
+    g_dt3_gui = true;
+    keep = ut_capture(out);
+    dt3_text_take(&H, "\001LAN 1.2.3.4\n", 13);
+    g_dt3_gui = gui;
+    UT("worker: the desktop app can tell its lines from the program's",
+       ut_shown(keep, out, "") && dt3_has_text(out, "\001_LAN 1.2.3.4\n"));
 
     sodium_free(J);
     contacts[0] = keep0;
