@@ -3785,9 +3785,16 @@ static bool dt3_safe_rel(const char *rel)
  * Windows has no openat and holds the path: dest is new, and an archive
  * can only make plain files and folders, never links, "..", drive or
  * stream names (dt3_safe_rel), so a joined path cannot leave it. */
+/* What an open file is, whatever name it goes by. */
+typedef struct {
+    uint64_t dev, ino, size;
+    bool plain; /* a regular file with exactly one name */
+} dt3_fid_t;
+
 #ifdef _WIN32
 typedef char *dt3_dir_t;
 #define DT3_DIR_NONE NULL
+#define DT3_DIR_CWD  NULL
 
 static dt3_dir_t dt3_dir_root(const char *dest)
 {
@@ -3835,6 +3842,61 @@ static dt3_dir_t dt3_dir_dup(dt3_dir_t d)
     return strdup(d);
 }
 
+/* The folder to receive into: chosen by the user, so links are followed. */
+static dt3_dir_t dt3_dir_open(const char *path)
+{
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? strdup(path) : NULL;
+}
+
+/* A new file (fresh), or an existing one, to receive into. */
+static int dt3_dir_rw(dt3_dir_t d, const char *name, bool fresh)
+{
+    char *p = dt3_dir_join(d, name);
+    int fd = -1;
+    if (p && (fresh || !dt3_is_reparse(p)))
+        fd = open(p, O_RDWR | (fresh ? O_CREAT | O_EXCL : 0) | O_BINARY | O_NOINHERIT, 0600);
+    free(p);
+    return fd;
+}
+
+static int dt3_dir_unlink(dt3_dir_t d, const char *name)
+{
+    char *p = dt3_dir_join(d, name);
+    int r = p ? unlink(p) : -1;
+    free(p);
+    return r;
+}
+
+static bool dt3_file_id(int fd, dt3_fid_t *id)
+{
+    BY_HANDLE_FILE_INFORMATION bi;
+    memset(id, 0, sizeof(*id));
+    if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(fd), &bi)) return false;
+    id->dev = bi.dwVolumeSerialNumber;
+    id->ino = ((uint64_t)bi.nFileIndexHigh << 32) | bi.nFileIndexLow;
+    id->size = ((uint64_t)bi.nFileSizeHigh << 32) | bi.nFileSizeLow;
+    id->plain = bi.nNumberOfLinks == 1 &&
+                !(bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    return true;
+}
+
+/* Rename a/from to b/to unless that name exists (errno EEXIST). */
+static int dt3_rename_new(dt3_dir_t a, const char *from, dt3_dir_t b, const char *to)
+{
+    char *f = a ? dt3_dir_join(a, from) : strdup(from), *t = b ? dt3_dir_join(b, to) : strdup(to);
+    int r = -1;
+    errno = ENOMEM;
+    if (f && t) {
+        r = MoveFileExA(f, t, MOVEFILE_COPY_ALLOWED) ? 0 : -1;
+        DWORD e = GetLastError();
+        if (r != 0) errno = e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : EACCES;
+    }
+    free(f);
+    free(t);
+    return r;
+}
+
 static void dt3_dir_close(dt3_dir_t d)
 {
     free(d);
@@ -3842,6 +3904,7 @@ static void dt3_dir_close(dt3_dir_t d)
 #else
 typedef int dt3_dir_t;
 #define DT3_DIR_NONE (-1)
+#define DT3_DIR_CWD  AT_FDCWD
 
 static dt3_dir_t dt3_dir_root(const char *dest)
 {
@@ -3866,6 +3929,72 @@ static int dt3_dir_create(dt3_dir_t d, const char *name)
 static dt3_dir_t dt3_dir_dup(dt3_dir_t d)
 {
     return dup(d);
+}
+
+/* The folder to receive into: chosen by the user, so links are followed. */
+static dt3_dir_t dt3_dir_open(const char *path)
+{
+    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+/* A new file (fresh), or an existing one, to receive into. */
+static int dt3_dir_rw(dt3_dir_t d, const char *name, bool fresh)
+{
+    return openat(d, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (fresh ? O_CREAT | O_EXCL : 0), 0600);
+}
+
+static int dt3_dir_unlink(dt3_dir_t d, const char *name)
+{
+    return unlinkat(d, name, 0);
+}
+
+static bool dt3_file_id(int fd, dt3_fid_t *id)
+{
+    struct stat st;
+    memset(id, 0, sizeof(*id));
+    if (fstat(fd, &st) != 0) return false;
+    id->dev = (uint64_t)st.st_dev;
+    id->ino = (uint64_t)st.st_ino;
+    id->size = (uint64_t)st.st_size;
+    id->plain = S_ISREG(st.st_mode) && st.st_nlink == 1;
+    return true;
+}
+
+#ifndef __NR_renameat2
+#define __NR_renameat2 SYS_renameat2
+#endif
+static bool g_dt3_no_renameat2 = false; /* tests: take the fallback */
+
+/* Rename a/from to b/to unless that name exists (errno EEXIST). */
+static int dt3_rename_new(dt3_dir_t a, const char *from, dt3_dir_t b, const char *to)
+{
+    if (!g_dt3_no_renameat2) {
+        if (syscall(__NR_renameat2, a, from, b, to, 1u /* RENAME_NOREPLACE */) == 0) return 0;
+        if (errno != ENOSYS && errno != EINVAL) return -1;
+    }
+    /* Not on this filesystem.  A second hard link never replaces anything;
+     * where there are none (FAT), or for a folder, claim the name with
+     * something new and empty and rename over that. */
+    struct stat st;
+    if (fstatat(a, from, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdirat(b, to, 0700) != 0) return -1;
+        if (renameat(a, from, b, to) == 0) return 0; /* fails on a folder no longer empty */
+        int e = errno;
+        (void)unlinkat(b, to, AT_REMOVEDIR);
+        errno = e;
+        return -1;
+    }
+    if (linkat(a, from, b, to, 0) == 0) return unlinkat(a, from, 0);
+    if (errno != EPERM && errno != EOPNOTSUPP && errno != ENOSYS && errno != EMLINK) return -1;
+    int fd = openat(b, to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    close(fd);
+    if (renameat(a, from, b, to) == 0) return 0;
+    int e = errno;
+    (void)unlinkat(b, to, 0);
+    errno = e;
+    return -1;
 }
 
 static void dt3_dir_close(dt3_dir_t d)
@@ -4469,13 +4598,24 @@ static uint64_t dt3_padme(uint64_t n)
     return (n + mask) & ~mask;
 }
 
+/* One finished item in the server's inbox. */
+typedef struct {
+    char path[1200];
+    char alias[ALIAS_LEN];
+    char name[256];
+    uint64_t size;
+    time_t when;
+} dt3_qitem_t;
+
 /* What a sender/receiver reports back about one transfer (for the log). */
 typedef struct {
     char name[256];  /* announced name (sanitized on receive)   */
     char path[1024]; /* receive: where it landed                */
     uint64_t size;
+    uint64_t resumed; /* receive: bytes already there           */
     uint8_t hash[32];
     bool tar, nothing, quarantined;
+    bool partial; /* receive: interrupted, can resume */
 } dt3_xfer_t;
 
 /* META flags */
@@ -5012,28 +5152,176 @@ typedef struct {
     bool quarantine; /* server inbox: ".quarantine", mode 000, kept packed */
 } dt3_rxopt_t;
 
-/* Pick out/name (+ suffix) without clobbering a finished file: a partial
- * file of the same transfer (matching resume marker) is reused. */
-static void dt3_pick_path(const char *dir, const char *name, const char *suffix,
-                          const char *want_marker, char *path, size_t cap)
+/* The k-th name tried for a received file: "name", "name (2).ext", ... */
+#define DT3_NAME_TRIES 999
+static bool dt3_name_try(const char *name, const char *suffix, int k, char *out, size_t cap)
 {
     const char *dot = strrchr(name, '.');
-    if (!dot || dot == name) dot = name + strlen(name); /* "name (2).ext" */
-    for (int k = 1; k < 1000; k++) {
-        if (k == 1) snprintf(path, cap, "%s/%s%s", dir, name, suffix);
-        else snprintf(path, cap, "%s/%.*s (%d)%s%s", dir, (int)(dot - name), name, k, dot, suffix);
-        char marker[1200], line[160] = { 0 };
-        snprintf(marker, sizeof(marker), "%s.dtpart", path);
-        FILE *mf = fopen(marker, "r");
-        if (mf) {
-            if (fgets(line, sizeof(line), mf)) line[strcspn(line, "\n")] = '\0';
-            fclose(mf);
-            if (strcmp(line, want_marker) == 0) return; /* resume this one */
-            continue;
-        }
+    if (!dot || dot == name) dot = name + strlen(name);
+    int n = k == 1 ? snprintf(out, cap, "%s%s", name, suffix)
+                   : snprintf(out, cap, "%.*s (%d)%s%s", (int)(dot - name), name, k, dot, suffix);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* The first free name for name + suffix in dir.  false: none is free. */
+static bool dt3_pick_path(const char *dir, const char *name, const char *suffix, char *path, size_t cap)
+{
+    for (int k = 1; k <= DT3_NAME_TRIES; k++) {
+        char nm[300];
         struct stat st;
-        if (lstat(path, &st) != 0) return; /* free name */
+        if (!dt3_name_try(name, suffix, k, nm, sizeof(nm)) ||
+            (size_t)snprintf(path, cap, "%s/%s", dir, nm) >= cap)
+            return false;
+        if (lstat(path, &st) == 0) continue;
+        return errno == ENOENT;
     }
+    return false;
+}
+
+/* Move a/from to the first free name in the folder d (path dir).  Never
+ * replaces anything, also when another program takes a name meanwhile. */
+static int dt3_place(dt3_dir_t a, const char *from, dt3_dir_t d, const char *dir, const char *name,
+                     const char *suffix, char *path, size_t cap)
+{
+    for (int k = 1; k <= DT3_NAME_TRIES; k++) {
+        char nm[300];
+        if (!dt3_name_try(name, suffix, k, nm, sizeof(nm)) ||
+            (size_t)snprintf(path, cap, "%s/%s", dir, nm) >= cap)
+            return MPCP_ERR_IO;
+        if (dt3_rename_new(a, from, d, nm) == 0) return MPCP_OK;
+        if (errno != EEXIST) return MPCP_ERR_IO;
+    }
+    return MPCP_ERR_IO;
+}
+
+/* dt3_place for a path. */
+static int dt3_move_new(const char *from, const char *dir, const char *name, char *path, size_t cap)
+{
+    dt3_dir_t d = dt3_dir_open(dir);
+    if (d == DT3_DIR_NONE) return MPCP_ERR_IO;
+    int rc = dt3_place(DT3_DIR_CWD, from, d, dir, name, "", path, cap);
+    dt3_dir_close(d);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------
+ * Resume state.  A partial file is named by chance ("<name>.<16 hex>.dtpart")
+ * and spoken of only in a private folder, ~/.config/mpcp/resume (0700):
+ * one small file per interrupted transfer, named by a hash of where it
+ * goes, what it is and who sends it, holding the partial file's name and
+ * identity on disk.  Nothing a peer sends can create or name either.
+ * --------------------------------------------------------------------- */
+#define DT3_PART_EXTRA 24u /* ".<16 hex>.dtpart" */
+
+typedef struct {
+    char path[700]; /* its state file; "" = no resume */
+    char part[256]; /* the partial file's name        */
+} dt3_resume_t;
+
+static bool dt3_resume_dir(char *out, size_t cap)
+{
+    contacts_path(out, cap);
+    char *sl = strrchr(out, '/');
+    if (!sl || (size_t)(sl - out) + 8 >= cap) return false;
+    *sl = '\0';
+    if (mkdir_p(out) != MPCP_OK) return false;
+    memcpy(sl, "/resume", 8);
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) return false;
+#ifndef _WIN32
+    struct stat st;
+    if (lstat(out, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return false;
+    if ((st.st_mode & 0777) != 0700 && chmod(out, 0700) != 0) return false;
+#endif
+    return true;
+}
+
+/* target: the name in dir the transfer is for; fixed: chosen by the user. */
+static void dt3_resume_key(dt3_resume_t *r, const char *dir, const char *target, bool fixed,
+                           const dt3_meta_t *M, const dt3_link_t *L)
+{
+    memset(r, 0, sizeof(*r));
+    char real[PATH_MAX], own[600], hex[33];
+    uint8_t h[16], n[9];
+    if (!realpath(dir, real) || !dt3_resume_dir(own, sizeof(own))) return;
+    crypto_generichash_state st;
+    crypto_generichash_init(&st, (const uint8_t *)"dt3 resume v1", 13, sizeof(h));
+    crypto_generichash_update(&st, (const uint8_t *)real, strlen(real) + 1);
+    crypto_generichash_update(&st, (const uint8_t *)target, strlen(target) + 1);
+    crypto_generichash_update(&st, M->fp, 32);
+    dt3_put64(n, M->size);
+    n[8] = (uint8_t)((fixed ? 1u : 0u) | (L->ed_auth ? 2u : 0u));
+    crypto_generichash_update(&st, n, sizeof(n));
+    if (L->ed_auth) crypto_generichash_update(&st, L->ed_peer_pk, 32); /* one-time codes: anyone's */
+    crypto_generichash_final(&st, h, sizeof(h));
+    sodium_bin2hex(hex, sizeof(hex), h, sizeof(h));
+    if ((size_t)snprintf(r->path, sizeof(r->path), "%s/%s", own, hex) >= sizeof(r->path)) r->path[0] = '\0';
+}
+
+/* Open the partial file r speaks of: the very same file, with no other
+ * name, no longer than the whole.  -1: nothing to resume. */
+static int dt3_resume_open(dt3_resume_t *r, dt3_dir_t d, uint64_t max, uint64_t *offset)
+{
+    if (!r->path[0]) return -1;
+    int sfd = open(r->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (sfd < 0) return -1;
+    char line[400] = { 0 };
+    ssize_t n = read(sfd, line, sizeof(line) - 1);
+    close(sfd);
+    uint64_t dev, ino;
+    int at = 0;
+    if (n <= 0 || sscanf(line, "DTPART1 %" SCNx64 " %" SCNx64 " %n", &dev, &ino, &at) != 2 || !at) return -1;
+    line[strcspn(line, "\n")] = '\0';
+    if (!line[at] || strchr(line + at, '/') || strlen(line + at) >= sizeof(r->part)) return -1;
+    int fd = dt3_dir_rw(d, line + at, false);
+    if (fd < 0) return -1;
+    dt3_fid_t id;
+    if (!dt3_file_id(fd, &id) || !id.plain || id.dev != dev || id.ino != ino || id.size > max) {
+        close(fd);
+        return -1;
+    }
+    snprintf(r->part, sizeof(r->part), "%s", line + at);
+    *offset = id.size;
+    return fd;
+}
+
+/* Remember the partial file open as fd. */
+static bool dt3_resume_save(const dt3_resume_t *r, int fd)
+{
+    dt3_fid_t id;
+    char tmp[720], line[400];
+    if (!r->path[0] || !dt3_file_id(fd, &id) || !id.plain) return false;
+    int n = snprintf(line, sizeof(line), "DTPART1 %" PRIx64 " %" PRIx64 " %s\n", id.dev, id.ino, r->part);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", r->path);
+    (void)unlink(tmp);
+    int sfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (sfd < 0) return false;
+    bool ok = dt3_write_all(sfd, (const uint8_t *)line, (size_t)n) == MPCP_OK;
+    if (close(sfd) != 0) ok = false;
+    if (ok && rename(tmp, r->path) == 0) return true;
+    (void)unlink(tmp);
+    return false;
+}
+
+static void dt3_resume_drop(const dt3_resume_t *r)
+{
+    if (r->path[0]) (void)unlink(r->path);
+}
+
+/* A new partial file for name in d; its name goes to r->part. */
+static int dt3_part_new(dt3_resume_t *r, dt3_dir_t d, const char *name)
+{
+    int fd = -1;
+    for (int i = 0; i < 8 && fd < 0; i++) {
+        uint8_t rnd[8];
+        char hex[17];
+        randombytes_buf(rnd, sizeof(rnd));
+        sodium_bin2hex(hex, sizeof(hex), rnd, sizeof(rnd));
+        snprintf(r->part, sizeof(r->part), "%.*s.%s.dtpart", (int)dt3_utf8_cut(name, 255u - DT3_PART_EXTRA), name,
+                 hex);
+        fd = dt3_dir_rw(d, r->part, true);
+        if (fd < 0 && errno != EEXIST) break;
+    }
+    return fd;
 }
 
 /* Unpack a verified folder archive next to it, then drop the archive. */
@@ -5047,9 +5335,8 @@ static int dt3_unpack_folder(const char *tar_path, char *out, size_t cap)
     else snprintf(dir, sizeof(dir), ".");
     size_t bl = strlen(base);
     if (bl > 4 && !strcmp(base + bl - 4, ".tar")) base[bl - 4] = '\0';
-    dt3_pick_path(dir, base, "", "\x01", out, cap);
     uint32_t refused = 0;
-    long n = dt3_tar_extract(tar_path, out, &refused);
+    long n = dt3_pick_path(dir, base, "", out, cap) ? dt3_tar_extract(tar_path, out, &refused) : MPCP_ERR_IO;
     if (n < 0) {
         fprintf(stderr, "  error: could not unpack the folder (archive kept at %s)\n", tar_path);
         return (int)n;
@@ -5058,6 +5345,14 @@ static int dt3_unpack_folder(const char *tar_path, char *out, size_t cap)
            refused ? " (unsafe entries refused)" : "");
     unlink(tar_path);
     return MPCP_OK;
+}
+
+/* Answer a META with a refusal.  why: 0 = refused, 2 = no room. */
+static void dt3_refuse(dt3_link_t *L, uint8_t why)
+{
+    uint8_t nack[9] = { 0 };
+    nack[8] = why;
+    for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
 }
 
 static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
@@ -5086,8 +5381,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     }
     dt3_meta_t M;
     if (dt3_meta_parse(pk.body, pk.blen, &M) != MPCP_OK) {
-        uint8_t nack[9] = { 0 };
-        for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
+        dt3_refuse(L, 0);
         return MPCP_ERR_PROTO;
     }
     uint64_t fsize = M.size;
@@ -5102,66 +5396,62 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         printf("  The peer has no files queued for you.\n");
         return MPCP_OK;
     }
-    const uint8_t *fp = M.fp;
     const char *name = M.name;
     snprintf(info->name, sizeof(info->name), "%s", name);
     info->size = fsize;
     info->tar = is_tar;
 
-    char fphex[65];
-    sodium_bin2hex(fphex, sizeof(fphex), fp, 32);
-    char want_marker[160];
-    snprintf(want_marker, sizeof(want_marker), "DTRESUME3 %s %" PRIu64, fphex, fsize);
-    char path[1024];
-    if (o->out_is_dir)
-        dt3_pick_path(o->out, name, o->quarantine ? ".quarantine" : "", want_marker, path, sizeof(path));
-    else
-        snprintf(path, sizeof(path), "%s", o->out);
+    /* where it goes: a folder and a name in it (o->out may be a file) */
+    char dir[1024], path[1024];
+    snprintf(dir, sizeof(dir), "%s", o->out);
+    char *sl = o->out_is_dir ? NULL : strrchr(dir, '/');
+    const char *target = o->out_is_dir ? name : sl ? o->out + (sl - dir) + 1 : o->out;
+    if (sl) sl[sl == dir ? 1 : 0] = '\0';
+    else if (!o->out_is_dir) snprintf(dir, sizeof(dir), ".");
+    const char *suffix = o->quarantine ? ".quarantine" : "";
+    bool named = strlen(o->out) < sizeof(dir);
+    if (o->out_is_dir) named = named && dt3_pick_path(dir, name, suffix, path, sizeof(path));
+    else snprintf(path, sizeof(path), "%s", o->out);
     snprintf(info->path, sizeof(info->path), "%s", path);
-    char marker[1100];
-    snprintf(marker, sizeof(marker), "%s.dtpart", path);
-    uint64_t offset = 0;
-    {
-        FILE *mf = fopen(marker, "r");
-        struct stat st;
-        if (mf) {
-            char line[160] = { 0 };
-            if (fgets(line, sizeof(line), mf)) line[strcspn(line, "\n")] = '\0';
-            fclose(mf);
-            if (strcmp(line, want_marker) == 0 && stat(path, &st) == 0 &&
-                (uint64_t)st.st_size <= fsize)
-                offset = (uint64_t)st.st_size;
-        }
+    if (!named) {
+        fprintf(stderr, "  Refused: no free name for %s in %s\n", name, dir);
+        dt3_refuse(L, 0);
+        return MPCP_ERR_IO;
     }
+    dt3_dir_t D = dt3_dir_open(dir);
+    dt3_resume_t P;
+    dt3_resume_key(&P, dir, target, !o->out_is_dir, &M, L);
+    uint64_t offset = 0;
+    int fd = D == DT3_DIR_NONE ? -1 : dt3_resume_open(&P, D, fsize, &offset);
+    info->resumed = offset;
     printf("  Incoming: %s (%.1f MB)%s\n", name, (double)fsize / 1048576.0,
            offset ? " - resuming partial file" : "");
-    {
-        char dir[1024];
-        snprintf(dir, sizeof(dir), "%s", path);
-        char *sl = strrchr(dir, '/');
-        if (sl) *sl = '\0';
-        else snprintf(dir, sizeof(dir), ".");
-        /* a folder is unpacked next to its archive: room for both */
-        uint64_t need = fsize - offset + (is_tar && !o->quarantine ? fsize : 0), avail, reserve;
-        if (!dt3_room_for(dir, need, &avail, &reserve)) {
-            fprintf(stderr, "  Refused: it needs %.1f MB here, %.1f MB are free and %.1f MB always stay free.\n",
-                    (double)need / 1048576.0, (double)avail / 1048576.0, (double)reserve / 1048576.0);
-            uint8_t nack[9] = { 0 };
-            nack[8] = 2; /* no room */
-            for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
-            return MPCP_ERR_NOSPACE;
+    /* a folder is unpacked next to its archive: room for both */
+    uint64_t need = fsize - offset + (is_tar && !o->quarantine ? fsize : 0), avail, reserve;
+    if (!dt3_room_for(dir, need, &avail, &reserve)) {
+        fprintf(stderr, "  Refused: it needs %.1f MB here, %.1f MB are free and %.1f MB always stay free.\n",
+                (double)need / 1048576.0, (double)avail / 1048576.0, (double)reserve / 1048576.0);
+        dt3_refuse(L, 2); /* no room */
+        if (fd >= 0) close(fd);
+        dt3_dir_close(D);
+        return MPCP_ERR_NOSPACE;
+    }
+    if (fd < 0 && D != DT3_DIR_NONE) {
+        if (o->out_is_dir) {
+            fd = dt3_part_new(&P, D, name);
+        } else { /* --out FILE: that file, replaced if it exists */
+            snprintf(P.part, sizeof(P.part), "%s", target);
+            fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         }
     }
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, o->quarantine ? 0600 : 0644);
     if (fd < 0) {
         fprintf(stderr, "  error [file]: %s: %s\n", path, strerror(errno));
-        uint8_t nack[9] = { 0 };
-        for (int i = 0; i < 3; i++) (void)dt3_send(L, DT3_T_META_ACK, 0, 0, nack, sizeof(nack));
+        dt3_refuse(L, 0);
+        dt3_dir_close(D);
         return MPCP_ERR_IO;
     }
     dt3_sink_t K;
     memset(&K, 0, sizeof(K));
-    K.fd = fd;
     K.compressed = compressed;
     crypto_generichash_init(&K.hs, NULL, 0, 32);
     int rc = MPCP_OK;
@@ -5169,19 +5459,14 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     if (offset == 0) crypto_generichash_init(&K.hs, NULL, 0, 32);
     if (ftruncate(fd, (off_t)offset) != 0 || lseek(fd, (off_t)offset, SEEK_SET) < 0) {
         close(fd);
+        dt3_dir_close(D);
         return MPCP_ERR_IO;
     }
+    K.fd = fd;
     K.written = offset;
     K.limit = fsize; /* never more than announced: no decompression bomb, no disk fill */
-    {
-        int mfd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (mfd >= 0) {
-            char line[200];
-            int ml = snprintf(line, sizeof(line), "DTRESUME3 %s %" PRIu64 "\n", fphex, fsize);
-            if (ml > 0) (void)dt3_write_all(mfd, (const uint8_t *)line, (size_t)ml);
-            close(mfd);
-        }
-    }
+    bool saved = dt3_resume_save(&P, fd);
+    if (!saved) fprintf(stderr, "  warning: cannot save resume state - if this is interrupted it starts over\n");
     if (compressed) {
         K.dctx = ZSTD_createDCtx();
         K.ocap = ZSTD_DStreamOutSize();
@@ -5287,12 +5572,20 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     else fin_status = DT3_FIN_OK;
                     if (fsync(fd) != 0 && fin_status == DT3_FIN_OK) fin_status = DT3_FIN_IO;
                     if (fin_status == DT3_FIN_OK) {
-                        unlink(marker); /* complete: never resumed */
-                        /* locked before the sender is told the file arrived */
+                        /* locked and named before the sender is told the file arrived */
 #ifdef _WIN32
-                        dt_mark_of_web(path); /* from another computer: Windows warns before running it */
+                        char pp[1300]; /* from another computer: Windows warns before running it */
+                        snprintf(pp, sizeof(pp), "%s/%s", dir, P.part);
+                        dt_mark_of_web(pp);
 #endif
                         if (o->quarantine && fchmod(fd, 0) != 0) fin_status = DT3_FIN_IO;
+                        close(fd); /* Windows cannot rename an open file */
+                        fd = -1;
+                        if (fin_status == DT3_FIN_OK && o->out_is_dir &&
+                            dt3_place(D, P.part, D, dir, name, suffix, path, sizeof(path)) != MPCP_OK)
+                            fin_status = DT3_FIN_IO;
+                        if (fin_status == DT3_FIN_OK) dt3_resume_drop(&P); /* complete: never resumed */
+                        snprintf(info->path, sizeof(info->path), "%s", path);
                     }
                     memcpy(info->hash, got_hash, 32);
                     sodium_memzero(got_hash, 32);
@@ -5352,14 +5645,20 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         printf("  Verified: BLAKE2b-256 matches the sender's file.\n");
         info->quarantined = o->quarantine; /* mode 000 until released */
     } else if (fin_status == DT3_FIN_HASH) {
-        unlink(marker); /* do not resume from a corrupt prefix */
+        dt3_resume_drop(&P); /* do not resume from a corrupt prefix */
     }
+    info->partial = rc != MPCP_OK && fin_status != DT3_FIN_HASH && saved && K.written > 0;
     if (ring) sodium_memzero(ring, DT3_WIN * sizeof(rslot_t));
     free(ring);
     free(bits);
     free(K.obuf);
     if (K.dctx) ZSTD_freeDCtx(K.dctx);
-    close(fd);
+    if (fd >= 0) close(fd);
+    if (rc != MPCP_OK && fin_status != DT3_FIN_HASH && !info->partial && o->out_is_dir) {
+        (void)dt3_dir_unlink(D, P.part); /* nothing to resume: leave nothing behind */
+        dt3_resume_drop(&P);
+    }
+    dt3_dir_close(D);
     if (rc == MPCP_OK && is_tar && !o->quarantine) {
         char dest[1024];
         if (dt3_unpack_folder(path, dest, sizeof(dest)) == MPCP_OK)
@@ -5598,7 +5897,17 @@ typedef struct {
     uint16_t *ready_port;
 } dt3_lb_arg_t;
 
-static bool g_lb_v6 = false; /* self-test: loop back over ::1 */
+static bool g_lb_v6 = false;    /* self-test: loop back over ::1 */
+static bool g_lb_quar = false;  /* self-test: receive into quarantine */
+static uint64_t g_lb_stop_at = 0; /* self-test: interrupt both ends after this many bytes */
+
+static void dt3_lb_stop_hook(bool sending, uint64_t done, uint64_t total, double rate, bool final)
+{
+    (void)total;
+    (void)rate;
+    (void)final;
+    if (!sending && g_lb_stop_at && done >= g_lb_stop_at) g_dt3_interrupted = 1;
+}
 
 static void dt3_lo_addr(dt3_addr_t *a, uint16_t port, bool v6)
 {
@@ -5684,15 +5993,10 @@ static int dt3_loopback_ex(const char *src, const char *dst, bool dst_dir,
     r.loss_ppm = loss_ppm;
     r.rxo.out = dst;
     r.rxo.out_is_dir = dst_dir;
+    r.rxo.quarantine = g_lb_quar;
     r.mu = &mu;
     r.cv = &cv;
     r.ready_port = &ready;
-    if (!dst_dir) {
-        unlink(dst);
-        char marker[600];
-        snprintf(marker, sizeof(marker), "%s.dtpart", dst);
-        unlink(marker);
-    }
     uint64_t t0 = mpcp_now_ns();
     pthread_t tr, ts;
     pthread_create(&tr, NULL, dt3_lb_thread, &r);
@@ -5906,6 +6210,228 @@ static int dt3_make_tree(const char *root)
     return 0;
 }
 
+/* Tests never touch the user's own ~/.config/mpcp. */
+static void dt3_test_home(const char *home)
+{
+    static char saved[PATH_MAX];
+    const char *h = getenv("HOME");
+    if (home) snprintf(saved, sizeof(saved), "%s", h ? h : "");
+#ifdef _WIN32
+    _putenv_s("HOME", home ? home : saved);
+#else
+    setenv("HOME", home ? home : saved, 1);
+#endif
+}
+
+static int dt3_put_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fputs(text, f);
+    return fclose(f);
+}
+
+static bool dt3_has_text(const char *path, const char *want)
+{
+    char got[1024] = { 0 };
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(got, 1, sizeof(got) - 1, f) : 0;
+    if (f) fclose(f);
+    return f && n == strlen(want) && memcmp(got, want, n) == 0;
+}
+
+/* Files in dir whose name contains part; the last one's path in out. */
+static int dt3_count_names(const char *dir, const char *part, char *out, size_t cap)
+{
+    DIR *d = opendir(dir);
+    int n = 0;
+    struct dirent *de;
+    while (d && (de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' || !strstr(de->d_name, part)) continue;
+        if (out) snprintf(out, cap, "%s/%s", dir, de->d_name);
+        n++;
+    }
+    if (d) closedir(d);
+    return n;
+}
+
+#define ST(name, expr)                                          \
+    do {                                                        \
+        bool st_ok = (expr);                                    \
+        printf("  [%s] %s\n", st_ok ? "PASS" : "FAIL", name); \
+        if (!st_ok) fails++;                                    \
+    } while (0)
+
+static int st_send(const char *src, const char *dst, bool dir, dt3_xfer_t *x)
+{
+    const char *psk = "selftest-coral-velvet-sunrise-atlas-drum-ember-falcon";
+    return dt3_loopback_ex(src, dst, dir, psk, psk, NULL, NULL, NULL, NULL, 0, NULL, x);
+}
+
+/* Interrupt a transfer into dst once at bytes arrived. */
+static void st_send_cut(const char *src, const char *dst, uint64_t at)
+{
+    g_lb_stop_at = at;
+    g_dt3_progress_hook = dt3_lb_stop_hook;
+    (void)st_send(src, dst, true, NULL);
+    g_dt3_progress_hook = NULL;
+    g_lb_stop_at = 0;
+    g_dt3_interrupted = 0;
+}
+
+static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const char *dest_dir);
+static int dt3_inbox_scan(const mpcp_config_t *cfg, dt3_qitem_t *items, int cap);
+
+/* A server folder with one finished item from alice. */
+static void st_inbox_item(const char *srv, const char *name, const char *text, dt3_qitem_t *q)
+{
+    memset(q, 0, sizeof(*q));
+    snprintf(q->alias, sizeof(q->alias), "alice");
+    snprintf(q->name, sizeof(q->name), "%s", name);
+    snprintf(q->path, sizeof(q->path), "%s/inbox/alice/%s.quarantine", srv, name);
+    char d[800];
+    snprintf(d, sizeof(d), "%s/inbox/alice", srv);
+    (void)mkdir_p(d);
+    dt3_put_text(q->path, text);
+    q->size = strlen(text);
+    (void)chmod(q->path, 0);
+}
+
+/* What a peer sends never changes a file that is already there. */
+static int st_overwrite(const char *root)
+{
+    int fails = 0;
+    char dir[600], in[700], rel[700], src[700], p[1024], q[1024], line[200];
+    snprintf(dir, sizeof(dir), "%s/ow", root);
+    snprintf(in, sizeof(in), "%s/in", dir);
+    snprintf(rel, sizeof(rel), "%s/rel", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    (void)mkdir_p(in);
+    (void)mkdir_p(rel);
+    (void)mkdir_p(src);
+    mpcp_config_t cfg;
+    mpcp_config_defaults(&cfg);
+    cfg.log_file[0] = '\0';
+    snprintf(cfg.server_dir, sizeof(cfg.server_dir), "%.500s/srv", dir);
+
+    /* 1. a resume marker sent as a file, then the file it speaks of */
+    const char *mine = "the user's own report: much longer than what the peer announces, and precious";
+    dt3_in_t IN;
+    char nm[256], hex[65];
+    uint8_t fp[32] = { 0 };
+    snprintf(p, sizeof(p), "%s/report.txt", src);
+    dt3_put_text(p, "evil");
+    if (dt3_in_open(&IN, p, nm, sizeof(nm)) == MPCP_OK) {
+        (void)dt3_in_fingerprint(&IN, fp);
+        dt3_in_close(&IN);
+    }
+    sodium_bin2hex(hex, sizeof(hex), fp, 32);
+    snprintf(line, sizeof(line), "DTRESUME3 %s 4\n", hex);
+    snprintf(q, sizeof(q), "%s/report.txt.dtpart", src);
+    dt3_put_text(q, line);
+    char own[900];
+    snprintf(own, sizeof(own), "%s/report.txt", in);
+    dt3_put_text(own, mine);
+    dt3_xfer_t x;
+    bool ok = st_send(q, in, true, NULL) == MPCP_OK;
+    snprintf(q, sizeof(q), "%s/report.txt.dtpart", in);
+    ST("a file really named *.dtpart arrives as an ordinary file", ok && dt3_has_text(q, line));
+    ok = st_send(p, in, true, &x) == MPCP_OK;
+    ST("forged resume marker: the existing file is untouched, the new one lands beside it",
+       ok && dt3_has_text(own, mine) && strcmp(x.path, own) != 0 && dt3_has_text(x.path, "evil"));
+
+    /* 2. the same on release */
+    dt3_qitem_t it;
+    snprintf(own, sizeof(own), "%s/report.txt", rel);
+    dt3_put_text(own, mine);
+    st_inbox_item(cfg.server_dir, "report.txt.dtpart", "\x01", &it);
+    (void)dt3_release(&cfg, &it, rel);
+    st_inbox_item(cfg.server_dir, "report.txt", "evil", &it);
+    int rc = dt3_release(&cfg, &it, rel);
+    snprintf(q, sizeof(q), "%s/report (2).txt", rel);
+    ST("forged marker on release: the existing file is untouched",
+       rc == MPCP_OK && dt3_has_text(own, mine) && dt3_has_text(q, "evil"));
+
+    /* 3. every name taken */
+    char full[700];
+    snprintf(full, sizeof(full), "%s/full", dir);
+    (void)mkdir_p(full);
+    for (int k = 1; k < 1000; k++) {
+        if (k == 1) snprintf(q, sizeof(q), "%s/report.txt", full);
+        else snprintf(q, sizeof(q), "%s/report (%d).txt", full, k);
+        dt3_put_text(q, mine);
+    }
+    rc = st_send(p, full, true, NULL);
+    ok = rc != MPCP_OK;
+    st_inbox_item(cfg.server_dir, "report.txt", "evil", &it);
+    rc = dt3_release(&cfg, &it, full);
+    bool kept = access(it.path, F_OK) == 0;
+    int same = 0;
+    for (int k = 1; k < 1000; k++) {
+        if (k == 1) snprintf(q, sizeof(q), "%s/report.txt", full);
+        else snprintf(q, sizeof(q), "%s/report (%d).txt", full, k);
+        same += dt3_has_text(q, mine);
+    }
+    ST("999 names taken: receive and release both refuse, every file unchanged",
+       ok && rc != MPCP_OK && kept && same == 999 && dt3_count_names(full, "report", NULL, 0) == 999);
+
+    /* 4. an interrupted transfer resumes, and only from its own partial file */
+    char big[800];
+    snprintf(big, sizeof(big), "%s/big.bin", src);
+    dt3_make_file(big, 24u << 20, false);
+    for (int quar = 0; quar < 2; quar++) {
+        g_lb_quar = quar != 0;
+        char d[700];
+        snprintf(d, sizeof(d), "%s/res%d", dir, quar);
+        (void)mkdir_p(d);
+        st_send_cut(big, d, 2u << 20);
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        int parts = dt3_count_names(d, "big.bin", NULL, 0);
+        rc = st_send(big, d, true, &x);
+        (void)chmod(x.path, 0600);
+        ST(quar ? "interrupted transfer resumes in quarantine" : "interrupted transfer resumes",
+           parts >= 1 && rc == MPCP_OK && x.resumed > 0 && dt3_files_equal(big, x.path) &&
+               dt3_count_names(d, "big.bin", NULL, 0) == 1);
+#ifndef _WIN32 /* Windows: making links needs admin rights or developer mode */
+        /* the partial file swapped for a link to something else */
+        for (int sym = 0; sym < 2; sym++) {
+            char vic[800], part[1024];
+            snprintf(d, sizeof(d), "%s/lnk%d%d", dir, quar, sym);
+            snprintf(vic, sizeof(vic), "%s/victim%d%d", dir, quar, sym);
+            (void)mkdir_p(d);
+            dt3_put_text(vic, mine);
+            st_send_cut(big, d, 2u << 20);
+            ok = dt3_count_names(d, ".dtpart", part, sizeof(part)) == 1 && unlink(part) == 0 &&
+                 (sym ? symlink(vic, part) : link(vic, part)) == 0;
+            rc = st_send(big, d, true, &x);
+            (void)chmod(x.path, 0600);
+            ST(sym ? "symlink planted at the partial file is never written through"
+                   : "hard link planted at the partial file is never written through",
+               ok && rc == MPCP_OK && x.resumed == 0 && dt3_has_text(vic, mine) && dt3_files_equal(big, x.path));
+        }
+#endif
+    }
+    g_lb_quar = false;
+#ifndef _WIN32
+    /* links at the name itself */
+    char vic[800], lnk[700];
+    snprintf(vic, sizeof(vic), "%s/victim", dir);
+    snprintf(lnk, sizeof(lnk), "%s/names", dir);
+    (void)mkdir_p(lnk);
+    dt3_put_text(vic, mine);
+    snprintf(q, sizeof(q), "%s/report.txt", lnk);
+    ok = symlink(vic, q) == 0;
+    snprintf(q, sizeof(q), "%s/report (2).txt", lnk);
+    ok = ok && link(vic, q) == 0;
+    ok = ok && st_send(p, lnk, true, NULL) == MPCP_OK;
+    st_inbox_item(cfg.server_dir, "report.txt", "evil", &it);
+    ok = ok && dt3_release(&cfg, &it, lnk) == MPCP_OK;
+    ST("links planted at the names themselves are never written through", ok && dt3_has_text(vic, mine));
+#endif
+    return fails;
+}
+
 static int run_selftest(void)
 {
     printf("\nDelta-T link self-test (loopback)\n");
@@ -5915,6 +6441,7 @@ static int run_selftest(void)
         fprintf(stderr, "  cannot create temp dir\n");
         return 1;
     }
+    dt3_test_home(dir);
     snprintf(src, sizeof(src), "%s/src.bin", dir);
     snprintf(dst, sizeof(dst), "%s/dst.bin", dir);
     const char *psk = "selftest-coral-velvet-sunrise-atlas-drum-ember-falcon";
@@ -5996,6 +6523,8 @@ static int run_selftest(void)
             if (!ok) fails++;
         }
     }
+    fails += st_overwrite(dir);
+    dt3_test_home(NULL);
     dt3_rm_rf(dir);
     printf("  Selftest %s\n\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
@@ -6955,13 +7484,45 @@ static void ut_paths(void)
         UT("paths: temp dir", false);
         return;
     }
-    dt3_pick_path(dir, "doc.pdf", ".quarantine", "M", p, sizeof(p));
+    bool a = dt3_pick_path(dir, "doc.pdf", ".quarantine", p, sizeof(p));
     snprintf(f1, sizeof(f1), "%s/doc.pdf.quarantine", dir);
-    bool a = strcmp(p, f1) == 0;
+    a = a && strcmp(p, f1) == 0;
     dt3_make_file(f1, 10, false);
-    dt3_pick_path(dir, "doc.pdf", ".quarantine", "M", p, sizeof(p));
+    a = a && dt3_pick_path(dir, "doc.pdf", ".quarantine", p, sizeof(p));
     snprintf(f1, sizeof(f1), "%s/doc (2).pdf.quarantine", dir);
     UT("inbox: names never overwrite an existing file", a && strcmp(p, f1) == 0);
+    /* the no-replace rename, and its fallback for filesystems without it */
+    char f2[800], sub[700], in[1300];
+    snprintf(sub, sizeof(sub), "%s/sub", dir);
+    (void)mkdir(sub, 0700);
+    for (int fb = 0; fb < 2; fb++) {
+#ifndef _WIN32
+        g_dt3_no_renameat2 = fb != 0;
+#endif
+        snprintf(f1, sizeof(f1), "%s/a%d", dir, fb);
+        snprintf(f2, sizeof(f2), "%s/b%d", dir, fb);
+        dt3_put_text(f1, "one");
+        dt3_put_text(f2, "two");
+        dt3_dir_t d = dt3_dir_open(dir);
+        snprintf(in, sizeof(in), "b%d", fb);
+        bool held = dt3_rename_new(DT3_DIR_CWD, f1, d, in) != 0 && errno == EEXIST && dt3_has_text(f1, "one") &&
+                    dt3_has_text(f2, "two");
+        dt3_dir_close(d);
+        bool file = dt3_move_new(f1, sub, "f.txt", p, sizeof(p)) == MPCP_OK && dt3_has_text(p, "one") &&
+                    access(f1, F_OK) != 0;
+        snprintf(f1, sizeof(f1), "%s/dir%d", dir, fb);
+        (void)mkdir(f1, 0700);
+        snprintf(in, sizeof(in), "%s/x", f1);
+        dt3_put_text(in, "in");
+        bool folder = dt3_move_new(f1, sub, "d", p, sizeof(p)) == MPCP_OK;
+        snprintf(in, sizeof(in), "%s/x", p);
+        folder = folder && dt3_has_text(in, "in") && access(f1, F_OK) != 0;
+        UT(fb ? "rename: the fallback never replaces a file or folder" : "rename: never replaces a file or folder",
+           held && file && folder);
+    }
+#ifndef _WIN32
+    g_dt3_no_renameat2 = false;
+#endif
     dt3_rm_rf(dir);
 }
 
@@ -7131,7 +7692,7 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
     } else if (rc != MPCP_OK) {
         if (g_dt3_interrupted) printf("\n  Stopped.\n");
         else mpcp_perror(s->is_sender ? "send" : "receive", rc);
-        if (!s->is_sender && x.name[0] && rc != MPCP_ERR_CRYPTO && rc != MPCP_ERR_TRIPWIRE && rc != MPCP_ERR_NOSPACE)
+        if (x.partial)
             printf("  Partial data kept - run the same transfer again to resume.\n");
     }
     char note[96];
@@ -8571,8 +9132,13 @@ static int dt3_server_loop(void *arg, bool *flag)
                     snprintf(sent, sizeof(sent), "%s/sent", d);
                     (void)mkdir_p(sent);
                     const char *b = strrchr(item, '/');
-                    dt3_pick_path(sent, b ? b + 1 : item, "", "\x01", dest, sizeof(dest));
-                    if (rename(item, dest) == 0) note = "moved to outbox/sent";
+                    if (dt3_move_new(item, sent, b ? b + 1 : item, dest, sizeof(dest)) == MPCP_OK)
+                        note = "moved to outbox/sent";
+                    else {
+                        note = "sent, but still in the outbox";
+                        fprintf(stderr, "  warning: could not move %s to outbox/sent - it stays queued and\n"
+                                        "           the next collection sends it again\n", x.name);
+                    }
                 }
             }
         }
@@ -8590,14 +9156,6 @@ static int dt3_server_loop(void *arg, bool *flag)
 /* ---------------------------------------------------------------------
  * Inbox: list, release or delete quarantined files; view / verify the log
  * --------------------------------------------------------------------- */
-typedef struct {
-    char path[1200];
-    char alias[ALIAS_LEN];
-    char name[256];
-    uint64_t size;
-    time_t when;
-} dt3_qitem_t;
-
 static int dt3_inbox_scan(const mpcp_config_t *cfg, dt3_qitem_t *items, int cap)
 {
     char root[700];
@@ -8660,14 +9218,14 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
     snprintf(x.name, sizeof(x.name), "%s", q->name);
     x.size = q->size;
     int rc = MPCP_OK;
-    char out[1200];
+    char out[1200] = { 0 };
     if (tar) {
         char base[256];
         snprintf(base, sizeof(base), "%.*s", (int)(l - 4), q->name);
-        dt3_pick_path(dest_dir, base, "", "\x01", out, sizeof(out));
+        bool named = dt3_pick_path(dest_dir, base, "", out, sizeof(out));
         (void)chmod(q->path, 0400);
         uint32_t refused = 0;
-        long files = dt3_tar_extract(q->path, out, &refused);
+        long files = named ? dt3_tar_extract(q->path, out, &refused) : MPCP_ERR_IO;
         if (files < 0) {
             (void)chmod(q->path, 0);
             rc = (int)files;
@@ -8676,8 +9234,7 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
             unlink(q->path);
         }
     } else {
-        dt3_pick_path(dest_dir, q->name, "", "\x01", out, sizeof(out));
-        if (rename(q->path, out) != 0) rc = MPCP_ERR_IO;
+        if (dt3_move_new(q->path, dest_dir, q->name, out, sizeof(out)) != MPCP_OK) rc = MPCP_ERR_IO;
         else if (chmod(out, 0600) != 0) rc = MPCP_ERR_IO; /* readable, never executable */
         if (rc == MPCP_OK) printf("  Released to %s\n", out);
     }

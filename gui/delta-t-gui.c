@@ -2402,10 +2402,8 @@ static gpointer ob_copy_thread(gpointer data)
         (void)ob_rm_tree(tmp, 0); /* left over from an interrupted copy */
         char dest[PATH_MAX];
         bool ok = ob_copy_tree(c, src, tmp, 0);
-        if (ok) {
-            dt3_pick_path(c->dir, b, "", "\x01", dest, sizeof(dest));
-            if (g_rename(tmp, dest) != 0) ok = ob_fail(c, "Cannot add %s to the outbox: %s", b, g_strerror(errno));
-        }
+        if (ok && dt3_move_new(tmp, c->dir, b, dest, sizeof(dest)) != MPCP_OK)
+            ok = ob_fail(c, "Cannot add %s to the outbox: %s", b, g_strerror(errno));
         if (ok) {
             (void)g_utime(dest, NULL); /* the queue goes by time: last in, last out */
             dt3_xfer_t x;

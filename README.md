@@ -47,6 +47,11 @@ It comes as a **desktop app** for Linux and Windows and as a **terminal program*
 - **Integrity and resume:**
   - End-to-end BLAKE2b-256 hash of every file.
   - An interrupted transfer resumes from where it stopped: run the same transfer again.
+  - Until it is complete, a file is called `<name>.<random>.dtpart`. What can be resumed is recorded in
+    `~/.config/mpcp/resume/` (private), never beside the file, so nothing a peer sends can pose as a partial download.
+    Transfers interrupted by an older version start over; its leftover `.dtpart` files can be deleted.
+  - Files that arrive never replace files that are there: they get another name (`name (2).ext`), and once 999 of
+    those are taken the transfer is refused. The exception is `--out FILE`, naming one file yourself: that file is overwritten.
 - **Tripwire.** A sustained shift in round-trip time (possible interception) wipes the session keys and aborts. A canary log is written.
 - **Replay and injection.** Every packet carries an authenticated counter: a recorded packet played back is dropped, and so is a recorded handshake. Forged packets are dropped too. They cannot stop a transfer; when many arrive, you are warned and the log records it (`TAMPER`).
 - **Hardening:** see [Security notes](#security-notes). In short:
