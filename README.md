@@ -222,7 +222,7 @@ If both of you are behind NAT without UPnP, the inviter also gives the joiner's 
 - Either side can make the code; the other one types it.
 - If both peers are behind NAT without UPnP, the receiver also types the sender's address.
 
-Received files go to the download folder: `~/Downloads` if it exists, otherwise your home folder. Change it in *Settings*.
+Received files go to the download folder: `~/Downloads` if it exists, otherwise `~/Delta-T/received`. Change it in *Settings*.
 
 **Command line:**
 

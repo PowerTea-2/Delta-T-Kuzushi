@@ -1,8 +1,9 @@
 // Delta-T desktop app (GTK 3, Linux and Windows).
 //
 // The engine is Delta-T.c itself, compiled in: same protocol, files, contacts,
-// settings and log as the terminal program.  Network work runs on one worker
-// thread; what the engine prints is shown under "Details", its progress
+// settings and log as the terminal program.  One job runs at a time, on a
+// thread of its own; on Linux that thread starts a confined process for each
+// session.  What the engine prints is shown under "Details", its progress
 // drives the wire at the bottom.
 //
 // Build: make gui   (see the Makefile)
