@@ -179,6 +179,7 @@ static inline ssize_t dt_pread(int fd, void *buf, size_t n, int64_t off)
 #define pread(fd, b, n, o) dt_pread(fd, b, n, (int64_t)(o))
 
 #define LOCK_EX 2
+#define LOCK_NB 4
 #define LOCK_UN 8
 static inline int dt_flock(int fd, int op)
 {
@@ -186,7 +187,7 @@ static inline int dt_flock(int fd, int op)
     OVERLAPPED o;
     memset(&o, 0, sizeof(o));
     BOOL ok = op == LOCK_UN ? UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &o)
-                            : LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &o);
+                            : LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | (op & LOCK_NB ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, MAXDWORD, MAXDWORD, &o);
     return ok ? 0 : -1;
 }
 #define flock(fd, op) dt_flock(fd, op)

@@ -1167,6 +1167,9 @@ static bool dt3_which(const char *name, char *out, size_t cap)
 
 /* A system program, found only in the system's own directories: what may
  * run as root must not be whatever a writable PATH entry puts first. */
+#ifndef _WIN32
+static const char *g_dt3_fake_sys = NULL; /* tests: stand-ins for the tools, run without root */
+#endif
 static bool dt3_which_sys(const char *name, char *out, size_t cap)
 {
 #ifdef _WIN32
@@ -1176,6 +1179,8 @@ static bool dt3_which_sys(const char *name, char *out, size_t cap)
     return false;
 #else
     static const char *const dirs[] = { "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
+    if (g_dt3_fake_sys && (size_t)snprintf(out, cap, "%s/%s", g_dt3_fake_sys, name) < cap && access(out, X_OK) == 0)
+        return true;
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         struct stat st;
         if ((size_t)snprintf(out, cap, "%s/%s", dirs[i], name) < cap && stat(out, &st) == 0 &&
@@ -1257,7 +1262,7 @@ static int dt3_spawn_root(const char *const argv[])
     if (!dt3_which_sys(argv[0], tool, sizeof(tool))) return -1;
     const char *v[16] = { tool };
     size_t n = 0;
-    if (geteuid() != 0) {
+    if (geteuid() != 0 && !g_dt3_fake_sys) {
         if (!dt3_which_sys(g_dt3_gui ? "pkexec" : "sudo", helper, sizeof(helper))) return -1;
         v[0] = helper;
         v[1] = tool; /* absolute: sudo/pkexec never search a PATH for it */
@@ -1309,52 +1314,306 @@ static const char *fw_name(fw_type_t fw)
     }
 }
 
-/* Returns true if the firewall tool reported success. */
-static bool fw_ports(fw_type_t fw, uint16_t port, bool open)
+static void contacts_path(char *out, size_t size);
+
+/* name in Delta-T's own private folder (created if needed). */
+static bool dt3_own_path(const char *name, char *out, size_t cap)
 {
-    char spec[32];
-    switch (fw) {
-    case FW_FIREWALLD: {
-        snprintf(spec, sizeof(spec), "%s-port=%u/udp", open ? "--add" : "--remove", port);
-        const char *const v[] = { "firewall-cmd", spec, NULL };
-        return dt3_spawn_root(v) == 0;
-    }
-    case FW_UFW: {
-        snprintf(spec, sizeof(spec), "%u/udp", port);
-        const char *const a[] = { "ufw", "allow", spec, NULL };
-        const char *const d[] = { "ufw", "delete", "allow", spec, NULL };
-        return dt3_spawn_root(open ? a : d) == 0;
-    }
-    case FW_IPTABLES: {
-        snprintf(spec, sizeof(spec), "%u", port);
-        const char *const a4[] = { "iptables", "-I", "INPUT", "1", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
-        const char *const d4[] = { "iptables", "-D", "INPUT", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
-        bool ok = dt3_spawn_root(open ? a4 : d4) == 0;
-        char exe[1024];
-        if (dt3_which_sys("ip6tables", exe, sizeof(exe))) {
-            const char *const a6[] = { "ip6tables", "-I", "INPUT", "1", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
-            const char *const d6[] = { "ip6tables", "-D", "INPUT", "-p", "udp", "--dport", spec, "-j", "ACCEPT", NULL };
-            (void)dt3_spawn_root(open ? a6 : d6);
-        }
-        return ok;
-    }
-    default:
-        return false;
-    }
+    contacts_path(out, cap);
+    char *sl = strrchr(out, '/');
+    if (!sl) return false;
+    *sl = '\0';
+    if (mkdir_p(out) != MPCP_OK) return false;
+    size_t at = (size_t)(sl - out);
+    return (size_t)snprintf(sl, cap - at, "/%s", name) < cap - at;
 }
 
-static fw_type_t g_fw_active = FW_NONE;
-static void contacts_path(char *out, size_t size);
-static uint16_t g_fw_port = 0;
+/* Records of what a session changed outside itself (a firewall rule),
+ * one small private file each, locked while its session runs.  Found
+ * unlocked, its session crashed: the change is ours, and still there. */
+
+/* Lock and read a record.  -1: there is none, or its session runs. */
+static int dt3_rec_take(const char *name, char *line, size_t cap)
+{
+    char path[600];
+    if (!dt3_own_path(name, path, sizeof(path))) return -1;
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st, now;
+    ssize_t n = -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0 && fstat(fd, &st) == 0 && lstat(path, &now) == 0 && st.st_ino == now.st_ino)
+        n = read(fd, line, cap - 1);
+    if (n < 0) {
+        close(fd);
+        return -1;
+    }
+    line[n] = '\0';
+    return fd;
+}
+
+static bool dt3_rec_write(int fd, const char *line)
+{
+    size_t n = strlen(line);
+    return ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 && write(fd, line, n) == (ssize_t)n && fsync(fd) == 0;
+}
+
+static void dt3_rec_drop(const char *name, int *fd)
+{
+    char path[600];
+#ifdef _WIN32 /* an open file cannot be deleted */
+    if (*fd >= 0) close(*fd);
+    if (dt3_own_path(name, path, sizeof(path))) (void)unlink(path);
+#else
+    if (dt3_own_path(name, path, sizeof(path))) (void)unlink(path);
+    if (*fd >= 0) close(*fd);
+#endif
+    *fd = -1;
+}
+
+/* A new record, locked.  -1: it could not be written. */
+static int dt3_rec_make(const char *name, const char *line)
+{
+    char path[600];
+    if (!dt3_own_path(name, path, sizeof(path))) return -1;
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0 && (flock(fd, LOCK_EX | LOCK_NB) != 0 || !dt3_rec_write(fd, line))) dt3_rec_drop(name, &fd);
+    return fd;
+}
+
+#ifdef _WIN32
+static void fw_maybe_open(uint16_t port)
+{
+    (void)port; /* Windows Firewall asks by itself */
+}
+
+static void fw_cleanup(void)
+{
+}
+#else
+/* Looking for the user's own rule and adding ours is one root command, so
+ * it asks for a password once and nothing changes in between.  The scripts
+ * are fixed; tool paths and the port are arguments.  Exit status: */
+#define FW_ADDED 40 /* + FW_V4 | FW_V6 (added) | FW_V6_FAILED */
+#define FW_THERE 50 /* already open: the user's rule, left alone */
+#define FW_OTHER 51 /* the user has another rule for this very port */
+#define FW_V4        1
+#define FW_V6        2
+#define FW_V6_FAILED 4
+
+/* firewalld: remove-port would also cut a hole in a range it is part of. */
+static const char fw_sh_firewalld_open[] =
+    "\"$1\" --query-port=\"$3/udp\" && exit 50\n"
+    "\"$1\" --add-port=\"$3/udp\" && exit 41\n"
+    "exit 1\n";
+static const char fw_sh_firewalld_close[] =
+    "\"$1\" --permanent --query-port=\"$3/udp\" && exit 0\n" /* made permanent meanwhile: the user's */
+    "exec \"$1\" --remove-port=\"$3/udp\"\n";
+/* ufw: "allow" would replace the user's deny, reject or limit rule.  "show
+ * added" prints commands, which are never translated. */
+static const char fw_sh_ufw_open[] =
+    "r=$(\"$1\" show added) || exit 1\n"
+    "IFS='\n'\nset -f\n"
+    "for l in $r; do\n"
+    "case \"$l \" in\n"
+    "\"ufw allow $3 \"*|\"ufw allow $3/udp \"*|\"ufw allow log $3/udp \"*|\"ufw allow log-all $3/udp \"*) exit 50;;\n"
+    "\"ufw deny $3 \"*|\"ufw reject $3 \"*|\"ufw limit $3 \"*) exit 51;;\n"
+    "\"ufw deny $3/udp \"*|\"ufw reject $3/udp \"*|\"ufw limit $3/udp \"*) exit 51;;\n"
+    "\"ufw deny log\"*\" $3/udp \"*|\"ufw reject log\"*\" $3/udp \"*|\"ufw limit log\"*\" $3/udp \"*) exit 51;;\n"
+    "esac\ndone\n"
+    "\"$1\" allow \"$3/udp\" && exit 41\n"
+    "exit 1\n";
+static const char fw_sh_ufw_close[] = "exec \"$1\" delete allow \"$3/udp\"\n";
+static const char fw_sh_iptables_open[] =
+    "b=0\n"
+    "if ! \"$1\" -C INPUT -p udp --dport \"$3\" -j ACCEPT; then\n"
+    "\"$1\" -I INPUT 1 -p udp --dport \"$3\" -j ACCEPT || exit 1\n"
+    "b=1\nfi\n"
+    "if [ -n \"$2\" ] && ! \"$2\" -C INPUT -p udp --dport \"$3\" -j ACCEPT; then\n"
+    "if \"$2\" -I INPUT 1 -p udp --dport \"$3\" -j ACCEPT; then b=$((b+2)); else b=$((b+4)); fi\n"
+    "fi\n"
+    "[ $b = 0 ] && exit 50\n"
+    "exit $((40+b))\n";
+static const char fw_sh_iptables_close[] =
+    "r=0\n"
+    "for t in \"$1\" \"$2\"; do\n"
+    "[ -n \"$t\" ] || continue\n"
+    "\"$t\" -C INPUT -p udp --dport \"$3\" -j ACCEPT || continue\n"
+    "\"$t\" -D INPUT -p udp --dport \"$3\" -j ACCEPT || r=1\n"
+    "done\n"
+    "exit $r\n";
+
+/* Open the port, or close what was added (what: FW_V4 | FW_V6). */
+static int fw_run(fw_type_t fw, uint16_t port, bool open, int what)
+{
+    static const struct {
+        const char *tool, *open, *close;
+    } T[] = {
+        [FW_FIREWALLD] = { "firewall-cmd", fw_sh_firewalld_open, fw_sh_firewalld_close },
+        [FW_UFW] = { "ufw", fw_sh_ufw_open, fw_sh_ufw_close },
+        [FW_IPTABLES] = { "iptables", fw_sh_iptables_open, fw_sh_iptables_close },
+    };
+    char t1[1024], t6[1024] = { 0 }, spec[8];
+    if (fw == FW_NONE || !dt3_which_sys(T[fw].tool, t1, sizeof(t1))) return -1;
+    if (fw == FW_IPTABLES && !dt3_which_sys("ip6tables", t6, sizeof(t6))) t6[0] = '\0';
+    if (!open && fw == FW_IPTABLES) {
+        if (!(what & FW_V4)) t1[0] = '\0';
+        if (!(what & FW_V6)) t6[0] = '\0';
+    }
+    snprintf(spec, sizeof(spec), "%u", port);
+    const char *const v[] = { "sh", "-c", open ? T[fw].open : T[fw].close, "delta-t-firewall", t1, t6, spec, NULL };
+    return dt3_spawn_root(v);
+}
+
+/* What this program added, kept in ~/.config/mpcp/firewall-<port> until it
+ * is removed again: "DTFW1 <tool> <added> <boot id>". */
+typedef struct {
+    fw_type_t fw;
+    int what;
+    uint16_t port;
+    int fd;
+} fw_rec_t;
+
+static fw_rec_t g_fw_rec = { FW_NONE, 0, 0, -1 };
+
+static void fw_boot_id(char out[40])
+{
+    memset(out, 0, 40);
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, out, 36) != 36) out[0] = '\0';
+        close(fd);
+    }
+    if (!out[0]) snprintf(out, 40, "-");
+}
+
+static const char *fw_rec_name(uint16_t port, char out[32])
+{
+    snprintf(out, 32, "firewall-%u", port);
+    return out;
+}
+
+static void fw_rec_drop(fw_rec_t *r)
+{
+    char nm[32];
+    dt3_rec_drop(fw_rec_name(r->port, nm), &r->fd);
+    r->fw = FW_NONE;
+}
+
+/* Lock and read the record for port.  false: none, or its session runs. */
+static bool fw_rec_take(uint16_t port, fw_rec_t *r)
+{
+    char nm[32], line[128], boot[40], was[40] = { 0 };
+    int fw = 0;
+    r->port = port;
+    r->fd = dt3_rec_take(fw_rec_name(port, nm), line, sizeof(line));
+    if (r->fd < 0) return false;
+    fw_boot_id(boot);
+    if (sscanf(line, "DTFW1 %d %d %39s", &fw, &r->what, was) != 3 || fw < FW_FIREWALLD || fw > FW_IPTABLES ||
+        (fw != FW_UFW && strcmp(was, boot) != 0)) { /* only ufw rules outlive a restart */
+        fw_rec_drop(r);
+        return false;
+    }
+    r->fw = (fw_type_t)fw;
+    return true;
+}
+
+static bool fw_rec_make(fw_rec_t *r)
+{
+    char nm[32], line[128], boot[40];
+    fw_boot_id(boot);
+    snprintf(line, sizeof(line), "DTFW1 %d %d %s\n", (int)r->fw, r->what, boot);
+    r->fd = dt3_rec_make(fw_rec_name(r->port, nm), line);
+    return r->fd >= 0;
+}
+
+/* Rules on other ports that a crash or power loss left behind. */
+static void fw_recover(uint16_t port)
+{
+    char dir[600];
+    if (!dt3_own_path("", dir, sizeof(dir))) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        unsigned p = 0;
+        char end;
+        fw_rec_t r;
+        if (sscanf(de->d_name, "firewall-%u%c", &p, &end) != 1 || p == 0 || p > 65535 || p == port ||
+            !fw_rec_take((uint16_t)p, &r))
+            continue;
+        printf("  An earlier session ended without closing UDP port %u in %s.\n", p, fw_name(r.fw));
+        if (g_noninteractive ? !g_cli_open_fw : !ask_yn("  Close it now? (asks for your password)", true)) {
+            printf("  It stays open; a run with --open-firewall closes it.\n");
+            close(r.fd);
+        } else if (fw_run(r.fw, r.port, false, r.what) == 0) {
+            printf("  Closed.\n");
+            fw_rec_drop(&r);
+        } else {
+            printf("  warning: could not close it - remove the rule by hand, or try again later.\n");
+            close(r.fd);
+        }
+    }
+    closedir(d);
+}
+
+/* Open port for this session; true if it is open now.  Only what was
+ * really added is removed by fw_cleanup. */
+static bool fw_open_port(fw_type_t fw, uint16_t port)
+{
+    fw_rec_t old;
+    bool ours = fw_rec_take(port, &old); /* a crashed session's rule: taken over */
+    int st = fw_run(fw, port, true, 0);
+    int added = st > FW_ADDED && st < FW_THERE ? st - FW_ADDED : 0;
+    if (added & FW_V6_FAILED) printf("  warning: ip6tables refused: UDP port %u stays closed for IPv6.\n", port);
+    int what = added & (FW_V4 | FW_V6);
+    bool open = added || st == FW_THERE;
+    if (ours && old.fw == fw && open) {
+        what |= old.what;
+        fw_rec_drop(&old);
+    } else if (ours) {
+        close(old.fd); /* kept: still to be removed */
+    }
+    if (st == FW_OTHER) {
+        printf("  %s already has a rule of yours for UDP port %u that does not simply allow it.\n"
+               "  Delta-T leaves it alone: change it yourself, or use another port.\n",
+               fw_name(fw), port);
+        return false;
+    }
+    if (!open) {
+        printf("  Could not open the port (%s refused, or no sudo rights).\n", fw_name(fw));
+        return false;
+    }
+    if (!what) {
+        printf("  -> UDP port %u is already open in %s: your rule, left as it is\n", port, fw_name(fw));
+        return true;
+    }
+    g_fw_rec.fw = fw;
+    g_fw_rec.port = port;
+    g_fw_rec.what = what;
+    if (!fw_rec_make(&g_fw_rec))
+        printf("  warning: cannot note the new rule in ~/.config/mpcp - after a crash, remove it by hand.\n");
+    printf("  -> UDP port %u opened (closed again afterwards)\n", port);
+    return true;
+}
 
 static void fw_maybe_open(uint16_t port)
 {
+    fw_recover(port);
     fw_type_t fw = fw_detect();
     if (fw == FW_NONE && g_cli_open_fw) {
         char tool[1024];
         if (dt3_which_sys("iptables", tool, sizeof(tool))) fw = FW_IPTABLES;
     }
     if (fw == FW_NONE) return;
+    if (fw == FW_FIREWALLD) { /* may be asked without a password */
+        char tool[1024], q[32];
+        snprintf(q, sizeof(q), "--query-port=%u/udp", port);
+        const char *const v[] = { tool, q, NULL };
+        fw_rec_t old;
+        bool ours = fw_rec_take(port, &old);
+        if (ours) close(old.fd);
+        if (!ours && dt3_which_sys("firewall-cmd", tool, sizeof(tool)) && dt3_spawn(v, NULL, 0) == 0) return;
+    }
     if (g_noninteractive && !g_cli_open_fw) {
         printf("  Firewall %s is active: UDP port %u must be open to receive (--open-firewall).\n",
                fw_name(fw), port);
@@ -1364,22 +1623,24 @@ static void fw_maybe_open(uint16_t port)
         printf("\n  Firewall %s is active and may block UDP port %u.\n", fw_name(fw), port);
         if (!ask_yn("  Open it until this transfer ends? (asks for your password)", true)) return;
     }
-    if (!fw_ports(fw, port, true)) {
-        printf("  Could not open the port (%s refused, or no sudo rights).\n", fw_name(fw));
-        return;
-    }
-    g_fw_active = fw;
-    g_fw_port = port;
-    printf("  -> UDP port %u opened (closed again afterwards)\n", port);
+    (void)fw_open_port(fw, port);
 }
 
 static void fw_cleanup(void)
 {
-    if (g_fw_active == FW_NONE) return;
-    if (fw_ports(g_fw_active, g_fw_port, false)) printf("  Firewall port %u closed again.\n", g_fw_port);
-    else printf("  warning: could not close firewall port %u again - remove the rule by hand.\n", g_fw_port);
-    g_fw_active = FW_NONE;
+    if (g_fw_rec.fw == FW_NONE) return;
+    if (fw_run(g_fw_rec.fw, g_fw_rec.port, false, g_fw_rec.what) == 0) {
+        printf("  Firewall port %u closed again.\n", g_fw_rec.port);
+        fw_rec_drop(&g_fw_rec);
+        return;
+    }
+    printf("  warning: could not close firewall port %u again - remove the rule by hand, or let the next\n"
+           "           session try.\n", g_fw_rec.port);
+    if (g_fw_rec.fd >= 0) close(g_fw_rec.fd); /* the record stays */
+    g_fw_rec.fd = -1;
+    g_fw_rec.fw = FW_NONE;
 }
+#endif
 
 /* ---------------------------------------------------------------------
  * Confinement (Linux Landlock).  A session parses what someone on the
@@ -5320,12 +5581,7 @@ typedef struct {
 
 static bool dt3_resume_dir(char *out, size_t cap)
 {
-    contacts_path(out, cap);
-    char *sl = strrchr(out, '/');
-    if (!sl || (size_t)(sl - out) + 8 >= cap) return false;
-    *sl = '\0';
-    if (mkdir_p(out) != MPCP_OK) return false;
-    memcpy(sl, "/resume", 8);
+    if (!dt3_own_path("resume", out, cap)) return false;
     if (mkdir(out, 0700) != 0 && errno != EEXIST) return false;
 #ifndef _WIN32
     struct stat st;
@@ -7861,12 +8117,165 @@ static void ut_config(void)
     dt3_rm_rf(dir);
 }
 
+#ifndef _WIN32
+/* Stand-ins for the firewall tools: a rule file each, behaving like the
+ * real ones (exit 0 on "already there", allow replacing deny). */
+static const char ut_fw_ufw[] =
+    "#!/bin/sh\nr=${0%/*}/ufw.rules\necho \"$*\" >>${0%/*}/calls\n"
+    "case \"$1 $2\" in\n"
+    "'show added') echo 'Regles (voir ufw status) :'; cat $r;;\n"
+    "'delete allow') grep -vx \"ufw allow $3\" $r >$r.n; mv $r.n $r;;\n"
+    "allow*) if grep -qx \"ufw allow $2\" $r; then echo Skip; else\n"
+    " grep -v \"^ufw [a-z]* $2\" $r >$r.n; echo \"ufw allow $2\" >>$r.n; mv $r.n $r; fi;;\n"
+    "*) exit 1;;\nesac\nexit 0\n";
+static const char ut_fw_firewalld[] =
+    "#!/bin/sh\nr=${0%/*}/fwd.rules\necho \"$*\" >>${0%/*}/calls\n"
+    "case \"$1\" in\n"
+    "--query-port=*) grep -qx \"${1#*=}\" $r;;\n"
+    "--permanent) exit 1;;\n"
+    "--add-port=*) grep -qx \"${1#*=}\" $r || echo \"${1#*=}\" >>$r; exit 0;;\n"
+    "--remove-port=*) grep -vx \"${1#*=}\" $r >$r.n; mv $r.n $r; exit 0;;\n"
+    "*) exit 2;;\nesac\n";
+static const char ut_fw_iptables[] =
+    "#!/bin/sh\nr=$0.rules\necho \"${0##*/} $*\" >>${0%/*}/calls\n"
+    "[ -e $0.broken ] && exit 4\n"
+    "op=$1; shift; [ $op = -I ] && [ $2 = 1 ] && { c=$1; shift 2; set -- $c \"$@\"; }\n"
+    "case $op in\n"
+    "-C) grep -qxF -- \"$*\" $r;;\n"
+    "-I) echo \"$*\" >>$r;;\n"
+    "-D) grep -qxF -- \"$*\" $r || exit 1; grep -vxF -- \"$*\" $r >$r.n; mv $r.n $r; exit 0;;\n"
+    "esac\n";
+
+static void ut_firewall(void)
+{
+    char dir[512], p[700], up[700], fp[700], ip4[700], ip6[700], calls[700];
+    if (dt3_tmpdir(dir, sizeof(dir), "utfw") != 0) {
+        UT("firewall: temp dir", false);
+        return;
+    }
+    const struct {
+        const char *n, *t;
+    } tool[] = { { "ufw", ut_fw_ufw }, { "firewall-cmd", ut_fw_firewalld }, { "iptables", ut_fw_iptables },
+                 { "ip6tables", ut_fw_iptables } };
+    for (size_t i = 0; i < sizeof(tool) / sizeof(tool[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, tool[i].n);
+        dt3_put_text(p, tool[i].t);
+        (void)chmod(p, 0700);
+    }
+    snprintf(up, sizeof(up), "%s/ufw.rules", dir);
+    snprintf(fp, sizeof(fp), "%s/fwd.rules", dir);
+    snprintf(ip4, sizeof(ip4), "%s/iptables.rules", dir);
+    snprintf(ip6, sizeof(ip6), "%s/ip6tables.rules", dir);
+    snprintf(calls, sizeof(calls), "%s/calls", dir);
+    g_dt3_fake_sys = dir;
+    bool quiet = g_noninteractive;
+    g_noninteractive = true; /* no questions */
+    const char *const v4 = "INPUT -p udp --dport 10000 -j ACCEPT\n";
+
+    /* the user's own rule, in each tool */
+    bool ok = true;
+    static const char *const mine[] = { "ufw allow 10000/udp\n", "ufw allow 10000/udp comment 'mine'\n",
+                                        "ufw allow 10000\n", "ufw allow log 10000/udp\n" };
+    for (size_t i = 0; i < 4; i++) {
+        dt3_put_text(up, mine[i]);
+        ok = ok && fw_open_port(FW_UFW, 10000);
+        fw_cleanup();
+        ok = ok && dt3_has_text(up, mine[i]);
+    }
+    UT("firewall: ufw: a rule that was there survives the session", ok);
+    ok = true;
+    static const char *const no[] = { "ufw deny 10000/udp\n", "ufw limit 10000/udp comment 'x'\n", "ufw reject 10000\n" };
+    for (size_t i = 0; i < 3; i++) {
+        dt3_put_text(up, no[i]);
+        ok = ok && !fw_open_port(FW_UFW, 10000);
+        fw_cleanup();
+        ok = ok && dt3_has_text(up, no[i]);
+    }
+    UT("firewall: ufw: a deny or limit rule is not replaced", ok);
+    dt3_put_text(fp, "10000/udp\n");
+    ok = fw_open_port(FW_FIREWALLD, 10000);
+    fw_cleanup();
+    UT("firewall: firewalld: a port that was open stays open", ok && dt3_has_text(fp, "10000/udp\n"));
+    dt3_put_text(ip4, v4);
+    dt3_put_text(ip6, "");
+    ok = fw_open_port(FW_IPTABLES, 10000) && dt3_has_text(ip6, v4);
+    fw_cleanup();
+    UT("firewall: iptables: only the rule that was added is removed", ok && dt3_has_text(ip4, v4) && dt3_has_text(ip6, ""));
+
+    /* nothing there: opened, then closed, other rules kept */
+    dt3_put_text(up, "ufw allow 22/tcp\nufw allow 100001/udp\n");
+    ok = fw_open_port(FW_UFW, 10000) &&
+         dt3_has_text(up, "ufw allow 22/tcp\nufw allow 100001/udp\nufw allow 10000/udp\n");
+    fw_cleanup();
+    ok = ok && dt3_has_text(up, "ufw allow 22/tcp\nufw allow 100001/udp\n");
+    dt3_put_text(fp, "");
+    ok = ok && fw_open_port(FW_FIREWALLD, 10000) && dt3_has_text(fp, "10000/udp\n");
+    fw_cleanup();
+    UT("firewall: a port Delta-T opened is closed again", ok && dt3_has_text(fp, ""));
+
+    /* ip6tables fails: reported, the IPv4 rule still added and removed */
+    dt3_put_text(ip4, "");
+    snprintf(p, sizeof(p), "%s/ip6tables.broken", dir);
+    dt3_put_text(p, "");
+    fflush(stdout);
+    int keep = dup(STDOUT_FILENO), cap = open(calls, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(cap, STDOUT_FILENO);
+    ok = fw_open_port(FW_IPTABLES, 10000);
+    fflush(stdout);
+    dup2(keep, STDOUT_FILENO);
+    close(keep);
+    close(cap);
+    ok = ok && dt3_has_text(ip4, v4);
+    fw_cleanup();
+    char msg[2048] = { 0 };
+    FILE *f = fopen(calls, "r");
+    if (f) (void)!fread(msg, 1, sizeof(msg) - 1, f), fclose(f);
+    UT("firewall: an ip6tables failure is reported", ok && dt3_has_text(ip4, "") && strstr(msg, "ip6tables refused"));
+    unlink(p);
+
+    /* a crash: the record stays, unlocked */
+    dt3_put_text(ip4, "");
+    dt3_put_text(ip6, "");
+    dt3_put_text(up, "");
+    char rec[700];
+    (void)dt3_own_path("firewall-10000", rec, sizeof(rec));
+    ok = fw_open_port(FW_UFW, 10000) && access(rec, F_OK) == 0;
+    int held = g_fw_rec.fd; /* that session still runs: another start must not touch it */
+    g_fw_rec.fd = -1;
+    g_fw_rec.fw = FW_NONE;
+    g_cli_open_fw = true;
+    fw_recover(10001);
+    UT("firewall: the rule of a running instance is left alone", ok && dt3_has_text(up, "ufw allow 10000/udp\n"));
+    close(held); /* now it crashed */
+    fw_recover(10001);
+    UT("firewall: the next start removes a rule left by a crash", dt3_has_text(up, "") && access(rec, F_OK) != 0);
+    (void)fw_open_port(FW_UFW, 10000);
+    close(g_fw_rec.fd);
+    g_fw_rec.fd = -1;
+    g_fw_rec.fw = FW_NONE;
+    ok = fw_open_port(FW_UFW, 10000); /* same port again: known to be ours */
+    fw_cleanup();
+    UT("firewall: a leftover rule on the same port is taken over and closed", ok && dt3_has_text(up, ""));
+    dt3_put_text(rec, "DTFW1 3 3 00000000-0000-0000-0000-000000000000\n");
+    dt3_put_text(ip4, v4);
+    fw_recover(10001);
+    UT("firewall: after a restart, iptables rules are the user's", dt3_has_text(ip4, v4) && access(rec, F_OK) != 0);
+    g_cli_open_fw = false;
+    g_noninteractive = quiet;
+    g_dt3_fake_sys = NULL;
+    dt3_rm_rf(dir);
+}
+#endif
+
 static void ut_picker(void); /* after the picker, further down */
 
 static int main_test(void)
 {
     printf("\nDelta-T unit tests\n==================\n");
     ut_run = ut_fail = 0;
+    char home[512];
+    if (dt3_tmpdir(home, sizeof(home), "uthome") != 0) return 1;
+    dt3_test_home(home);
     ut_psk();
     ut_profiles();
     ut_helpers();
@@ -7880,6 +8289,11 @@ static int main_test(void)
     ut_config();
     ut_picker();
     ut_sandbox();
+#ifndef _WIN32
+    ut_firewall();
+#endif
+    dt3_test_home(NULL);
+    dt3_rm_rf(home);
     printf("\nResults: %d/%d passed%s\n", ut_run - ut_fail, ut_run, ut_fail ? "  <-- FAILURES" : "");
     return ut_fail ? 1 : 0;
 }
@@ -8488,7 +8902,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_conf
     bool f = false;
 #ifdef __linux__
     bool thread_mode = g_dt3_gui;
-    int rs = thread_mode && g_fw_active != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
+    int rs = thread_mode && g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
     if (rs >= 0 && thread_mode) {
         (void)dt3_ll_enter(rs);
         close(rs);

@@ -256,6 +256,8 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 ### Firewalls
 
 - If **firewalld** or **ufw** is active, Delta-T offers to open the UDP port for the length of the transfer and closes it again afterwards, also after Ctrl-C or a kill. It asks for your password through `sudo` (the desktop app uses `pkexec`).
+- Only what the session added is removed. A rule of yours for that port is found first and left alone, also a `deny` or `limit` rule (the port then stays as you set it).
+- After a crash or power loss, the next session closes what was left open. It knows from a private record in `~/.config/mpcp/firewall-<port>`.
 - **Windows:** Windows Firewall asks once, the first time Delta-T receives. Or install with `-Firewall`.
 - Without them nothing is asked: a plain iptables/nftables setup usually lets the replies through.
 - `--open-firewall` opens the port without asking (firewalld, ufw, else iptables + ip6tables).
