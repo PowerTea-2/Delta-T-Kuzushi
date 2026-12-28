@@ -291,6 +291,7 @@ typedef struct {
     uint32_t rate_limit_kbps; /* 0 = unlimited (congestion control only) */
     bool pad_traffic;         /* pad the packet count (Padme) so the size leaks less */
     bool stun;                /* ask public STUN servers for our address (nat_mode auto) */
+    bool upnp_permanent;      /* accept a forward without expiry from routers that offer no other */
     char server_dir[512];     /* server mode: inbox/ + outbox/ live here */
     char log_file[512];       /* hash-chained transaction log */
     char download_dir[512];   /* where received files go by default */
@@ -772,6 +773,7 @@ static int apply_kv(mpcp_config_t *cfg, const char *key, const char *val)
     STR_KEY("canary_log", canary_log)
     BOOL_KEY("pad_traffic", pad_traffic)
     BOOL_KEY("stun", stun)
+    BOOL_KEY("upnp_permanent", upnp_permanent)
     STR_KEY("server_dir", server_dir)
     STR_KEY("log_file", log_file)
 #undef BOOL_KEY
@@ -1660,7 +1662,9 @@ typedef struct {
 } dt3_reach_t;
 
 typedef int (*dt3_confined_fn)(void *arg, bool *flag);
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_confined_fn fn, void *arg, bool *flag);
+typedef struct dt3_upnp_s dt3_upnp_t;
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp_t *upnp, dt3_confined_fn fn,
+                        void *arg, bool *flag);
 
 #ifdef __linux__
 #ifndef __NR_landlock_create_ruleset
@@ -3228,16 +3232,27 @@ static void dt3_stun_probe(dt3_link_t *L, dt3_stun_t *out)
     }
 }
 
-typedef struct {
-    bool mapped;
+struct dt3_upnp_s {
+    bool mapped;       /* the router forwards the port to this device  */
+    bool ours;         /* ... because this session asked for it        */
+    bool permanent_ok; /* user opted in to forwards that never expire  */
+    uint32_t lease;    /* seconds; 0 = never expires                   */
+    int rec;           /* record of our mapping (dt3_rec_*), or -1     */
+    char lan_ip[INET_ADDRSTRLEN];
     char host[128];
     uint16_t port;
     char ctrl[512];
     char svc[128];
     uint16_t ext_port;
     char ext_ip[INET_ADDRSTRLEN];
-} dt3_upnp_t;
+};
 
+#define UPNP_LEASE        7200u
+#define UPNP_NO_ENTRY     714 /* NoSuchEntryInArray                    */
+#define UPNP_BAD_INDEX    713 /* some routers say this instead         */
+#define UPNP_ONLY_FOREVER 725 /* OnlyPermanentLeasesSupported          */
+
+/* 0 = done, > 0 = the router's UPnP error code, -1 = no usable answer. */
 static int dt3_upnp_soap(dt3_upnp_t *u, const char *action, const char *args,
                          char *resp, size_t cap)
 {
@@ -3261,13 +3276,239 @@ static int dt3_upnp_soap(dt3_upnp_t *u, const char *action, const char *args,
                       u->ctrl, u->host, u->port, soap_action, strlen(body), body);
     if (rl < 0 || (size_t)rl >= sizeof(req) || upnp_http(u->host, u->port, req, (size_t)rl, resp, cap) <= 0)
         return -1;
-    return upnp_http_ok(resp) ? 0 : -1;
+    if (upnp_http_ok(resp)) return 0;
+    char code[8];
+    int c = xml_extract(resp, "errorCode", code, sizeof(code)) == 0 ? atoi(code) : 0;
+    return c > 0 ? c : -1;
+}
+
+typedef enum { UPNP_FREE,      /* nobody forwards this port            */
+               UPNP_HERE,      /* forwarded to the same port here      */
+               UPNP_ELSEWHERE, /* forwarded to something else          */
+               UPNP_UNKNOWN } dt3_upnp_entry_t;
+
+/* What the router does with incoming UDP port now. */
+static dt3_upnp_entry_t dt3_upnp_query(dt3_upnp_t *u, uint16_t port)
+{
+    char args[256], resp[4096], ip[64], to[8], on[8];
+    snprintf(args, sizeof(args),
+             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
+             "<NewProtocol>UDP</NewProtocol>",
+             port);
+    int r = dt3_upnp_soap(u, "GetSpecificPortMappingEntry", args, resp, sizeof(resp));
+    if (r == UPNP_NO_ENTRY || r == UPNP_BAD_INDEX) return UPNP_FREE;
+    if (r != 0 || xml_extract(resp, "NewInternalClient", ip, sizeof(ip)) != 0 ||
+        xml_extract(resp, "NewInternalPort", to, sizeof(to)) != 0)
+        return UPNP_UNKNOWN;
+    bool enabled = xml_extract(resp, "NewEnabled", on, sizeof(on)) != 0 || strcmp(on, "0") != 0;
+    return enabled && !strcmp(ip, u->lan_ip) && atoi(to) == port ? UPNP_HERE : UPNP_ELSEWHERE;
+}
+
+/* Add the mapping, or extend it.  Never one without expiry unless the
+ * user opted in: after a crash it would stay open for good. */
+static int dt3_upnp_add(dt3_upnp_t *u, uint16_t port)
+{
+    char args[768], resp[4096];
+    int r = -1;
+    for (u->lease = UPNP_LEASE;; u->lease = 0) {
+        snprintf(args, sizeof(args),
+                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
+                 "<NewProtocol>UDP</NewProtocol><NewInternalPort>%u</NewInternalPort>"
+                 "<NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled>"
+                 "<NewPortMappingDescription>Delta-T</NewPortMappingDescription>"
+                 "<NewLeaseDuration>%u</NewLeaseDuration>",
+                 port, port, u->lan_ip, u->lease);
+        r = dt3_upnp_soap(u, "AddPortMapping", args, resp, sizeof(resp));
+        if (r != UPNP_ONLY_FOREVER || !u->permanent_ok || u->lease == 0) return r;
+    }
+}
+
+static int dt3_upnp_delete(dt3_upnp_t *u, uint16_t port)
+{
+    char args[256], resp[2048];
+    snprintf(args, sizeof(args),
+             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
+             "<NewProtocol>UDP</NewProtocol>",
+             port);
+    int r = dt3_upnp_soap(u, "DeletePortMapping", args, resp, sizeof(resp));
+    return r == UPNP_NO_ENTRY ? 0 : r;
+}
+
+/* Our mapping's record: "DTNAT1 <this device> <router> <lease> <time>". */
+static const char *dt3_upnp_rec(uint16_t port, char out[32])
+{
+    snprintf(out, 32, "upnp-%u", port);
+    return out;
+}
+
+static void dt3_upnp_rec_line(const dt3_upnp_t *u, char out[128])
+{
+    snprintf(out, 128, "DTNAT1 %.15s %.15s %u %" PRId64 "\n", u->lan_ip, u->host, u->lease, (int64_t)time(NULL));
+}
+
+/* Take the record a crashed session left for port, if the mapping it
+ * tells of was made through this router for this device and still stands.
+ * Another router's is kept until it has expired.  -1: none of ours. */
+static int dt3_upnp_rec_take(const dt3_upnp_t *u, uint16_t port)
+{
+    char nm[32], line[128], ip[16] = { 0 }, router[16] = { 0 };
+    unsigned lease = 0;
+    int64_t t = 0, now = (int64_t)time(NULL);
+    int fd = dt3_rec_take(dt3_upnp_rec(port, nm), line, sizeof(line));
+    if (fd < 0) return -1;
+    bool good = sscanf(line, "DTNAT1 %15s %15s %u %" SCNd64, ip, router, &lease, &t) == 4;
+    if (!good || (lease && (now >= t + (int64_t)lease || now < t))) {
+        dt3_rec_drop(nm, &fd); /* expired: what is there now is not ours */
+        return -1;
+    }
+    if (strcmp(router, u->host) != 0 || strcmp(ip, u->lan_ip) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Mappings on other ports that a crashed session left behind. */
+static void dt3_upnp_recover(dt3_upnp_t *u, uint16_t port)
+{
+    char dir[600];
+    DIR *d = dt3_own_path("", dir, sizeof(dir)) ? opendir(dir) : NULL;
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        unsigned p = 0;
+        char end, nm[32];
+        if (sscanf(de->d_name, "upnp-%u%c", &p, &end) != 1 || p == 0 || p > 65535 || p == port) continue;
+        int fd = dt3_upnp_rec_take(u, (uint16_t)p);
+        if (fd < 0) continue;
+        dt3_upnp_entry_t e = dt3_upnp_query(u, (uint16_t)p);
+        if (e == UPNP_HERE && dt3_upnp_delete(u, (uint16_t)p) == 0)
+            printf("    removed the forward of UDP %u that an earlier session left on the router\n", p);
+        else if (e == UPNP_HERE || e == UPNP_UNKNOWN) {
+            close(fd); /* next time */
+            continue;
+        }
+        dt3_rec_drop(dt3_upnp_rec((uint16_t)p, nm), &fd);
+    }
+    closedir(d);
+}
+
+/* Forward UDP port to this device through the router in u.  A mapping
+ * Delta-T did not make is used if it fits, never replaced or deleted. */
+static int dt3_upnp_open(dt3_upnp_t *u, uint16_t port)
+{
+    char nm[32], line[128];
+    u->rec = -1;
+    u->ext_port = port;
+    dt3_upnp_recover(u, port);
+    int rec = dt3_upnp_rec_take(u, port);
+    dt3_upnp_entry_t e = dt3_upnp_query(u, port);
+    if (e == UPNP_HERE && rec < 0) {
+        printf("    the router already forwards UDP %u here: that rule is used and left as it is\n", port);
+        u->mapped = true;
+        return 0;
+    }
+    if (e == UPNP_ELSEWHERE || e == UPNP_UNKNOWN) {
+        if (rec >= 0 && e == UPNP_ELSEWHERE) dt3_rec_drop(dt3_upnp_rec(port, nm), &rec);
+        if (rec >= 0) close(rec);
+        printf(e == UPNP_ELSEWHERE
+                   ? "    the router forwards UDP %u to something else: not changed (pick another port?)\n"
+                   : "    the router does not say whether UDP %u is forwarded already: not touched\n",
+               port);
+        return -1;
+    }
+    int r = dt3_upnp_add(u, port);
+    if (r != 0) {
+        if (rec >= 0) close(rec); /* the old one runs out, or is removed next time */
+        if (r == UPNP_ONLY_FOREVER)
+            printf("    the router only offers port forwards that never expire: not used.  To allow\n"
+                   "    them, set upnp_permanent = true (after a crash one stays until the next start)\n");
+        else if (r > 0) printf("    the router refused to forward UDP %u (UPnP error %d)\n", port, r);
+        return -1;
+    }
+    u->mapped = u->ours = true;
+    if (u->lease == 0)
+        printf("    warning: this forward never expires; Delta-T removes it when the session ends\n");
+    dt3_upnp_rec_line(u, line);
+    if (rec < 0) rec = dt3_rec_make(dt3_upnp_rec(port, nm), line);
+    else if (!dt3_rec_write(rec, line)) dt3_rec_drop(dt3_upnp_rec(port, nm), &rec);
+    u->rec = rec;
+    if (rec < 0 && u->lease == 0)
+        printf("    warning: cannot note it in ~/.config/mpcp - after a crash, remove it in the router\n");
+    return 0;
+}
+
+/* Extend our lease.  If the router forgot it (restarted), it is added
+ * again; if the port now goes elsewhere, it is left alone. */
+static bool dt3_upnp_renew(dt3_upnp_t *u)
+{
+    dt3_upnp_entry_t e = dt3_upnp_query(u, u->ext_port);
+    if ((e != UPNP_HERE && e != UPNP_FREE) || dt3_upnp_add(u, u->ext_port) != 0) return false;
+    char line[128];
+    dt3_upnp_rec_line(u, line);
+    if (u->rec >= 0) (void)dt3_rec_write(u->rec, line);
+    return true;
+}
+
+/* While a session or the server runs: renew at half the lease, from the
+ * unconfined side.  By the wall clock, which goes on during standby. */
+static struct {
+    pthread_t th;
+    bool running;
+    atomic_bool stop;
+    dt3_upnp_t *u;
+    int64_t every, retry; /* seconds */
+} g_upnp_keep;
+
+static void *dt3_upnp_keeper(void *arg)
+{
+    (void)arg;
+    int64_t last = (int64_t)time(NULL), wait = g_upnp_keep.every;
+    bool failed = false;
+    while (!atomic_load(&g_upnp_keep.stop)) {
+        ui_sleep_ms(200);
+        int64_t now = (int64_t)time(NULL);
+        if (now >= last && now - last < wait) continue;
+        last = now;
+        bool ok = dt3_upnp_renew(g_upnp_keep.u);
+        if (!ok && !failed)
+            fprintf(stderr, "\n  warning: the router did not renew the forward of UDP %u: from the internet this\n"
+                            "           device may soon be unreachable (IPv4).  Trying again every %d minutes.\n",
+                    g_upnp_keep.u->ext_port, (int)(g_upnp_keep.retry / 60));
+        else if (ok && failed)
+            fprintf(stderr, "\n  the router forwards UDP %u again\n", g_upnp_keep.u->ext_port);
+        failed = !ok;
+        wait = ok ? g_upnp_keep.every : g_upnp_keep.retry;
+    }
+    return NULL;
+}
+
+static void dt3_upnp_keep_start(dt3_upnp_t *u)
+{
+    if (!u || !u->ours || u->lease == 0 || g_upnp_keep.running) return;
+    g_upnp_keep.u = u;
+    if (!g_upnp_keep.every) {
+        g_upnp_keep.every = u->lease / 2;
+        g_upnp_keep.retry = 300;
+    }
+    atomic_store(&g_upnp_keep.stop, false);
+    g_upnp_keep.running = pthread_create(&g_upnp_keep.th, NULL, dt3_upnp_keeper, NULL) == 0;
+}
+
+static void dt3_upnp_keep_stop(void)
+{
+    if (!g_upnp_keep.running) return;
+    atomic_store(&g_upnp_keep.stop, true);
+    pthread_join(g_upnp_keep.th, NULL);
+    g_upnp_keep.running = false;
 }
 
 /* Ask the router (UPnP-IGD) to forward UDP `port` to this machine. */
-static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
+static int dt3_upnp_map(uint16_t port, bool permanent_ok, dt3_upnp_t *u)
 {
     memset(u, 0, sizeof(*u));
+    u->rec = -1;
+    u->permanent_ok = permanent_ok;
     int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (sock < 0) return -1;
     struct sockaddr_in mc;
@@ -3312,7 +3553,6 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
     if (!dt3_igd_parse(xml, u->host, u->port, u->svc, sizeof(u->svc), u->ctrl, sizeof(u->ctrl), &u->port))
         return -1;
     /* our LAN address as seen on the route to the router */
-    char lan_ip[INET_ADDRSTRLEN] = { 0 };
     {
         int s2 = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         struct sockaddr_in r;
@@ -3328,30 +3568,10 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
         socklen_t ml = sizeof(me);
         getsockname(s2, (struct sockaddr *)&me, &ml);
         dt3_sock_close(s2);
-        inet_ntop(AF_INET, &me.sin_addr, lan_ip, sizeof(lan_ip));
+        inet_ntop(AF_INET, &me.sin_addr, u->lan_ip, sizeof(u->lan_ip));
     }
-    char args[768], soap_resp[4096];
-    snprintf(args, sizeof(args),
-             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
-             "<NewProtocol>UDP</NewProtocol><NewInternalPort>%u</NewInternalPort>"
-             "<NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled>"
-             "<NewPortMappingDescription>Delta-T</NewPortMappingDescription>"
-             "<NewLeaseDuration>7200</NewLeaseDuration>",
-             port, port, lan_ip);
-    if (dt3_upnp_soap(u, "AddPortMapping", args, soap_resp, sizeof(soap_resp)) != 0) {
-        /* some routers only accept permanent leases */
-        snprintf(args, sizeof(args),
-                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
-                 "<NewProtocol>UDP</NewProtocol><NewInternalPort>%u</NewInternalPort>"
-                 "<NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled>"
-                 "<NewPortMappingDescription>Delta-T</NewPortMappingDescription>"
-                 "<NewLeaseDuration>0</NewLeaseDuration>",
-                 port, port, lan_ip);
-        if (dt3_upnp_soap(u, "AddPortMapping", args, soap_resp, sizeof(soap_resp)) != 0)
-            return -1;
-    }
-    u->mapped = true;
-    u->ext_port = port;
+    if (dt3_upnp_open(u, port) != 0) return -1;
+    char soap_resp[4096];
     struct in_addr ext;
     if (dt3_upnp_soap(u, "GetExternalIPAddress", "", soap_resp, sizeof(soap_resp)) == 0 &&
         (xml_extract(soap_resp, "NewExternalIPAddress", u->ext_ip, sizeof(u->ext_ip)) != 0 ||
@@ -3360,16 +3580,23 @@ static int dt3_upnp_map(uint16_t port, dt3_upnp_t *u)
     return 0;
 }
 
+/* Remove the mapping, if it is ours and still points here. */
 static void dt3_upnp_unmap(dt3_upnp_t *u)
 {
     if (!u->mapped) return;
-    char args[256], resp[2048];
-    snprintf(args, sizeof(args),
-             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
-             "<NewProtocol>UDP</NewProtocol>",
-             u->ext_port);
-    (void)dt3_upnp_soap(u, "DeletePortMapping", args, resp, sizeof(resp));
     u->mapped = false;
+    if (!u->ours) return;
+    u->ours = false;
+    char nm[32];
+    dt3_upnp_entry_t e = dt3_upnp_query(u, u->ext_port);
+    if (e == UPNP_UNKNOWN || (e == UPNP_HERE && dt3_upnp_delete(u, u->ext_port) != 0)) {
+        printf("  warning: could not remove the forward of UDP %u from the router%s.\n", u->ext_port,
+               u->lease ? ": it expires within two hours" : " - the next session tries again");
+        if (u->rec >= 0) close(u->rec);
+        u->rec = -1;
+        return;
+    }
+    dt3_rec_drop(dt3_upnp_rec(u->ext_port, nm), &u->rec);
 }
 
 #ifdef _WIN32
@@ -3504,6 +3731,7 @@ static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
                "     each other's address, or allow UDP %u to this host in the router.)\n",
                L->local_port);
     memset(upnp, 0, sizeof(*upnp));
+    upnp->rec = -1;
     if (L->cfg->nat_mode == MPCP_NAT_DIRECT) {
         printf("    (internet discovery off: nat_mode = direct)\n");
         return;
@@ -3512,7 +3740,7 @@ static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
                         : "  Probing router (UPnP)...\n");
     fflush(stdout);
     bool double_nat = false;
-    if (dt3_upnp_map(L->local_port, upnp) == 0) {
+    if (dt3_upnp_map(L->local_port, L->cfg->upnp_permanent, upnp) == 0) {
         double_nat = dt3_ipv4_private(upnp->ext_ip);
         printf("    INTERNET  %s:%u  (UPnP port mapping on router %s)\n",
                upnp->ext_ip[0] ? upnp->ext_ip : "?", upnp->ext_port, upnp->host);
@@ -7999,7 +8227,7 @@ static void ut_sandbox(void)
         snprintf(oth2, sizeof(oth2), "%s/b.bin", oth);
         const char *p[2] = { in2, oth2 };
         bool flag = false;
-        int rc = dt3_confined(&c, &R, ut_sb_fn, (void *)p, &flag);
+        int rc = dt3_confined(&c, &R, NULL, ut_sb_fn, (void *)p, &flag);
         UT("sandbox: a confined session runs in its own process and reports back", rc == MPCP_ERR_NOSPACE && flag);
     }
     dt3_rm_rf(dir);
@@ -8267,6 +8495,198 @@ static void ut_firewall(void)
 }
 #endif
 
+#ifndef _WIN32
+/* A router: one UDP port mapping, and the ways real ones misbehave. */
+static struct {
+    int fd;
+    atomic_bool stop;
+    pthread_mutex_t mu;
+    bool set;            /* the mapping: to client:port, lease         */
+    char client[32];
+    int port, lease;
+    bool only_forever;   /* error 725 for a lease                      */
+    int add_error;       /* any other AddPortMapping error             */
+    bool no_query;       /* GetSpecificPortMappingEntry not offered    */
+    int adds, dels, adds0; /* requests seen; adds0: with lease 0       */
+} g_rt = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void *ut_router(void *arg)
+{
+    while (!atomic_load(&g_rt.stop)) {
+        struct pollfd p = { .fd = g_rt.fd, .events = POLLIN, .revents = 0 };
+        if (poll(&p, 1, 50) <= 0) continue;
+        int c = accept(g_rt.fd, NULL, NULL);
+        if (c < 0) continue;
+        char q[4096] = { 0 }, body[1024] = { 0 }, out[2048], v[64];
+        size_t n = 0;
+        while (n < sizeof(q) - 1 && !strstr(q, "</s:Envelope>")) {
+            ssize_t r = read(c, q + n, sizeof(q) - 1 - n);
+            if (r <= 0) break;
+            n += (size_t)r;
+        }
+        int err = 0;
+        pthread_mutex_lock(&g_rt.mu);
+        if (strstr(q, "#GetSpecificPortMappingEntry\"")) {
+            if (g_rt.no_query) err = 401;
+            else if (!g_rt.set) err = 714;
+            else
+                snprintf(body, sizeof(body),
+                         "<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient>"
+                         "<NewEnabled>1</NewEnabled><NewLeaseDuration>%d</NewLeaseDuration>",
+                         g_rt.port, g_rt.client, g_rt.lease);
+        } else if (strstr(q, "#AddPortMapping\"")) {
+            int lease = xml_extract(q, "NewLeaseDuration", v, sizeof(v)) == 0 ? atoi(v) : -1;
+            g_rt.adds++;
+            if (lease == 0) g_rt.adds0++;
+            if (g_rt.add_error) err = g_rt.add_error;
+            else if (g_rt.only_forever && lease != 0) err = 725;
+            else {
+                g_rt.set = true;
+                g_rt.lease = lease;
+                (void)xml_extract(q, "NewInternalClient", g_rt.client, sizeof(g_rt.client));
+                if (xml_extract(q, "NewInternalPort", v, sizeof(v)) == 0) g_rt.port = atoi(v);
+            }
+        } else if (strstr(q, "#DeletePortMapping\"")) {
+            g_rt.dels++;
+            if (!g_rt.set) err = 714;
+            g_rt.set = false;
+        } else err = 401;
+        pthread_mutex_unlock(&g_rt.mu);
+        if (err) snprintf(body, sizeof(body), "<UPnPError><errorCode>%d</errorCode></UPnPError>", err);
+        int l = snprintf(out, sizeof(out), "HTTP/1.0 %s\r\n\r\n<x>%s</x>", err ? "500 Internal Server Error" : "200 OK", body);
+        (void)!write(c, out, (size_t)l);
+        close(c);
+    }
+    return arg;
+}
+
+static void ut_router_reset(dt3_upnp_t *u, uint16_t port, bool forever_ok)
+{
+    pthread_mutex_lock(&g_rt.mu);
+    g_rt.set = g_rt.only_forever = g_rt.no_query = false;
+    g_rt.add_error = g_rt.adds = g_rt.dels = g_rt.adds0 = 0;
+    pthread_mutex_unlock(&g_rt.mu);
+    memset(u, 0, sizeof(*u));
+    u->permanent_ok = forever_ok;
+    snprintf(u->host, sizeof(u->host), "127.0.0.1");
+    u->port = port;
+    snprintf(u->ctrl, sizeof(u->ctrl), "/ctl");
+    snprintf(u->svc, sizeof(u->svc), "urn:schemas-upnp-org:service:WANIPConnection:1");
+    snprintf(u->lan_ip, sizeof(u->lan_ip), "192.168.1.5");
+}
+
+static void ut_router_has(const char *client, int port)
+{
+    pthread_mutex_lock(&g_rt.mu);
+    g_rt.set = true;
+    snprintf(g_rt.client, sizeof(g_rt.client), "%s", client);
+    g_rt.port = port;
+    g_rt.lease = 0;
+    pthread_mutex_unlock(&g_rt.mu);
+}
+
+static void ut_upnp(void)
+{
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    g_rt.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (g_rt.fd < 0 || bind(g_rt.fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(g_rt.fd, 8) != 0) {
+        UT("upnp: mock router", false);
+        return;
+    }
+    uint16_t port = ut_port(g_rt.fd);
+    pthread_t th;
+    pthread_create(&th, NULL, ut_router, NULL);
+    dt3_upnp_t u;
+    char rec[700];
+    (void)dt3_own_path("upnp-10000", rec, sizeof(rec));
+
+    ut_router_reset(&u, port, false);
+    bool ok = dt3_upnp_open(&u, 10000) == 0 && u.mapped && u.ours && g_rt.set && g_rt.lease == 7200 &&
+              access(rec, F_OK) == 0;
+    dt3_upnp_unmap(&u);
+    UT("upnp: mapped with a lease, removed at the end", ok && !g_rt.set && g_rt.dels == 1 && access(rec, F_OK) != 0);
+
+    ut_router_reset(&u, port, false);
+    g_rt.only_forever = true;
+    ok = dt3_upnp_open(&u, 10000) != 0 && !u.mapped && !g_rt.set && g_rt.adds0 == 0;
+    UT("upnp: router with permanent forwards only: no mapping by default", ok);
+    ut_router_reset(&u, port, true);
+    g_rt.only_forever = true;
+    ok = dt3_upnp_open(&u, 10000) == 0 && g_rt.set && g_rt.lease == 0 && u.lease == 0;
+    dt3_upnp_unmap(&u);
+    UT("upnp: ... with upnp_permanent: mapped, removed at the end", ok && !g_rt.set);
+
+    ut_router_reset(&u, port, true);
+    g_rt.add_error = 501;
+    ok = dt3_upnp_open(&u, 10000) != 0 && !u.mapped && g_rt.adds == 1 && g_rt.adds0 == 0;
+    UT("upnp: any other error is final, never retried without a lease", ok);
+
+    ut_router_reset(&u, port, false);
+    ut_router_has("192.168.1.5", 10000);
+    ok = dt3_upnp_open(&u, 10000) == 0 && u.mapped && !u.ours && g_rt.adds == 0;
+    dt3_upnp_unmap(&u);
+    UT("upnp: the user's own forward is used and survives", ok && g_rt.set && g_rt.dels == 0 && g_rt.lease == 0);
+    ut_router_reset(&u, port, false);
+    ut_router_has("192.168.1.77", 10000);
+    ok = dt3_upnp_open(&u, 10000) != 0 && !u.mapped;
+    dt3_upnp_unmap(&u);
+    UT("upnp: a forward to another device is not replaced",
+       ok && g_rt.adds == 0 && g_rt.dels == 0 && !strcmp(g_rt.client, "192.168.1.77"));
+    ut_router_reset(&u, port, false);
+    g_rt.no_query = true;
+    ok = dt3_upnp_open(&u, 10000) != 0 && g_rt.adds == 0;
+    UT("upnp: a router that cannot be asked first is not changed", ok);
+
+    /* renewal, also after the router forgot; a failure is not fatal */
+    ut_router_reset(&u, port, false);
+    ok = dt3_upnp_open(&u, 10000) == 0;
+    g_upnp_keep.every = g_upnp_keep.retry = 1;
+    dt3_upnp_keep_start(&u);
+    for (int i = 0; i < 25; i++) ui_sleep_ms(100);
+    pthread_mutex_lock(&g_rt.mu);
+    ok = ok && g_rt.adds >= 2;
+    g_rt.set = false; /* restarted */
+    pthread_mutex_unlock(&g_rt.mu);
+    for (int i = 0; i < 25; i++) ui_sleep_ms(100);
+    pthread_mutex_lock(&g_rt.mu);
+    ok = ok && g_rt.set;
+    g_rt.add_error = 501;
+    int adds = g_rt.adds;
+    pthread_mutex_unlock(&g_rt.mu);
+    for (int i = 0; i < 25; i++) ui_sleep_ms(100);
+    dt3_upnp_keep_stop();
+    ok = ok && g_rt.adds > adds && g_rt.adds0 == 0;
+    dt3_upnp_unmap(&u);
+    g_upnp_keep.every = 0;
+    UT("upnp: the lease is renewed while the session runs", ok && !g_rt.set);
+
+    /* a crash: unlocked record, mapping still there */
+    ut_router_reset(&u, port, false);
+    ok = dt3_upnp_open(&u, 10000) == 0;
+    close(u.rec);
+    dt3_upnp_t v = u;
+    dt3_upnp_recover(&v, 10001);
+    UT("upnp: the next start removes a mapping left by a crash", ok && !g_rt.set && access(rec, F_OK) != 0);
+    ut_router_has("192.168.1.77", 10000); /* recorded, but the port was given to another device since */
+    dt3_put_text(rec, "DTNAT1 192.168.1.5 127.0.0.1 0 1000\n");
+    dt3_upnp_recover(&v, 10001);
+    ok = g_rt.set;
+    ut_router_has("192.168.1.5", 10000); /* recorded, but that lease ran out long ago */
+    dt3_put_text(rec, "DTNAT1 192.168.1.5 127.0.0.1 7200 1000\n");
+    dt3_upnp_recover(&v, 10001);
+    ok = ok && g_rt.set;
+    dt3_upnp_recover(&v, 10001); /* not recorded at all */
+    UT("upnp: only recorded mappings to this device are cleaned up", ok && g_rt.set);
+
+    atomic_store(&g_rt.stop, true);
+    pthread_join(th, NULL);
+    close(g_rt.fd);
+}
+#endif
+
 static void ut_picker(void); /* after the picker, further down */
 
 static int main_test(void)
@@ -8291,6 +8711,7 @@ static int main_test(void)
     ut_sandbox();
 #ifndef _WIN32
     ut_firewall();
+    ut_upnp();
 #endif
     dt3_test_home(NULL);
     dt3_rm_rf(home);
@@ -8897,13 +9318,15 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
 /* Run fn(arg, flag) confined to R (see above).  Where the kernel cannot
  * confine, or a firewall rule must still be removed from this thread
  * (desktop app), it runs as it is. */
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_confined_fn fn, void *arg, bool *flag)
+static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_upnp_t *upnp, dt3_confined_fn fn,
+                        void *arg, bool *flag)
 {
     bool f = false;
 #ifdef __linux__
     bool thread_mode = g_dt3_gui;
     int rs = thread_mode && g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
     if (rs >= 0 && thread_mode) {
+        dt3_upnp_keep_start(upnp); /* its thread stays outside */
         (void)dt3_ll_enter(rs);
         close(rs);
     } else if (rs >= 0) {
@@ -8920,6 +9343,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_conf
         }
         close(rs);
         if (pid > 0) {
+            dt3_upnp_keep_start(upnp);
             int st = 0;
             bool passed_on = false;
             while (waitpid(pid, &st, 0) < 0) {
@@ -8932,6 +9356,7 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_conf
                     passed_on = true;
                 }
             }
+            dt3_upnp_keep_stop();
             if (st != -1 && WIFEXITED(st)) {
                 if (flag) *flag = (WEXITSTATUS(st) & 64) != 0;
                 int c = WEXITSTATUS(st) & 63;
@@ -8948,7 +9373,9 @@ static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, dt3_conf
     (void)cfg;
     (void)R;
 #endif
+    dt3_upnp_keep_start(upnp);
     int rc = fn(arg, &f);
+    dt3_upnp_keep_stop();
     if (flag) *flag = f;
     return rc;
 }
@@ -8994,7 +9421,7 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
             R.rw[0] = dir;
         }
         dt3_sess_call_t call = { cfg, s, &L };
-        rc = dt3_confined(cfg, &R, dt3_sess_call, &call, &s->nothing);
+        rc = dt3_confined(cfg, &R, &upnp, dt3_sess_call, &call, &s->nothing);
         dt3_link_close(&L);
         dt3_upnp_unmap(&upnp);
     } else {
@@ -9500,8 +9927,10 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     printf(L.peer_known ? "  Connecting (HELLO every 200 ms) - Ctrl-C to stop...\n"
                         : "  Waiting for the other device - Ctrl-C to stop...\n");
     fflush(stdout);
+    dt3_upnp_keep_start(&upnp);
     rc = dt3_handshake(&L, inviter ? 0u : 180u);
     if (rc == MPCP_OK) rc = dt3_pair_exchange(&L, my_pk, cfg->port_base, P);
+    dt3_upnp_keep_stop();
     *seen = L.peer;
     dt3_link_close(&L);
     dt3_upnp_unmap(&upnp);
@@ -9761,7 +10190,7 @@ static int run_server(mpcp_config_t *cfg)
     memset(&R, 0, sizeof(R));
     R.rw[0] = cfg->server_dir;
     dt3_server_t sv = { cfg, list, n };
-    (void)dt3_confined(cfg, &R, dt3_server_loop, &sv, NULL);
+    (void)dt3_confined(cfg, &R, &upnp, dt3_server_loop, &sv, NULL);
     dt3_upnp_unmap(&upnp);
     fw_cleanup();
     dt3_sigint_restore(&old_sa);

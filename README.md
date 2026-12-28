@@ -244,6 +244,9 @@ No website needed. When it starts, Delta-T prints every address the other person
 - **LAN**: for the same network.
 - **INTERNET (IPv6)**: your machine's own global IPv6 address. There is no NAT, so it works even behind carrier-grade NAT (mobile, some ISPs).
 - **INTERNET (UPnP)**: your router's public IPv4 address, with the port forwarded automatically. Only your router is asked.
+  - The forward lasts two hours. It is renewed while a session or the server runs, removed at the end, and runs out by itself after a crash (the next start on the same network also removes it).
+  - A forward that is already there is never replaced or deleted. If it leads here, it is used; if it leads to another device, choose another port.
+  - Some routers only offer forwards that never expire. They are not used unless you set `upnp_permanent = true`.
 - **INTERNET (STUN)**: your public IPv4 address as seen by a public STUN server (Google, Cloudflare).
   - They see only your IP and port, the same as a "what is my IP" website.
   - They never see your peer or your files.
@@ -325,6 +328,7 @@ Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
 | `download_dir` | where received files go (default `~/Downloads`, else `~`) |
 | `file_picker` | `window` (file chooser window on a desktop, default) or `terminal` |
 | `port_base` | local UDP port (default 10000) |
+| `upnp_permanent` | accept a router forward that never expires if the router offers no other (default off) |
 | `nat_mode` | `auto` (STUN + UPnP) or `direct` (LAN only) |
 | `rate_limit_kbps` | send-rate cap in KB/s, 0 = unlimited |
 | `slow_mode` | jitter the pacing (stealth) |
