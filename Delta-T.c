@@ -5246,12 +5246,20 @@ typedef struct {
 
 /* The k-th name tried for a received file: "name", "name (2).ext", ... */
 #define DT3_NAME_TRIES 999
+#define DT3_NAME_BYTES 255u /* longest file name on the usual filesystems */
 static bool dt3_name_try(const char *name, const char *suffix, int k, char *out, size_t cap)
 {
     const char *dot = strrchr(name, '.');
-    if (!dot || dot == name) dot = name + strlen(name);
-    int n = k == 1 ? snprintf(out, cap, "%s%s", name, suffix)
-                   : snprintf(out, cap, "%.*s (%d)%s%s", (int)(dot - name), name, k, dot, suffix);
+    if (!dot || dot == name || strlen(dot) > 32) dot = name + strlen(name);
+    char no[16] = { 0 };
+    if (k > 1) snprintf(no, sizeof(no), " (%d)", k);
+    size_t stem = (size_t)(dot - name), rest = strlen(no) + strlen(dot) + strlen(suffix);
+    if (stem + rest > DT3_NAME_BYTES) { /* cut between characters, not off the end */
+        stem = DT3_NAME_BYTES - rest;
+        while (stem > 0 && ((uint8_t)name[stem] & 0xC0u) == 0x80u) stem--;
+        while (stem > 1 && (name[stem - 1] == ' ' || name[stem - 1] == '.')) stem--; /* Windows drops these */
+    }
+    int n = snprintf(out, cap, "%.*s%s%s%s", (int)stem, name, no, dot, suffix);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -5408,7 +5416,7 @@ static int dt3_part_new(dt3_resume_t *r, dt3_dir_t d, const char *name)
         char hex[17];
         randombytes_buf(rnd, sizeof(rnd));
         sodium_bin2hex(hex, sizeof(hex), rnd, sizeof(rnd));
-        snprintf(r->part, sizeof(r->part), "%.*s.%s.dtpart", (int)dt3_utf8_cut(name, 255u - DT3_PART_EXTRA), name,
+        snprintf(r->part, sizeof(r->part), "%.*s.%s.dtpart", (int)dt3_utf8_cut(name, DT3_NAME_BYTES - DT3_PART_EXTRA), name,
                  hex);
         fd = dt3_dir_rw(d, r->part, true);
         if (fd < 0 && errno != EEXIST) break;
@@ -5675,8 +5683,12 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                         close(fd); /* Windows cannot rename an open file */
                         fd = -1;
                         if (fin_status == DT3_FIN_OK && o->out_is_dir &&
-                            dt3_place(D, P.part, D, dir, name, suffix, path, sizeof(path)) != MPCP_OK)
+                            dt3_place(D, P.part, D, dir, name, suffix, path, sizeof(path)) != MPCP_OK) {
                             fin_status = DT3_FIN_IO;
+                            char part[1300]; /* unlocked again: the next try finds it whole */
+                            snprintf(part, sizeof(part), "%s/%s", dir, P.part);
+                            (void)chmod(part, 0600);
+                        }
                         if (fin_status == DT3_FIN_OK) dt3_resume_drop(&P); /* complete: never resumed */
                         snprintf(info->path, sizeof(info->path), "%s", path);
                     }
@@ -5730,15 +5742,13 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     if (!fin_status && rc != MPCP_OK) printf("\n");
     if (rc == MPCP_OK && fin_status != DT3_FIN_OK) {
         fprintf(stderr, "  error: %s\n",
-                fin_status == DT3_FIN_HASH ? "file hash MISMATCH - output is corrupt; delete it and transfer again"
+                fin_status == DT3_FIN_HASH ? "file hash MISMATCH - the corrupt file was deleted; transfer it again"
                                            : "could not finish writing the file");
         rc = fin_status == DT3_FIN_HASH ? MPCP_ERR_CRYPTO : MPCP_ERR_IO;
     }
     if (rc == MPCP_OK) {
         printf("  Verified: BLAKE2b-256 matches the sender's file.\n");
         info->quarantined = o->quarantine; /* mode 000 until released */
-    } else if (fin_status == DT3_FIN_HASH) {
-        dt3_resume_drop(&P); /* do not resume from a corrupt prefix */
     }
     info->partial = rc != MPCP_OK && fin_status != DT3_FIN_HASH && saved && K.written > 0;
     if (ring) sodium_memzero(ring, DT3_WIN * sizeof(rslot_t));
@@ -5747,8 +5757,8 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     free(K.obuf);
     if (K.dctx) ZSTD_freeDCtx(K.dctx);
     if (fd >= 0) close(fd);
-    if (rc != MPCP_OK && fin_status != DT3_FIN_HASH && !info->partial && o->out_is_dir) {
-        (void)dt3_dir_unlink(D, P.part); /* nothing to resume: leave nothing behind */
+    if (rc != MPCP_OK && (fin_status == DT3_FIN_HASH || (!info->partial && o->out_is_dir))) {
+        (void)dt3_dir_unlink(D, P.part); /* corrupt, or nothing to resume: leave nothing behind */
         dt3_resume_drop(&P);
     }
     dt3_dir_close(D);
@@ -6525,6 +6535,75 @@ static int st_overwrite(const char *root)
     return fails;
 }
 
+/* Only whole, verified files are ever shown as such. */
+static int st_verified(const char *root)
+{
+    int fails = 0;
+    char dir[600], box[700], got[700], src[1024], part[1024];
+    snprintf(dir, sizeof(dir), "%s/vf", root);
+    snprintf(box, sizeof(box), "%s/srv/inbox/alice", dir);
+    snprintf(got, sizeof(got), "%s/got", dir);
+    (void)mkdir_p(box);
+    (void)mkdir_p(got);
+    mpcp_config_t cfg;
+    mpcp_config_defaults(&cfg);
+    cfg.log_file[0] = '\0';
+    snprintf(cfg.server_dir, sizeof(cfg.server_dir), "%.500s/srv", dir);
+    dt3_qitem_t q[4];
+    dt3_xfer_t x;
+    struct stat st;
+
+    /* a corrupt prefix: the resumed file's hash cannot match */
+    snprintf(src, sizeof(src), "%s/big.bin", dir);
+    dt3_make_file(src, 24u << 20, false);
+    for (int quar = 0; quar < 2; quar++) {
+        g_lb_quar = quar != 0;
+        const char *d = quar ? box : got;
+        st_send_cut(src, d, 2u << 20);
+        bool ok = dt3_count_names(d, ".dtpart", part, sizeof(part)) == 1;
+#ifndef _WIN32
+        ok = ok && stat(part, &st) == 0 && (st.st_mode & 0777) == 0600;
+#endif
+        int fd = open(part, O_WRONLY);
+        ok = ok && fd >= 0 && write(fd, "corrupt", 7) == 7;
+        if (fd >= 0) close(fd);
+        int rc = st_send(src, d, true, &x);
+        ST(quar ? "hash mismatch in quarantine: deleted, never listed" : "hash mismatch: the corrupt file is deleted",
+           ok && rc != MPCP_OK && x.resumed > 0 && dt3_count_names(d, "", NULL, 0) == 0 &&
+               dt3_inbox_scan(&cfg, q, 4) == 0);
+    }
+
+    /* a name so long that every suffix has to be made room for */
+    size_t rl = strlen(dir);
+    snprintf(src, sizeof(src), "%s/", dir);
+    for (int i = 0; i < 118; i++) memcpy(src + rl + 1 + 2 * i, "\xC3\xA9", 3); /* e with acute: 2 bytes */
+    memcpy(src + rl + 1 + 236, ".bin", 5);
+    dt3_make_file(src, 24u << 20, false);
+    st_send_cut(src, box, 2u << 20);
+    int listed = dt3_inbox_scan(&cfg, q, 4);
+    int rc = st_send(src, box, true, &x);
+    int n = dt3_inbox_scan(&cfg, q, 4);
+    ST("240-byte name: nothing listed while unfinished, resumes, then listed and locked",
+       listed == 0 && rc == MPCP_OK && x.resumed > 0 && n == 1 && q[0].size == 24u << 20 &&
+           lstat(q[0].path, &st) == 0 && !(st.st_mode & 0200));
+    rc = st_send(src, box, true, &x);
+    n = dt3_inbox_scan(&cfg, q, 4);
+    ST("240-byte name: a second copy gets its own name, extension kept",
+       rc == MPCP_OK && n == 2 && strstr(q[0].name, ".bin") && strstr(q[1].name, ".bin"));
+    g_lb_quar = false;
+
+    /* anything not locked never got through the check */
+    snprintf(part, sizeof(part), "%s/half.bin.quarantine", box);
+    dt3_put_text(part, "half");
+    memset(&q[0], 0, sizeof(q[0]));
+    snprintf(q[0].path, sizeof(q[0].path), "%s", part);
+    snprintf(q[0].name, sizeof(q[0].name), "half.bin");
+    rc = dt3_release(&cfg, &q[0], got);
+    ST("an unlocked file in the inbox is neither listed nor released",
+       dt3_inbox_scan(&cfg, q, 4) == 2 && rc != MPCP_OK && dt3_has_text(part, "half"));
+    return fails;
+}
+
 static int run_selftest(void)
 {
     printf("\nDelta-T link self-test (loopback)\n");
@@ -6617,6 +6696,7 @@ static int run_selftest(void)
         }
     }
     fails += st_overwrite(dir);
+    fails += st_verified(dir);
     dt3_test_home(NULL);
     dt3_rm_rf(dir);
     printf("  Selftest %s\n\n", fails ? "FAILED" : "PASSED");
@@ -7716,6 +7796,18 @@ static void ut_paths(void)
 #ifndef _WIN32
     g_dt3_no_renameat2 = false;
 #endif
+    char lng[256], nm[300];
+    for (int i = 0; i < 125; i++) memcpy(lng + 2 * i, "\xC3\xA9", 2); /* 250 bytes, then an extension */
+    memcpy(lng + 250, ".tar", 5);
+    bool fit = true;
+    for (int k = 1; k <= DT3_NAME_TRIES; k += 499) {
+        size_t cut = 0;
+        fit = fit && dt3_name_try(lng, ".quarantine", k, nm, sizeof(nm)) && strlen(nm) <= 255 &&
+              strcmp(nm + strlen(nm) - 15, ".tar.quarantine") == 0;
+        while (nm[cut] && nm[cut] != ' ' && nm[cut] != '.') cut++;
+        fit = fit && cut % 2 == 0;
+    }
+    UT("name: too long for its suffixes: shortened between characters, extension kept", fit);
     dt3_rm_rf(dir);
 }
 
@@ -9349,6 +9441,18 @@ static int dt3_server_loop(void *arg, bool *flag)
 /* ---------------------------------------------------------------------
  * Inbox: list, release or delete quarantined files; view / verify the log
  * --------------------------------------------------------------------- */
+/* Whole and verified: an item is locked (mode 000; read-only on Windows)
+ * only once its hash matched, and gets its ".quarantine" name after that. */
+static bool dt3_q_verified(const char *path, struct stat *st)
+{
+    if (lstat(path, st) != 0 || !S_ISREG(st->st_mode) || dt3_is_reparse(path)) return false;
+#ifdef _WIN32
+    return !(st->st_mode & 0200);
+#else
+    return (st->st_mode & 0777) == 0;
+#endif
+}
+
 static int dt3_inbox_scan(const mpcp_config_t *cfg, dt3_qitem_t *items, int cap)
 {
     char root[700];
@@ -9369,10 +9473,8 @@ static int dt3_inbox_scan(const mpcp_config_t *cfg, dt3_qitem_t *items, int cap)
             if (l <= 11 || strcmp(fe->d_name + l - 11, ".quarantine") != 0) continue;
             dt3_qitem_t *q = &items[n];
             if ((size_t)snprintf(q->path, sizeof(q->path), "%s/%s", sub, fe->d_name) >= sizeof(q->path)) continue;
-            char marker[1300];
-            snprintf(marker, sizeof(marker), "%s.dtpart", q->path);
             struct stat st;
-            if (access(marker, F_OK) == 0 || lstat(q->path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (!dt3_q_verified(q->path, &st)) continue;
             snprintf(q->alias, sizeof(q->alias), "%.63s", de->d_name);
             snprintf(q->name, sizeof(q->name), "%.*s", (int)(l - 11), fe->d_name);
             q->size = (uint64_t)st.st_size;
@@ -9403,6 +9505,11 @@ static void dt3_inbox_print(const dt3_qitem_t *q, int n)
 
 static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const char *dest_dir)
 {
+    struct stat vst;
+    if (!dt3_q_verified(q->path, &vst)) {
+        fprintf(stderr, "  error: %s is not a complete, verified item - not released\n", q->name);
+        return MPCP_ERR_PARAM;
+    }
     (void)mkdir_p(dest_dir);
     size_t l = strlen(q->name);
     bool tar = l > 4 && !strcmp(q->name + l - 4, ".tar");

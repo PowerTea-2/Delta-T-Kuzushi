@@ -45,7 +45,7 @@ It comes as a **desktop app** for Linux and Windows and as a **terminal program*
   - selective-repeat ARQ with SACK;
   - BBR-style congestion control, so it is fast on a LAN and holds up on lossy, high-latency links.
 - **Integrity and resume:**
-  - End-to-end BLAKE2b-256 hash of every file.
+  - End-to-end BLAKE2b-256 hash of every file. A file whose hash does not match is deleted.
   - An interrupted transfer resumes from where it stopped: run the same transfer again.
   - Until it is complete, a file is called `<name>.<random>.dtpart`. What can be resumed is recorded in
     `~/.config/mpcp/resume/` (private), never beside the file, so nothing a peer sends can pose as a partial download.
@@ -270,6 +270,8 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
   - mode 000: not readable, not executable;
   - folders stay packed;
   - it is never opened or unpacked automatically.
+  - it gets that name and lock only after its hash matched. Until then it is `<name>.<random>.dtpart`, mode 0600, and
+    the inbox neither lists nor releases it. The inbox lists only locked (mode 000) items.
 - **Releasing a file.** Use *Inbox & log* or `./delta-t inbox --release N`:
   - files are moved to `~/Delta-T/released/<alias>/` with mode 0600, never executable;
   - folders are unpacked there with the same safe extraction.
