@@ -2155,6 +2155,8 @@ static void pair_open(GtkButton *b, gpointer d)
     gtk_entry_set_placeholder_text(GTK_ENTRY(pr.code_entry), "Pairing code");
     pr.join_addr = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(pr.join_addr), "Other device's address, e.g. 192.168.1.20");
+    g_signal_connect(pr.code_entry, "activate", G_CALLBACK(pair_join_start), NULL); /* Enter = Connect */
+    g_signal_connect(pr.join_addr, "activate", G_CALLBACK(pair_join_start), NULL);
     gtk_box_pack_start(GTK_BOX(p), pr.code_entry, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(p), pr.join_addr, FALSE, FALSE, 0);
     row = hbox(8);
