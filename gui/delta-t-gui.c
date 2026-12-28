@@ -3786,6 +3786,9 @@ static void on_open(GApplication *app, GFile **files, gint n, const gchar *hint,
 int main(int argc, char **argv)
 {
     if (dt3_process_init() != 0) return 1;
+#ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--worker")) return dt3_worker_main(); /* a session: no window */
+#endif
     g_noninteractive = true; /* the engine never reads the terminal */
     g_dt3_gui = true;
     g_dt3_progress_hook = progress_hook;

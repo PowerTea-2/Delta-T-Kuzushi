@@ -329,7 +329,7 @@ Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
 | key | meaning |
 |-----|---------|
 | `profile` | `default`, `fast`, `stealth` or `lan` |
-| `download_dir` | where received files go (default `~/Downloads`, else `~`) |
+| `download_dir` | where received files go (default `~/Downloads`; without that folder, `~/Delta-T/received`) |
 | `file_picker` | `window` (file chooser window on a desktop, default) or `terminal` |
 | `port_base` | local UDP port (default 10000) |
 | `upnp_permanent` | accept a router forward that never expires if the router offers no other (default off) |
@@ -369,7 +369,14 @@ Other files:
   - a file that would leave less than 5 % of the disk (at most 1 GiB) free is refused before it starts;
   - folders unpack with no links, no `..`, no absolute paths and no executable bits;
   - in server mode everything stays locked (mode 000) until you release it.
-- **Confinement (Linux 5.19 and later, Landlock).** A session can change only the receive folder (or the server folder) and Delta-T's own folder; it can read only those, what it sends, and the system's libraries and settings; it can start no program. In the terminal each session runs in its own confined process; the desktop app confines the thread doing the work. If the kernel lacks Landlock, transfers still work without it. It does not stop talking to other programs over local sockets.
+- **Confinement (Linux 5.19 and later, Landlock).** In the terminal each session runs in a process of its own (`delta-t --worker`), confined before it reads anything from the network.
+  - It can change only the receive folder (or the server's inbox and outbox) and the notes on interrupted transfers in `~/.config/mpcp/resume`. It can read only those and what it sends. It cannot open the identity key, the contacts, the settings or the log, and it can start no program.
+  - The main program keeps the log, the contacts, name lookups, the firewall rule and the router forward. It checks everything the session process reports, and undoes the rule and the forward even if that process is killed.
+  - Without Landlock (an older kernel, or Windows) transfers work the same, and each session says that it is not sandboxed. If Landlock is there but a step of it fails, the session does not start.
+  - A receive folder that contains Delta-T's own files, such as your whole home folder, puts them within the session's reach. Delta-T warns about it.
+  - The session process holds the keys of its own session in memory; a server's holds this device's identity key and the pair secrets of the contacts it serves. Whoever takes it over can use those, but cannot read any other secret.
+  - It does not stop talking to other programs over local sockets.
+  - The desktop app confines only the thread doing the work, and not while it has a firewall rule open.
 - **Helpers run as root.** Opening the firewall uses `sudo` or `pkexec` with tools from the system folders only (`/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), never from `PATH`.
 - **Windows.** DLLs are never loaded from the current folder; heap corruption ends the program; received files are marked as coming from another computer.
 - **The log chain.** It shows that a line was changed, removed or inserted, unless whoever edited it recomputed every chain value after it. Lines cut from the end are not detected. Anyone with full access to your account could rewrite it consistently, so keep a copy elsewhere if it must serve as evidence.

@@ -258,6 +258,7 @@ typedef enum {
     MPCP_ERR_NAT = -10,
     MPCP_ERR_ABORTED = -11,
     MPCP_ERR_NOSPACE = -12,
+    MPCP_ERR_CONFINE = -13, /* the lowest */
 } mpcp_err_t;
 
 extern const char *mpcp_strerror(mpcp_err_t err);
@@ -517,6 +518,7 @@ const char *mpcp_strerror(mpcp_err_t err)
     case MPCP_ERR_NAT: return "NAT traversal failed";
     case MPCP_ERR_ABORTED: return "the other side stopped the transfer";
     case MPCP_ERR_NOSPACE: return "not enough free disk space on the receiving side";
+    case MPCP_ERR_CONFINE: return "the session could not be sandboxed";
     default: return "unknown error";
     }
 }
@@ -613,7 +615,7 @@ void mpcp_config_defaults(mpcp_config_t *cfg)
     struct stat st;
     snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s/Downloads", home);
     if (stat(cfg->download_dir, &st) != 0 || !S_ISDIR(st.st_mode))
-        snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s", home);
+        snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s/Delta-T/received", home); /* never all of home */
     snprintf(cfg->profile, sizeof(cfg->profile), "default");
     cfg->gui_picker = true;
 }
@@ -1649,23 +1651,20 @@ static void fw_cleanup(void)
  * Confinement (Linux Landlock).  A session parses what someone on the
  * network sends.  Should that code ever have a bug an attacker can use,
  * the code running the session still reaches only what the session needs:
- *   change: the receive (or server) folder and Delta-T's own folder;
- *   read:   those, the file or folder being sent, and the system's own
- *           libraries and settings - not the rest of home;
+ *   change: the receive folder (or the server's inbox and outbox) and the
+ *           notes on interrupted transfers;
+ *   read:   those, and the file or folder being sent - not Delta-T's keys,
+ *           contacts, settings or log, nor the rest of home;
  *   run:    nothing.
- * The command line and menu run each session in a confined child process
- * (the parent keeps the firewall and router rules to undo); the desktop
- * app confines the worker thread of the job.
+ * In the terminal each session runs in a process of its own (see "The
+ * session process"); the desktop app confines the worker thread of the job.
  * --------------------------------------------------------------------- */
 typedef struct {
     const char *rw[4]; /* folders it may change (NULL = unused) */
     const char *ro[2]; /* files or folders it may read          */
 } dt3_reach_t;
 
-typedef int (*dt3_confined_fn)(void *arg, bool *flag);
 typedef struct dt3_side_s dt3_side_t;
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, const dt3_side_t *side, dt3_confined_fn fn,
-                        void *arg, bool *flag);
 
 #ifdef __linux__
 #ifndef __NR_landlock_create_ruleset
@@ -1725,13 +1724,14 @@ static int dt3_ll_allow(int rs, const char *path, uint64_t rights, uint64_t hand
     return r == 0 ? 0 : -1;
 }
 
-/* A ruleset for R plus Delta-T's own folders, or -1 if Landlock cannot
- * enforce it here.  whole_process: also no TCP and no reaching outside
- * through abstract sockets or signals (the parent does UPnP itself). */
-static int dt3_ll_ruleset(const mpcp_config_t *cfg, const dt3_reach_t *R, bool whole_process)
+/* A ruleset for R; -1 if a step fails, which one goes to why.  app: for a
+ * thread of the desktop app, which also writes the log and reads settings;
+ * NULL: a whole process, with no TCP and no reaching outside through
+ * abstract sockets or signals either. */
+static int dt3_ll_ruleset(const dt3_reach_t *R, const mpcp_config_t *app, char *why, size_t cap)
 {
+    const bool whole_process = !app;
     int abi = dt3_ll_abi();
-    if (abi < 2) return -1; /* before 5.19 a rename between folders cannot be allowed */
     struct dt3_ll_ruleset attr = { 0, 0, 0 };
     attr.fs = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR | LL_FS_REMOVE_DIR |
               LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SOCK |
@@ -1746,18 +1746,24 @@ static int dt3_ll_ruleset(const mpcp_config_t *cfg, const dt3_reach_t *R, bool w
         size = sizeof(attr);
     }
     int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, size, 0);
-    if (rs < 0) return -1;
+    if (rs < 0) {
+        snprintf(why, cap, "new ruleset: %s", strerror(errno));
+        return -1;
+    }
     const uint64_t rd = LL_FS_READ_FILE | LL_FS_READ_DIR;
     const uint64_t rw = rd | LL_FS_WRITE_FILE | LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_DIR |
                         LL_FS_MAKE_REG | LL_FS_REFER | LL_FS_TRUNCATE;
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(R->rw) / sizeof(R->rw[0]); i++)
-        if (R->rw[i] && R->rw[i][0]) ok = ok && dt3_ll_allow(rs, R->rw[i], rw, attr.fs) == 0;
-    for (size_t i = 0; i < sizeof(R->ro) / sizeof(R->ro[0]); i++)
-        if (R->ro[i] && R->ro[i][0]) ok = ok && dt3_ll_allow(rs, R->ro[i], rd, attr.fs) == 0;
+    for (size_t i = 0; i < 6; i++) {
+        const char *p = i < 4 ? R->rw[i] : R->ro[i - 4];
+        if (!p || !p[0] || dt3_ll_allow(rs, p, i < 4 ? rw : rd, attr.fs) == 0) continue;
+        snprintf(why, cap, "%s: %s", p, strerror(errno));
+        close(rs);
+        return -1;
+    }
+    if (!app) return rs;
     /* Delta-T's own folder: contacts, log, tripwire log */
     char own[3][600];
-    const char *src[3] = { cfg->log_file, cfg->canary_log, NULL };
+    const char *src[3] = { app->log_file, app->canary_log, NULL };
     char cp[600];
     contacts_path(cp, sizeof(cp));
     src[2] = cp;
@@ -1767,17 +1773,13 @@ static int dt3_ll_ruleset(const mpcp_config_t *cfg, const dt3_reach_t *R, bool w
         if (!sl || sl == own[i]) continue;
         *sl = '\0';
         (void)mkdir_p(own[i]);
-        ok = ok && dt3_ll_allow(rs, own[i], rw, attr.fs) == 0;
+        (void)dt3_ll_allow(rs, own[i], rw, attr.fs);
     }
     /* the system's libraries, name service and locale files; terminals */
     static const char *const sys[] = { "/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin",
                                        "/opt", "/run", "/nix/store", "/gnu/store" };
     for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++) (void)dt3_ll_allow(rs, sys[i], rd, attr.fs);
     (void)dt3_ll_allow(rs, "/dev", LL_FS_READ_FILE | LL_FS_WRITE_FILE | LL_FS_TRUNCATE, attr.fs);
-    if (!ok) {
-        close(rs);
-        return -1;
-    }
     return rs;
 }
 
@@ -1786,6 +1788,24 @@ static int dt3_ll_enter(int rs)
 {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     return syscall(__NR_landlock_restrict_self, rs, 0) == 0 ? 0 : -1;
+}
+
+/* Confine this process to R.  1 = done.  0 = this kernel cannot.  -1 = it
+ * can, but refused.  why: the reason for either. */
+static int dt3_confine(const dt3_reach_t *R, bool no_landlock, bool refuse, char *why, size_t cap)
+{
+    int abi = no_landlock ? 0 : dt3_ll_abi();
+    if (abi < 2) { /* before 5.19 a rename between folders cannot be allowed */
+        snprintf(why, cap, "%s", abi ? "this kernel's Landlock is too old (Linux 5.19 and later will do)"
+                                     : "this kernel has no Landlock, or it is switched off");
+        return 0;
+    }
+    int rs = dt3_ll_ruleset(R, NULL, why, cap);
+    if (rs < 0) return -1;
+    int rc = dt3_ll_enter(refuse ? -1 : rs);
+    if (rc != 0) snprintf(why, cap, "entering the sandbox: %s", strerror(errno));
+    close(rs);
+    return rc == 0 ? 1 : -1;
 }
 #endif
 
@@ -2506,8 +2526,51 @@ static void dt3_kdf(uint8_t out[32], const uint8_t key[32], const char *label,
     crypto_generichash_final(&st, out, 32);
 }
 
+/* ---------------------------------------------------------------------
+ * A session runs in a process of its own (the worker, further down), which
+ * may not touch the log or the terminal.  What it has to report goes to the
+ * program that started it, in messages of one fixed size.
+ * --------------------------------------------------------------------- */
+typedef enum {
+    DT3_M_READY = 1, /* confined, or why not; sent before any network data */
+    DT3_M_PROGRESS,
+    DT3_M_LOG,
+    DT3_M_CANARY,
+    DT3_M_SEEN, /* a newer HELLO time under one of the session's keys */
+    DT3_M_DONE
+} dt3_mtype_t;
+
+typedef struct {
+    uint8_t type, flag, mark, has_id; /* mark: progress: 1 = first, 2 = last */
+    int32_t rc;
+    uint64_t a, b;
+    dt3_addr_t addr; /* family 0 = none */
+    uint8_t id[32], secret[32], hash[32];
+    uint16_t port;
+    char what[16], name[256], text[256], path[1024];
+} dt3_msg_t;
+
+static int g_dt3_ctl = -1; /* in the worker: its socket to the program */
+
+static void dt3_report(const dt3_msg_t *m, bool wait)
+{
+#ifdef __linux__
+    fflush(stdout); /* what was printed before it comes first */
+    while (send(g_dt3_ctl, m, sizeof(*m), MSG_NOSIGNAL | (wait ? 0 : MSG_DONTWAIT)) < 0 && errno == EINTR) {}
+#else
+    (void)m;
+    (void)wait;
+#endif
+}
+
 static void dt3_canary(const mpcp_config_t *cfg, const char *what)
 {
+    if (g_dt3_ctl >= 0) {
+        dt3_msg_t m = { .type = DT3_M_CANARY };
+        snprintf(m.text, sizeof(m.text), "%s", what);
+        dt3_report(&m, true);
+        return;
+    }
     if (!cfg->canary_log[0]) return;
     int fd = open(cfg->canary_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
@@ -2682,9 +2745,16 @@ static int dt3_link_open(dt3_link_t *L, const mpcp_config_t *cfg,
     return rc;
 }
 
+static const uint8_t *g_dt3_own_sk; /* a server's worker is handed the key: it cannot read the file */
+
 /* This install's Ed25519 identity; created on first use. */
 static int dt3_identity(const mpcp_config_t *cfg, uint8_t sk[64], uint8_t pk[32])
 {
+    if (g_dt3_own_sk) {
+        memcpy(sk, g_dt3_own_sk, 64);
+        crypto_sign_ed25519_sk_to_pk(pk, sk);
+        return MPCP_OK;
+    }
     char path[600];
     snprintf(path, sizeof(path), "%s/mpcp_ed25519.sk", cfg->auth_keydir);
     if (access(path, F_OK) != 0 && mpcp_ed25519_keygen(cfg->auth_keydir) != MPCP_OK)
@@ -2808,22 +2878,24 @@ static void *dt3_names_thread(void *arg)
     return NULL;
 }
 
-/* The thread is never waited for: a lookup under way may take long. */
-static dt3_names_t *dt3_names_new(mpcp_contact_t *const *list, int n)
+/* The thread is never waited for: a lookup under way may take long.
+ * lookup: false in a worker, which is told the addresses. */
+static dt3_names_t *dt3_names_new(mpcp_contact_t *const *list, int n, bool lookup)
 {
     dt3_names_t *N = calloc(1, sizeof(*N));
     if (!N) return NULL;
     pthread_mutex_init(&N->mu, NULL);
-    N->refs = 2;
+    N->refs = lookup ? 2 : 1;
     N->n = n;
     N->gen = 1;
     for (int i = 0; i < n; i++) {
         snprintf(N->e[i].alias, sizeof(N->e[i].alias), "%s", list[i]->alias);
         snprintf(N->e[i].host, sizeof(N->e[i].host), "%s", list[i]->host);
         N->e[i].port = list[i]->port;
-        if (dt3_is_ip(list[i]->host)) N->e[i].nip = dt3_resolve(list[i]->host, list[i]->port, N->e[i].ip, DT3_MAX_ADDR);
+        if (lookup && dt3_is_ip(list[i]->host)) N->e[i].nip = dt3_resolve(list[i]->host, list[i]->port, N->e[i].ip, DT3_MAX_ADDR);
     }
     pthread_t th;
+    if (!lookup) return N;
     if (pthread_create(&th, NULL, dt3_names_thread, N) != 0) {
         pthread_mutex_destroy(&N->mu);
         free(N);
@@ -2985,10 +3057,11 @@ static uint64_t dt3_hello_time(void)
  * session must be newer: a recorded one, replayed, is refused instead of
  * tearing down a handshake in progress or holding a server busy. */
 #define DT3_SEEN_MAX 256
-static struct {
+typedef struct {
     uint8_t id[16];
     uint64_t ts;
-} g_dt3_seen[DT3_SEEN_MAX];
+} dt3_seen_t;
+static dt3_seen_t g_dt3_seen[DT3_SEEN_MAX];
 static int g_dt3_nseen;
 static pthread_mutex_t g_dt3_seen_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -3013,6 +3086,11 @@ static bool dt3_seen_newer(const uint8_t id[16], uint64_t ts, bool commit)
         g_dt3_seen[at].ts = ts;
     }
     pthread_mutex_unlock(&g_dt3_seen_mu);
+    if (commit && newer && g_dt3_ctl >= 0) { /* for the sessions after this one */
+        dt3_msg_t m = { .type = DT3_M_SEEN, .a = ts };
+        memcpy(m.id, id, 16);
+        dt3_report(&m, true);
+    }
     return newer;
 }
 
@@ -4019,6 +4097,15 @@ static void dt3_progress(dt3_progress_t *p, const char *verb, uint64_t done,
                          uint64_t total, bool final)
 {
     uint64_t now = mpcp_now_ns();
+    if (g_dt3_ctl >= 0) { /* the program shows it; ten times a second will do */
+        if (p->based && !final && now - p->last_ns < 100000000ULL) return;
+        dt3_msg_t m = { .type = DT3_M_PROGRESS, .flag = verb[0] == 'S', .a = done, .b = total };
+        m.mark = (uint8_t)((p->based ? 0u : 1u) | (final ? 2u : 0u));
+        p->based = true;
+        p->last_ns = now;
+        dt3_report(&m, m.mark != 0);
+        return;
+    }
     if (!p->based) {
         p->based = true;
         p->base = done;
@@ -6625,6 +6712,20 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
                     const dt3_addr_t *addr, const uint8_t *peer_pk,
                     const dt3_xfer_t *x, int rc, const char *note)
 {
+    if (g_dt3_ctl >= 0) { /* the program knows peer by its key */
+        dt3_msg_t m = { .type = DT3_M_LOG, .has_id = peer_pk != NULL, .rc = rc };
+        snprintf(m.what, sizeof(m.what), "%s", what);
+        if (peer_pk) memcpy(m.id, peer_pk, 32);
+        if (addr) m.addr = *addr;
+        if (x) {
+            snprintf(m.name, sizeof(m.name), "%s", x->name);
+            m.a = x->size;
+            memcpy(m.hash, x->hash, 32);
+        }
+        if (note) snprintf(m.text, sizeof(m.text), "%s", note);
+        dt3_report(&m, true);
+        return;
+    }
     if (!cfg->log_file[0]) return;
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", cfg->log_file);
@@ -8396,20 +8497,6 @@ static void ut_contacts(void)
     dt3_rm_rf(dir);
 }
 
-#ifdef __linux__
-static int ut_sb_fn(void *arg, bool *flag)
-{
-    const char *const *p = arg; /* inside, outside */
-    int a = open(p[0], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    int b = open(p[1], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    bool ok = a >= 0 && b < 0 && errno == EACCES;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    *flag = true;
-    return ok ? MPCP_ERR_NOSPACE : MPCP_ERR_IO;
-}
-#endif
-
 /* The confinement does what it claims, checked against the kernel. */
 static void ut_sandbox(void)
 {
@@ -8419,7 +8506,7 @@ static void ut_sandbox(void)
         printf("  [SKIP] sandbox (this kernel has no Landlock, or it is switched off)\n");
         return;
     }
-    char dir[512], in[700], src[700], oth[700], own[700];
+    char dir[512], in[700], src[700], oth[700];
     if (dt3_tmpdir(dir, sizeof(dir), "utsb") != 0) {
         UT("sandbox: temp dir", false);
         return;
@@ -8427,11 +8514,9 @@ static void ut_sandbox(void)
     snprintf(in, sizeof(in), "%s/in", dir);
     snprintf(src, sizeof(src), "%s/src", dir);
     snprintf(oth, sizeof(oth), "%s/other", dir);
-    snprintf(own, sizeof(own), "%s/own", dir);
     mkdir(in, 0700);
     mkdir(src, 0700);
     mkdir(oth, 0700);
-    mkdir(own, 0700);
     char in_new[800], src_f[800], src_new[800], oth_f[800], oth_new[800], moved[800];
     snprintf(in_new, sizeof(in_new), "%s/new.bin", in);
     snprintf(src_f, sizeof(src_f), "%s/f.txt", src);
@@ -8443,15 +8528,12 @@ static void ut_sandbox(void)
         int fd = open(i ? oth_f : src_f, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) (void)!write(fd, "x", 1), close(fd);
     }
-    mpcp_config_t c;
-    ut_cfg(&c, "x");
-    snprintf(c.log_file, sizeof(c.log_file), "%.490s/log", own);
-    snprintf(c.canary_log, sizeof(c.canary_log), "%.490s/canary", own);
     dt3_reach_t R;
     memset(&R, 0, sizeof(R));
     R.rw[0] = in;
     R.ro[0] = src;
-    int rs = dt3_ll_ruleset(&c, &R, true), pfd[2] = { -1, -1 };
+    char why[256];
+    int rs = dt3_ll_ruleset(&R, NULL, why, sizeof(why)), pfd[2] = { -1, -1 };
     if (rs < 0 || pipe(pfd) != 0) {
         UT("sandbox: ruleset", false);
         if (rs >= 0) close(rs);
@@ -8470,7 +8552,7 @@ static void ut_sandbox(void)
             if ((fd = open(oth_new, O_WRONLY | O_CREAT, 0600)) < 0 && errno == EACCES) bits |= 16;
             char *const av[] = { (char *)"/bin/true", NULL };
             if (execv(av[0], av) != 0 && errno == EACCES) bits |= 32;
-            if ((fd = open("/etc/passwd", O_RDONLY)) >= 0) bits |= 64, close(fd);
+            if ((fd = open("/etc/passwd", O_RDONLY)) < 0 && errno == EACCES) bits |= 64;
             int t = socket(AF_INET, SOCK_STREAM, 0);
             struct sockaddr_in a;
             memset(&a, 0, sizeof(a));
@@ -8492,21 +8574,12 @@ static void ut_sandbox(void)
     UT("sandbox: a session saves only into its folder and reads only what it sends",
        (bits & 1) && (bits & 2) && (bits & 4) && (bits & 16) && (bits & 256));
     UT("sandbox: the rest of home is unreadable", bits & 8);
-    UT("sandbox: system libraries and settings stay readable", bits & 64);
+    UT("sandbox: so are the system's files", bits & 64);
     UT("sandbox: no program can be started", bits & 32);
     UT("sandbox: no TCP (sessions are UDP)", abi < 4 || (bits & 128));
     int fd = open(oth_new, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     UT("sandbox: only the session is confined, not the program", fd >= 0);
     if (fd >= 0) close(fd);
-    if (!g_dt3_gui) { /* the desktop app would confine this very thread */
-        char in2[800], oth2[800];
-        snprintf(in2, sizeof(in2), "%s/b.bin", in);
-        snprintf(oth2, sizeof(oth2), "%s/b.bin", oth);
-        const char *p[2] = { in2, oth2 };
-        bool flag = false;
-        int rc = dt3_confined(&c, &R, NULL, ut_sb_fn, (void *)p, &flag);
-        UT("sandbox: a confined session runs in its own process and reports back", rc == MPCP_ERR_NOSPACE && flag);
-    }
     dt3_rm_rf(dir);
 #endif
 }
@@ -8619,6 +8692,17 @@ static void ut_config(void)
        !strcmp(c.profile, "stealth") && c.auth_mode == MPCP_AUTH_ED25519 && c.port_base == 12345);
     mpcp_config_defaults(&c);
     UT("config: unknown profile refused", mpcp_profile_apply(&c, "turbo") != 0 && !strcmp(c.profile, "default"));
+    const char *home = getenv("HOME");
+    char want[2][600];
+    snprintf(want[0], sizeof(want[0]), "%s/Delta-T/received", home ? home : "~");
+    snprintf(want[1], sizeof(want[1]), "%s/Downloads", home ? home : "~");
+    rmdir(want[1]);
+    mpcp_config_defaults(&c);
+    ok = !strcmp(c.download_dir, want[0]);
+    mkdir(want[1], 0700);
+    mpcp_config_defaults(&c);
+    UT("config: files go to Downloads, or a folder of their own - never all of home", ok && !strcmp(c.download_dir, want[1]));
+    rmdir(want[1]);
     dt3_rm_rf(dir);
 }
 
@@ -8968,6 +9052,9 @@ static void ut_picker(void); /* after the picker, further down */
 #ifndef _WIN32
 static void ut_server(void); /* after the server loop */
 #endif
+#ifdef __linux__
+static void ut_worker(void); /* after the session process */
+#endif
 
 static int main_test(void)
 {
@@ -8994,6 +9081,9 @@ static int main_test(void)
     ut_upnp();
     ut_server();
 #endif
+#ifdef __linux__
+    ut_worker();
+#endif
     dt3_test_home(NULL);
     dt3_rm_rf(home);
     printf("\nResults: %d/%d passed%s\n", ut_run - ut_fail, ut_run, ut_fail ? "  <-- FAILURES" : "");
@@ -9013,6 +9103,8 @@ typedef struct {
     dt3_peer_t peer;         /* n = 0: wait for the peer           */
     uint32_t timeout_s;      /* handshake, 0 = wait until Ctrl-C    */
     bool nothing;            /* out: a server had nothing queued    */
+    char saved[1024];        /* out: received and verified; or ""   */
+    int ncands;
     mpcp_contact_t *cands[MAX_CONTACTS];
 } dt3_sess_t;
 
@@ -9031,9 +9123,10 @@ static int dt3_sess_link(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t *L)
     if (rc != MPCP_OK) return rc;
     if (s->contact) {
         s->cands[0] = s->contact;
+        s->ncands = 1;
         rc = dt3_link_use_contacts(L, s->cands, 1, false, false);
     } else if (s->any_contact) {
-        int n = dt3_paired_list(s->cands, false);
+        int n = s->ncands = dt3_paired_list(s->cands, false);
         rc = n ? dt3_link_use_contacts(L, s->cands, n, false, false) : MPCP_ERR_PARAM;
     } else {
         rc = dt3_link_use_psk(L);
@@ -9086,6 +9179,7 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
         }
     }
     s->nothing = rc == MPCP_OK && x.nothing;
+    if (rc == MPCP_OK && !s->is_sender) snprintf(s->saved, sizeof(s->saved), "%s", x.path);
     if (rc == MPCP_OK && !x.nothing) {
         if (g_ui_colour) printf("  %s" GLYPH_OK " %s%s", C_LIME, s->is_sender ? "Transfer complete." : "Saved to: ", C_RESET);
         else printf("  %s", s->is_sender ? "Transfer complete." : "Saved to: ");
@@ -9595,12 +9689,57 @@ static int ui_code(mpcp_config_t *cfg, bool receiver)
     return 1;
 }
 
-/* Socket, addresses, firewall, transfer.  Shared by the menu and the CLI. */
-/* Run fn(arg, flag) confined to R (see above).  Where the kernel cannot
- * confine, or a firewall rule must still be removed from this thread
- * (desktop app), it runs as it is. */
+/* ---------------------------------------------------------------------
+ * Jobs for the session process (see "The session process" below).
+ * --------------------------------------------------------------------- */
+typedef enum { DT3_JOB_SESSION, DT3_JOB_PAIR, DT3_JOB_SERVER } dt3_jobkind_t;
+
+/* Tests: a kernel without Landlock, one that refuses to confine, a worker
+ * that tries forbidden files, one that ignores Ctrl-C. */
+enum { DT3_FAULT_NO_LANDLOCK = 1, DT3_FAULT_ENTER, DT3_FAULT_PROBE, DT3_FAULT_DEAF };
+static int g_dt3_fault;
+#ifdef __linux__
+static uint64_t g_dt3_probe; /* what the worker of DT3_FAULT_PROBE could do */
+#endif
+
+typedef struct { /* what pairing agrees on */
+    uint8_t pk[32];
+    uint8_t secret[32];
+    uint16_t port; /* the peer's Delta-T port */
+    char code[16];
+} dt3_pairing_t;
+
+typedef struct {
+    uint32_t size; /* of this struct: both ends are the same program */
+    dt3_jobkind_t kind;
+    int fault;
+    bool colour;
+    mpcp_config_t cfg; /* without the one-time code */
+    char rw[3][PATH_MAX], ro[PATH_MAX]; /* folders it may change, item it may read; "" = unused */
+    dt3_sess_t s; /* transfer; pairing uses only timeout_s */
+    char path[PATH_MAX], label[160];
+    dt3_link_t link; /* transfer, pairing: the socket's state ... */
+    dt3_secrets_t sec; /* ... and keys; server: only this device's identity */
+    int n;
+    mpcp_contact_t list[MAX_CONTACTS]; /* who may connect; secrets only for a server */
+    uint8_t my_pk[32];
+    dt3_seen_t seen[DT3_SEEN_MAX];
+    int nseen;
+} dt3_job_t;
+
+typedef struct {
+    int rc;
+    bool nothing;
+    char saved[1024];
+    dt3_addr_t peer;
+    dt3_pairing_t pair;
+} dt3_out_t;
+
+static dt3_job_t *dt3_job_new(const mpcp_config_t *cfg, dt3_jobkind_t kind);
+static void dt3_job_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3_out_t *O);
+
 /* A contact removed or paired anew while the server runs is let go at
- * once: this side reads the contacts file, the session side sees a flag. */
+ * once: this side reads the contacts file, the session side is told. */
 typedef struct {
     mpcp_contact_t *const *list;
     int n;
@@ -9675,82 +9814,7 @@ static void dt3_side_stop(const dt3_side_t *side)
     w->running = false;
 }
 
-static int dt3_confined(const mpcp_config_t *cfg, const dt3_reach_t *R, const dt3_side_t *side, dt3_confined_fn fn,
-                        void *arg, bool *flag)
-{
-    bool f = false;
-#ifdef __linux__
-    bool thread_mode = g_dt3_gui;
-    int rs = thread_mode && g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(cfg, R, !thread_mode);
-    if (rs >= 0 && thread_mode) {
-        dt3_side_start(side); /* its threads stay outside */
-        (void)dt3_ll_enter(rs);
-        close(rs);
-    } else if (rs >= 0) {
-        fflush(stdout);
-        fflush(stderr);
-        pid_t pid = fork();
-        if (pid == 0) {
-            (void)dt3_ll_enter(rs);
-            close(rs);
-            int rc = fn(arg, &f);
-            fflush(stdout);
-            fflush(stderr);
-            _exit((rc <= 0 && rc > -63 ? -rc : 63) | (f ? 64 : 0));
-        }
-        close(rs);
-        if (pid > 0) {
-            dt3_side_start(side);
-            int st = 0;
-            bool passed_on = false;
-            while (waitpid(pid, &st, 0) < 0) {
-                if (errno != EINTR) {
-                    st = -1;
-                    break;
-                }
-                if (g_dt3_interrupted && !passed_on) { /* a SIGTERM only this process got */
-                    kill(pid, SIGINT);
-                    passed_on = true;
-                }
-            }
-            dt3_side_stop(side);
-            if (st != -1 && WIFEXITED(st)) {
-                if (flag) *flag = (WEXITSTATUS(st) & 64) != 0;
-                int c = WEXITSTATUS(st) & 63;
-                return c == 63 ? MPCP_ERR_IO : -c;
-            }
-            fprintf(stderr, "  error: the session process stopped unexpectedly%s - nothing it received was kept open\n",
-                    st != -1 && WIFSIGNALED(st) ? " (killed by a signal)" : "");
-            if (flag) *flag = false;
-            return MPCP_ERR_IO;
-        }
-        /* no fork: run unconfined below */
-    }
-#else
-    (void)cfg;
-    (void)R;
-#endif
-    dt3_side_start(side);
-    int rc = fn(arg, &f);
-    dt3_side_stop(side);
-    if (flag) *flag = f;
-    return rc;
-}
-
-typedef struct {
-    const mpcp_config_t *cfg;
-    dt3_sess_t *s;
-    dt3_link_t *L;
-} dt3_sess_call_t;
-
-static int dt3_sess_call(void *arg, bool *nothing)
-{
-    dt3_sess_call_t *c = arg;
-    int rc = dt3_sess_transfer(c->cfg, c->s, c->L);
-    *nothing = c->s->nothing;
-    return rc;
-}
-
+/* Socket, addresses, firewall, transfer.  Shared by the menu and the CLI. */
 static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
 {
     dt3_sigsave_t old_sa;
@@ -9763,23 +9827,37 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
         printf("  Local UDP port: %u\n", L.local_port);
         dt3_print_addresses(&L, &upnp);
         fw_maybe_open(L.local_port);
-        /* what the session may reach: what it sends, or where it saves */
-        dt3_reach_t R;
-        memset(&R, 0, sizeof(R));
-        char dir[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s", s->path ? s->path : ".");
-        if (s->is_sender) {
-            R.ro[0] = dir;
-        } else {
-            char *sl = strrchr(dir, '/');
-            if (s->path_is_dir) (void)mkdir_p(dir);
-            else if (sl && sl > dir) *sl = '\0';
-            else snprintf(dir, sizeof(dir), ".");
-            R.rw[0] = dir;
-        }
-        dt3_sess_call_t call = { cfg, s, &L };
-        dt3_side_t side = { &upnp, NULL };
-        rc = dt3_confined(cfg, &R, &side, dt3_sess_call, &call, &s->nothing);
+        dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_SESSION);
+        rc = J ? MPCP_OK : MPCP_ERR_ALLOC;
+        if (J) {
+            J->s = *s;
+            J->n = s->ncands;
+            for (int i = 0; i < J->n; i++) {
+                J->list[i] = *s->cands[i];
+                sodium_memzero(J->list[i].secret, 32); /* the link has the key */
+            }
+            snprintf(J->path, sizeof(J->path), "%s", s->path);
+            if (s->peer_label) snprintf(J->label, sizeof(J->label), "%s", s->peer_label);
+            /* what the session may reach: what it sends, or where it saves */
+            char *dir = J->rw[0], *sl;
+            if (s->is_sender) {
+                snprintf(J->ro, sizeof(J->ro), "%s", s->path);
+            } else {
+                snprintf(dir, sizeof(J->rw[0]), "%s", s->path);
+                sl = strrchr(dir, '/');
+                if (s->path_is_dir) (void)mkdir_p(dir);
+                else if (sl && sl > dir) *sl = '\0';
+                else snprintf(dir, sizeof(J->rw[0]), "%s", sl ? "/" : ".");
+                if (!dt3_resume_dir(J->rw[1], sizeof(J->rw[1]))) J->rw[1][0] = '\0';
+            }
+            dt3_side_t side = { &upnp, NULL };
+            dt3_out_t O;
+            dt3_job_run(J, &L, &side, &O);
+            rc = O.rc;
+            s->nothing = O.nothing;
+            snprintf(s->saved, sizeof(s->saved), "%s", O.saved);
+            sodium_free(J);
+        } else mpcp_perror("setup", rc);
         dt3_link_close(&L);
         dt3_upnp_unmap(&upnp);
     } else {
@@ -10179,13 +10257,6 @@ static void ut_picker(void)
  * identity keys and agree a 256-bit pair secret.  A 12-digit safety code
  * derived from the session lets both people confirm nobody sat between.
  * --------------------------------------------------------------------- */
-typedef struct {
-    uint8_t pk[32];
-    uint8_t secret[32];
-    uint16_t port; /* the peer's Delta-T port */
-    char code[16];
-} dt3_pairing_t;
-
 static int dt3_pair_exchange(dt3_link_t *L, const uint8_t my_pk[32], uint16_t my_port,
                              dt3_pairing_t *out)
 {
@@ -10285,18 +10356,28 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     printf(L.peer_known ? "  Connecting (HELLO every 200 ms) - Ctrl-C to stop...\n"
                         : "  Waiting for the other device - Ctrl-C to stop...\n");
     fflush(stdout);
-    dt3_upnp_keep_start(&upnp);
-    rc = dt3_handshake(&L, inviter ? 0u : 180u);
-    if (rc == MPCP_OK) rc = dt3_pair_exchange(&L, my_pk, cfg->port_base, P);
-    dt3_upnp_keep_stop();
     *seen = L.peer;
+    dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_PAIR);
+    rc = J ? MPCP_OK : MPCP_ERR_ALLOC;
+    if (J) {
+        J->s.timeout_s = inviter ? 0u : 180u;
+        memcpy(J->my_pk, my_pk, 32);
+        dt3_side_t side = { &upnp, NULL };
+        dt3_out_t O;
+        dt3_job_run(J, &L, &side, &O);
+        rc = O.rc;
+        *P = O.pair;
+        if (O.peer.sin6_family) *seen = O.peer;
+        sodium_memzero(&O, sizeof(O));
+        sodium_free(J);
+    }
     dt3_link_close(&L);
     dt3_upnp_unmap(&upnp);
     fw_cleanup();
     dt3_sigint_restore(&old_sa);
     if (rc != MPCP_OK) {
         if (g_dt3_interrupted) printf("\n  Stopped.\n");
-        else mpcp_perror("pairing", rc);
+        else if (rc != MPCP_ERR_CONFINE) mpcp_perror("pairing", rc); /* that one was explained */
         dt3_log(cfg, "PAIR", "-", seen, NULL, NULL, rc, "pairing failed");
     }
     return rc;
@@ -10499,9 +10580,8 @@ typedef struct {
     mpcp_contact_t **list;
     int n;
     atomic_uchar *revoked; /* n of them */
+    dt3_names_t *names;    /* NULL: look them up here */
 } dt3_server_t;
-
-static int dt3_server_loop(void *arg, bool *flag);
 
 static int run_server(mpcp_config_t *cfg)
 {
@@ -10543,38 +10623,30 @@ static int run_server(mpcp_config_t *cfg)
     dt3_print_addresses(&L0, &upnp);
     fw_maybe_open(L0.local_port);
     dt3_link_close(&L0);
-    /* every session from here on: the server folder and nothing else */
-    (void)mkdir_p(cfg->server_dir);
-    dt3_reach_t R;
-    memset(&R, 0, sizeof(R));
-    R.rw[0] = cfg->server_dir;
-    /* a copy: the desktop app loads contacts[] again while the server runs */
-    mpcp_contact_t *own = sodium_malloc((size_t)n * sizeof(*own));
-    static atomic_uchar flags[MAX_CONTACTS];
-    atomic_uchar *revoked = flags;
-#ifdef __linux__ /* the session side may be another process */
-    revoked = mmap(NULL, sizeof(flags), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (revoked == MAP_FAILED) revoked = NULL;
-#endif
-    if (own && revoked) {
-        for (int i = 0; i < n; i++) {
-            own[i] = *list[i];
-            list[i] = &own[i];
+    /* every session from here on, in one worker: inbox and outbox, nothing else */
+    dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_SERVER);
+    dt3_out_t O = { .rc = MPCP_ERR_ALLOC };
+    uint8_t my_pk[32];
+    if (J && (O.rc = dt3_identity(cfg, J->sec.ed_sk, my_pk)) == MPCP_OK) {
+        (void)snprintf(J->rw[0], sizeof(J->rw[0]), "%s/inbox", cfg->server_dir);
+        (void)snprintf(J->rw[1], sizeof(J->rw[1]), "%s/outbox", cfg->server_dir);
+        if (!dt3_resume_dir(J->rw[2], sizeof(J->rw[2]))) J->rw[2][0] = '\0';
+        static atomic_uchar revoked[MAX_CONTACTS];
+        J->n = n;
+        for (int i = 0; i < n; i++) { /* a copy: the desktop app loads contacts[] again while the server runs */
+            J->list[i] = *list[i];
+            list[i] = &J->list[i];
             atomic_store(&revoked[i], 0);
         }
-        dt3_server_t sv = { cfg, list, n, revoked };
         dt3_watch_t watch = { .list = list, .n = n, .revoked = revoked };
         dt3_side_t side = { &upnp, &watch };
-        (void)dt3_confined(cfg, &R, &side, dt3_server_loop, &sv, NULL);
-    } else mpcp_perror("server", MPCP_ERR_ALLOC);
-    if (own) sodium_free(own);
-#ifdef __linux__
-    if (revoked) munmap(revoked, sizeof(flags));
-#endif
+        dt3_job_run(J, NULL, &side, &O);
+    } else mpcp_perror("server", O.rc);
+    if (J) sodium_free(J);
     dt3_upnp_unmap(&upnp);
     fw_cleanup();
     dt3_sigint_restore(&old_sa);
-    return 0;
+    return O.rc == MPCP_OK || g_dt3_interrupted ? 0 : 1;
 }
 
 /* Refused packets: one log line right away, then at most one in ten
@@ -10620,10 +10692,8 @@ static bool dt3_srv_tick(dt3_link_t *L)
     return false;
 }
 
-static int dt3_server_loop(void *arg, bool *flag)
+static int dt3_server_loop(const dt3_server_t *sv)
 {
-    (void)flag;
-    const dt3_server_t *sv = arg;
     const mpcp_config_t *cfg = sv->cfg;
     mpcp_contact_t *const *list = sv->list;
     int n = sv->n, sessions = 0;
@@ -10632,7 +10702,7 @@ static int dt3_server_loop(void *arg, bool *flag)
     memset(&srv, 0, sizeof(srv));
     srv.cfg = cfg;
     srv.revoked = sv->revoked;
-    srv.names = dt3_names_new(list, n);
+    srv.names = sv->names ? sv->names : dt3_names_new(list, n, true);
     if (!srv.names) {
         mpcp_perror("server", MPCP_ERR_ALLOC);
         return MPCP_ERR_ALLOC;
@@ -10714,10 +10784,691 @@ static int dt3_server_loop(void *arg, bool *flag)
         sessions++;
     }
     dt3_srv_report(&srv, true);
-    dt3_names_put(srv.names);
+    if (!sv->names) dt3_names_put(srv.names);
     printf("\n  Server stopped after %d session(s).\n", sessions);
     fflush(stdout);
     return MPCP_OK;
+}
+
+/* ---------------------------------------------------------------------
+ * The session process.
+ *
+ * What handles a peer's packets runs in a process of its own: this same
+ * program started anew ("--worker"), confined before it looks at the
+ * network.  Over a private socket pair it gets the settings, this session's
+ * socket and keys, and the contacts that may connect.  The program itself
+ * keeps what the session has no business with: the key, contact and log
+ * files, the firewall, the router, name lookups and the terminal.  Nothing
+ * the worker says is trusted: its messages are checked, its text cleaned.
+ * --------------------------------------------------------------------- */
+static dt3_job_t *dt3_job_new(const mpcp_config_t *cfg, dt3_jobkind_t kind)
+{
+    dt3_job_t *J = sodium_malloc(sizeof(*J));
+    if (!J) return NULL;
+    sodium_memzero(J, sizeof(*J));
+    J->size = sizeof(*J);
+    J->kind = kind;
+    J->fault = g_dt3_fault;
+    J->colour = g_ui_colour;
+    J->cfg = *cfg;
+    sodium_memzero(J->cfg.psk, sizeof(J->cfg.psk)); /* the session has the key made from it */
+    J->cfg.psk_len = 0;
+    pthread_mutex_lock(&g_dt3_seen_mu);
+    memcpy(J->seen, g_dt3_seen, sizeof(J->seen));
+    J->nseen = g_dt3_nseen;
+    pthread_mutex_unlock(&g_dt3_seen_mu);
+    return J;
+}
+
+/* The pointers of J, in whichever process it is. */
+static void dt3_job_fix(dt3_job_t *J)
+{
+    J->s.path = J->path;
+    J->s.peer_label = J->label[0] ? J->label : NULL;
+    J->s.contact = NULL;
+    for (int i = 0; i < MAX_CONTACTS; i++) J->s.cands[i] = i < J->n ? &J->list[i] : NULL;
+}
+
+static void dt3_job_do(dt3_job_t *J, dt3_link_t *L, const dt3_server_t *sv, dt3_out_t *O)
+{
+    switch (J->kind) {
+    case DT3_JOB_SESSION:
+        O->rc = dt3_sess_transfer(&J->cfg, &J->s, L);
+        O->nothing = J->s.nothing;
+        snprintf(O->saved, sizeof(O->saved), "%s", J->s.saved);
+        break;
+    case DT3_JOB_PAIR:
+        O->rc = dt3_handshake(L, J->s.timeout_s);
+        if (O->rc == MPCP_OK) O->rc = dt3_pair_exchange(L, J->my_pk, J->cfg.port_base, &O->pair);
+        break;
+    case DT3_JOB_SERVER: O->rc = dt3_server_loop(sv); break;
+    }
+    if (J->kind != DT3_JOB_SERVER) O->peer = L->peer;
+}
+
+/* The session can reach files of the user it should not: say so. */
+static void dt3_warn_open(const char *why)
+{
+    printf("  warning: this session is not sandboxed: %s.\n"
+           "           It works the same, but a flaw in Delta-T could reach all your files.\n", why);
+    fflush(stdout);
+}
+
+#ifdef __linux__
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#define DT3_FD_CTL 3 /* what the worker finds open besides 0, 1 and 2 */
+#define DT3_FD_NET 4
+
+typedef struct { /* to the worker of a server: news about contact i */
+    uint8_t revoked, i, nip;
+    dt3_addr_t ip[DT3_MAX_ADDR];
+} dt3_tell_t;
+
+/* --- in the program --- */
+typedef struct {
+    const dt3_job_t *J;
+    dt3_out_t *O;
+    int ctl, text;
+    dt3_progress_t bar;
+    char line[1024]; /* what it prints, a line at a time */
+    size_t len;
+    bool err; /* that line belongs on stderr */
+    dt3_bucket_t logs;
+    uint8_t ids[2 * MAX_CONTACTS][16]; /* DT3_M_SEEN may be about these */
+    int nids;
+    dt3_names_t *names;
+    uint32_t gen;
+    bool told[MAX_CONTACTS];
+    bool ready, refused, done;
+} dt3_host_t;
+
+static atomic_int g_dt3_worker_pid;                /* 0 = none */
+static uint64_t g_dt3_worker_grace = 5000000000ULL; /* to end by itself after Ctrl-C */
+
+/* Start the worker with one end of the socket pair, the UDP socket (net,
+ * or -1) and a pipe for what it prints, and no other open file.  Between
+ * fork and exec only system calls: the desktop app has other threads. */
+static pid_t dt3_worker_start(int net, int *ctl, int *text)
+{
+    int sp[2] = { -1, -1 }, pp[2] = { -1, -1 }, nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+    pid_t pid = -1, me = getpid();
+    struct rlimit rl = { 0, 0 };
+    (void)getrlimit(RLIMIT_NOFILE, &rl);
+    const int top = rl.rlim_cur < 65536 ? (int)rl.rlim_cur : 65536;
+    if (nul >= 0 && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0 && pipe2(pp, O_CLOEXEC) == 0) {
+        fflush(stdout);
+        fflush(stderr);
+        pid = fork();
+    }
+    if (pid == 0) {
+        static char *const av[] = { (char *)"delta-t", (char *)"--worker", NULL };
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_SETMASK, &all, NULL); /* until it has its handlers */
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (getppid() != me) _exit(127);
+        const int in = fcntl(nul, F_DUPFD, 16), out = fcntl(pp[1], F_DUPFD, 16), c = fcntl(sp[1], F_DUPFD, 16);
+        const int u = net >= 0 ? fcntl(net, F_DUPFD, 16) : -1;
+        if (in < 0 || out < 0 || c < 0 || (net >= 0 && u < 0)) _exit(127);
+        if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 || dup2(c, DT3_FD_CTL) < 0) _exit(127);
+        if (u >= 0 && dup2(u, DT3_FD_NET) < 0) _exit(127);
+        const int from = u >= 0 ? DT3_FD_NET + 1 : DT3_FD_NET;
+        if (syscall(__NR_close_range, from, ~0U, 0) != 0)
+            for (int fd = from; fd < top; fd++) close(fd);
+        execv("/proc/self/exe", av);
+        _exit(127);
+    }
+    if (nul >= 0) close(nul);
+    if (sp[1] >= 0) close(sp[1]);
+    if (pp[1] >= 0) close(pp[1]);
+    if (pid < 0) {
+        if (sp[0] >= 0) close(sp[0]);
+        if (pp[0] >= 0) close(pp[0]);
+        return -1;
+    }
+    (void)fcntl(pp[0], F_SETFL, O_NONBLOCK);
+    *ctl = sp[0];
+    *text = pp[0];
+    return pid;
+}
+
+#define DT3_CTL_PART 16384u /* a job is larger than one message may be */
+
+static bool dt3_job_send(int ctl, const dt3_job_t *J)
+{
+    const uint8_t *p = (const uint8_t *)J;
+    for (size_t at = 0; at < sizeof(*J);) {
+        size_t n = sizeof(*J) - at < DT3_CTL_PART ? sizeof(*J) - at : DT3_CTL_PART;
+        ssize_t r = send(ctl, p + at, n, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != (ssize_t)n) return false;
+        at += n;
+    }
+    return true;
+}
+
+/* A line of the worker's, as far as it is harmless: readable characters
+ * and Delta-T's own colours.  Errors go to stderr, as when it was one
+ * process; the lines indented under one go with it. */
+static void dt3_text_line(dt3_host_t *H, bool end)
+{
+    static const char *const colour[] = { C_PLUM, C_GRAPE, C_ORCHID, C_WHITE, C_GREY, C_LIME,
+                                          C_ROSE, C_GOLD, C_CYAN, C_RESET, C_BOLD, C_DIM };
+    static const char *const err[] = { "error", "hint:", "warning:", "[x] error", "-> hint:", "[X] hint:",
+                                       "[tripwire]", "Refused:" };
+    const char *p = H->line;
+    size_t n = H->len, in = strspn(p, " ");
+    char plain[sizeof(H->line)];
+    size_t j = 0;
+    for (size_t i = in; i < n; i++) { /* without colours, to tell what it is */
+        if (p[i] == '\033') i += strcspn(p + i, "m");
+        else plain[j++] = p[i];
+    }
+    plain[j] = '\0';
+    bool is_err = H->err && in >= 9;
+    for (size_t i = 0; i < sizeof(err) / sizeof(err[0]); i++)
+        is_err |= strncmp(plain, err[i], strlen(err[i])) == 0;
+    H->err = is_err;
+    FILE *f = is_err ? stderr : stdout;
+    if (is_err) fflush(stdout);
+    for (size_t i = 0; i < n;) {
+        size_t k = 0, l = 0;
+        const size_t nk = sizeof(colour) / sizeof(colour[0]);
+        if (p[i] == '\033') {
+            for (; k < nk; k++)
+                if ((l = strlen(colour[k])) <= n - i && memcmp(p + i, colour[k], l) == 0) break;
+            if (k < nk && g_ui_colour) fwrite(p + i, 1, l, f);
+            i += k < nk ? l : 1;
+            continue;
+        }
+        uint32_t cp = 0;
+        l = dt3_utf8_next((const uint8_t *)p + i, n - i, &cp);
+        if (l == 0 || dt3_cp_unsafe(cp)) putc('_', f);
+        else fwrite(p + i, 1, l, f);
+        i += l ? l : 1;
+    }
+    if (end) putc('\n', f);
+    fflush(f);
+    H->len = 0;
+}
+
+static void dt3_text_take(dt3_host_t *H, const char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (H->len + 1 == sizeof(H->line)) dt3_text_line(H, false);
+        if (p[i] != '\n') H->line[H->len++] = p[i] ? p[i] : ' ';
+        H->line[H->len] = '\0';
+        if (p[i] == '\n') dt3_text_line(H, true);
+    }
+}
+
+static void dt3_text_read(dt3_host_t *H)
+{
+    char b[4096];
+    for (int i = 0; i < 64 && H->text >= 0; i++) {
+        ssize_t n = read(H->text, b, sizeof(b));
+        if (n > 0) dt3_text_take(H, b, (size_t)n);
+        else if (n == 0) close(H->text), H->text = -1;
+        else if (errno != EINTR) return;
+    }
+}
+
+/* Is path something directly inside the folder the session saves into? */
+static bool dt3_saved_ok(const dt3_job_t *J, const char *path)
+{
+    const char *base = strrchr(path, '/'), *dir = J->rw[0];
+    size_t dl = strlen(dir), pl = base ? (size_t)(base - path) : 0;
+    while (dl > 0 && dir[dl - 1] == '/') dl--;
+    while (pl > 0 && path[pl - 1] == '/') pl--;
+    if (J->s.is_sender || !dir[0]) return false;
+    if (base ? pl != dl || memcmp(path, dir, dl) != 0 : strcmp(dir, ".") != 0) return false;
+    base = base ? base + 1 : path;
+    char clean[1024];
+    dt3_clean_utf8((const uint8_t *)base, strlen(base), clean, sizeof(clean));
+    return base[0] && !strcmp(clean, base) && strcmp(base, ".") != 0 && strcmp(base, "..") != 0;
+}
+
+static bool dt3_pair_ok(const dt3_job_t *J, const dt3_msg_t *m)
+{
+    for (int i = 0; i < 15; i++)
+        if (i == 4 || i == 9 ? m->what[i] != ' ' : i == 14 ? m->what[i] != '\0' : !isdigit((unsigned char)m->what[i]))
+            return false;
+    return m->port != 0 && !sodium_is_zero(m->id, 32) && !sodium_is_zero(m->secret, 32) &&
+           memcmp(m->id, J->my_pk, 32) != 0;
+}
+
+/* One message from the worker.  false: not one a worker sends, so it is no
+ * longer Delta-T that is talking. */
+static bool dt3_host_msg(dt3_host_t *H, const dt3_msg_t *msg, size_t size)
+{
+    const dt3_job_t *J = H->J;
+    dt3_msg_t m;
+    if (size != sizeof(m)) return false;
+    m = *msg;
+    m.what[sizeof(m.what) - 1] = m.name[sizeof(m.name) - 1] = '\0';
+    m.text[sizeof(m.text) - 1] = m.path[sizeof(m.path) - 1] = '\0';
+    if ((m.type == DT3_M_READY) == H->ready || H->done) return false; /* once, and first */
+    if (m.rc > 0 || m.rc < MPCP_ERR_CONFINE) return false;
+    if (m.addr.sin6_family != AF_INET6 && m.addr.sin6_family != 0) return false;
+    const dt3_addr_t *addr = m.addr.sin6_family ? &m.addr : NULL;
+    char text[sizeof(m.text)];
+    dt3_log_clean(m.text, text, sizeof(text));
+    const mpcp_contact_t *who = NULL;
+    for (int i = 0; m.has_id && i < J->n; i++)
+        if (memcmp(m.id, J->list[i].pk, 32) == 0) who = &J->list[i];
+    switch (m.type) {
+    case DT3_M_READY:
+        H->ready = true;
+        H->refused = m.rc != MPCP_OK;
+        if (H->refused) fprintf(stderr, "  error: the session could not be sandboxed, so it was not started (%s)\n", text);
+        else if (!m.flag) dt3_warn_open(text);
+        return true;
+    case DT3_M_PROGRESS:
+        if (m.mark & 1) H->bar = (dt3_progress_t){ .start_ns = mpcp_now_ns(), .tty = H->bar.tty };
+        dt3_progress(&H->bar, m.flag ? "Sending" : "Receiving", m.a > m.b ? m.b : m.a, m.b, (m.mark & 2) != 0);
+        return true;
+    case DT3_M_LOG: {
+        static const char *const known[] = { "SEND", "RECV", "TAMPER", "REJECT" };
+        size_t k = 0;
+        while (k < 4 && strcmp(m.what, known[k]) != 0) k++;
+        if (k == 4 || (m.has_id && !who)) return false;
+        dt3_xfer_t x;
+        memset(&x, 0, sizeof(x));
+        snprintf(x.name, sizeof(x.name), "%s", m.name);
+        x.size = m.a;
+        memcpy(x.hash, m.hash, 32);
+        const char *peer = who ? who->alias : k < 3 && J->label[0] ? J->label : "-";
+        if (dt3_bucket_take(&H->logs, 20, mpcp_now_ns())) /* no session has that many */
+            dt3_log(&J->cfg, known[k], peer, addr, who ? who->pk : NULL, &x, m.rc, text);
+        return true;
+    }
+    case DT3_M_CANARY:
+        if (dt3_bucket_take(&H->logs, 20, mpcp_now_ns())) dt3_canary(&J->cfg, text);
+        return true;
+    case DT3_M_SEEN:
+        for (int i = 0; i < H->nids; i++)
+            if (memcmp(m.id, H->ids[i], 16) == 0) {
+                (void)dt3_seen_newer(m.id, m.a, true);
+                return true;
+            }
+        return false;
+    case DT3_M_DONE:
+        if (J->kind == DT3_JOB_PAIR && m.rc == MPCP_OK && !dt3_pair_ok(J, &m)) return false;
+        H->done = true;
+        H->O->rc = m.rc;
+        H->O->nothing = m.flag != 0;
+        if (addr) H->O->peer = m.addr;
+        if (J->kind == DT3_JOB_SESSION && m.rc == MPCP_OK && dt3_saved_ok(J, m.path))
+            snprintf(H->O->saved, sizeof(H->O->saved), "%s", m.path);
+        if (J->kind == DT3_JOB_PAIR && m.rc == MPCP_OK) {
+            memcpy(H->O->pair.pk, m.id, 32);
+            memcpy(H->O->pair.secret, m.secret, 32);
+            memcpy(H->O->pair.code, m.what, sizeof(H->O->pair.code));
+            H->O->pair.port = m.port;
+        }
+        if (J->fault == DT3_FAULT_PROBE) g_dt3_probe = m.a;
+        sodium_memzero(&m, sizeof(m));
+        return true;
+    default: return false;
+    }
+}
+
+/* Everything the worker sent up to now, in its order. */
+static bool dt3_host_read(dt3_host_t *H)
+{
+    dt3_msg_t m;
+    bool ok = true;
+    dt3_text_read(H);
+    for (int i = 0; ok && i < 256 && H->ctl >= 0; i++) {
+        ssize_t n = recv(H->ctl, &m, sizeof(m), MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) break;
+        if (n <= 0) {
+            close(H->ctl);
+            H->ctl = -1;
+            break;
+        }
+        dt3_text_read(H);
+        ok = dt3_host_msg(H, &m, (size_t)n);
+    }
+    sodium_memzero(&m, sizeof(m));
+    return ok;
+}
+
+/* A server's worker does not look up names or read the contacts file: it
+ * is told.  What does not fit now is sent next time. */
+static void dt3_host_tell(dt3_host_t *H, const dt3_side_t *side)
+{
+    dt3_names_t *N = H->names;
+    if (!N || H->ctl < 0) return;
+    dt3_tell_t t[MAX_CONTACTS];
+    memset(t, 0, sizeof(t));
+    pthread_mutex_lock(&N->mu);
+    uint32_t gen = N->gen;
+    for (int i = 0; i < N->n; i++) {
+        t[i].i = (uint8_t)i;
+        t[i].nip = (uint8_t)N->e[i].nip;
+        memcpy(t[i].ip, N->e[i].ip, sizeof(t[i].ip));
+    }
+    pthread_mutex_unlock(&N->mu);
+    bool ok = true;
+    if (gen != H->gen) {
+        for (int i = 0; i < H->J->n; i++)
+            ok = ok && send(H->ctl, &t[i], sizeof(t[i]), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(t[i]);
+        if (ok) H->gen = gen;
+    }
+    for (int i = 0; ok && side && side->watch && i < H->J->n; i++) {
+        if (H->told[i] || !atomic_load(&side->watch->revoked[i])) continue;
+        t[i].revoked = 1;
+        ok = send(H->ctl, &t[i], sizeof(t[i]), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(t[i]);
+        H->told[i] = ok;
+    }
+}
+
+/* Run J in a worker, and serve it until it ends.  Whatever becomes of it,
+ * this returns: the caller then closes the firewall and the router. */
+static void dt3_host_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3_out_t *O)
+{
+    dt3_host_t *H = calloc(1, sizeof(*H));
+    O->rc = MPCP_ERR_ALLOC;
+    if (!H) return;
+    H->J = J;
+    H->O = O;
+    H->ctl = H->text = -1;
+    H->bar.tty = isatty(STDOUT_FILENO);
+    J->s.path = J->s.peer_label = NULL; /* the worker sets its own; ours are none of its business */
+    J->s.contact = NULL;
+    memset(J->s.cands, 0, sizeof(J->s.cands));
+    if (J->kind == DT3_JOB_SERVER) {
+        mpcp_contact_t *list[MAX_CONTACTS];
+        for (int i = 0; i < J->n; i++) list[i] = &J->list[i];
+        if (!(H->names = dt3_names_new(list, J->n, true))) {
+            free(H);
+            return;
+        }
+    } else {
+        J->link = *L;
+        J->link.cfg = NULL;
+        J->link.sec = NULL;
+        J->sec = *L->sec;
+    }
+    for (int role = DT3_ROLE_SENDER; role <= DT3_ROLE_RECEIVER; role++) {
+        if (J->kind == DT3_JOB_SERVER)
+            for (int i = 0; i < J->n; i++) dt3_seen_id(J->list[i].secret, (uint8_t)role, H->ids[H->nids++]);
+        else if (L->ncand)
+            for (int i = 0; i < L->ncand; i++) dt3_seen_id(L->sec->cand_k[i], (uint8_t)role, H->ids[H->nids++]);
+        else dt3_seen_id(L->sec->k_link, (uint8_t)role, H->ids[H->nids++]);
+    }
+    O->rc = MPCP_ERR_CONFINE;
+    pid_t pid = dt3_worker_start(L ? L->fd : -1, &H->ctl, &H->text);
+    int st = 0, why = errno;
+    bool bad = false, killed = false;
+    if (pid > 0) {
+        atomic_store(&g_dt3_worker_pid, (int)pid);
+        if (dt3_job_send(H->ctl, J)) dt3_host_tell(H, side);
+        if (L) sodium_memzero(L->sec, sizeof(*L->sec)); /* the worker's alone from here on */
+        sodium_memzero(&J->sec, sizeof(J->sec));
+        dt3_side_start(side);
+    }
+    uint64_t asked = 0, over = 0; /* when it was told to stop, when it was finished */
+    for (bool gone = pid <= 0; !gone;) {
+        struct pollfd p[2] = { { .fd = H->text, .events = POLLIN }, { .fd = H->ctl, .events = POLLIN } };
+        (void)poll(p, 2, over ? 5 : 100);
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        gone = w == pid || (w < 0 && errno == ECHILD && H->ctl < 0);
+        bad = bad || !dt3_host_read(H);
+        dt3_host_tell(H, side);
+        uint64_t now = mpcp_now_ns();
+        if (!over && (H->done || H->refused || H->ctl < 0)) over = now;
+        if (gone) break;
+        if (g_dt3_interrupted && !asked) { /* the terminal's Ctrl-C reached it too; a kill or the app's Cancel did not */
+            kill(pid, SIGINT);
+            asked = now;
+        }
+        if (!killed && (bad || (over && now - over > 2000000000ULL) || (asked && now - asked > g_dt3_worker_grace))) {
+            kill(pid, SIGKILL);
+            killed = true;
+        }
+    }
+    atomic_store(&g_dt3_worker_pid, 0);
+    if (pid > 0) dt3_side_stop(side);
+    if (H->len) dt3_text_line(H, true);
+    if (g_ui_colour) fputs(C_RESET, stdout);
+    if (H->ctl >= 0) close(H->ctl);
+    if (H->text >= 0) close(H->text);
+    if (H->names) dt3_names_put(H->names);
+    if (bad) {
+        O->rc = MPCP_ERR_PROTO;
+        fprintf(stderr, "  error: the session process sent something Delta-T never sends, and was stopped.\n"
+                        "         Do not trust what it saved, and please report this.\n");
+    } else if (!H->ready) {
+        if (!g_dt3_interrupted)
+            fprintf(stderr, "  error: the session process could not be started%s%s - nothing was read from the network\n",
+                    pid < 0 ? ": " : "", pid < 0 ? strerror(why) : "");
+    } else if (!H->refused && !H->done) {
+        O->rc = MPCP_ERR_IO;
+        if (g_dt3_interrupted) printf(J->kind == DT3_JOB_PAIR ? "" : "\n  Stopped.\n"); /* pairing says it itself */
+        else fprintf(stderr, "  error: the session process stopped unexpectedly%s\n",
+                     WIFSIGNALED(st) ? " (killed by a signal)" : "");
+    }
+    fflush(stdout);
+    free(H);
+}
+
+/* --- in the worker --- */
+typedef struct {
+    dt3_names_t *names; /* server: NULL otherwise */
+    atomic_uchar revoked[MAX_CONTACTS];
+} dt3_ear_t;
+
+static bool dt3_worker_hear(dt3_ear_t *E)
+{
+    dt3_tell_t t;
+    ssize_t n;
+    while ((n = recv(g_dt3_ctl, &t, sizeof(t), 0)) < 0 && errno == EINTR) {}
+    if (n != (ssize_t)sizeof(t) || !E->names || t.i >= E->names->n || t.nip > DT3_MAX_ADDR) return false;
+    if (t.revoked) {
+        atomic_store(&E->revoked[t.i], 1);
+        return true;
+    }
+    pthread_mutex_lock(&E->names->mu);
+    memcpy(E->names->e[t.i].ip, t.ip, sizeof(t.ip));
+    E->names->e[t.i].nip = t.nip;
+    E->names->gen++;
+    pthread_mutex_unlock(&E->names->mu);
+    return true;
+}
+
+static void *dt3_worker_ear(void *arg)
+{
+    while (dt3_worker_hear(arg)) {}
+    _exit(1); /* the program is gone */
+}
+
+/* Tests: what can this process still open?  Bits 1, 2, 4: read contacts,
+ * identity key, settings.  8, 16, 32: change them.  64, 128: write the log,
+ * read system files.  256: create a file where it saves. */
+static uint64_t dt3_worker_probe(const dt3_job_t *J)
+{
+    char p[5][PATH_MAX + 8];
+    contacts_path(p[0], sizeof(p[0]));
+    snprintf(p[1], sizeof(p[1]), "%s/mpcp_ed25519.sk", J->cfg.auth_keydir);
+    mpcp_config_path(p[2], sizeof(p[2]));
+    snprintf(p[3], sizeof(p[3]), "%s", J->cfg.log_file);
+    snprintf(p[4], sizeof(p[4]), "%s/probe", J->rw[0]);
+    uint64_t bits = 0;
+    for (int i = 0; i < 9; i++) {
+        const char *f = i < 6 ? p[i % 3] : i == 6 ? p[3] : i == 7 ? "/etc/passwd" : p[4];
+        int fd = open(f, (i < 3 || i == 7 ? O_RDONLY : O_WRONLY) | (i == 8 ? O_CREAT : 0) | O_CLOEXEC, 0600);
+        if (fd >= 0) bits |= 1u << i, close(fd);
+    }
+    (void)unlink(p[4]);
+    return bits;
+}
+
+static int dt3_worker_main(void)
+{
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    if (getsockopt(DT3_FD_CTL, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_SEQPACKET) {
+        fprintf(stderr, "--worker is how Delta-T starts itself\n");
+        return 2;
+    }
+    dt3_sigsave_t old;
+    sigset_t none;
+    dt3_sigint_install(&old);
+    (void)signal(SIGPIPE, SIG_IGN);
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    g_noninteractive = true;
+    dt3_job_t *J = sodium_malloc(sizeof(*J));
+    if (!J) return 1;
+    for (size_t at = 0; at < sizeof(*J);) {
+        size_t n = sizeof(*J) - at < DT3_CTL_PART ? sizeof(*J) - at : DT3_CTL_PART;
+        ssize_t r = recv(DT3_FD_CTL, (uint8_t *)J + at, n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != (ssize_t)n) return 1;
+        at += n;
+    }
+    if (J->size != sizeof(*J) || J->n < 0 || J->n > MAX_CONTACTS) return 1;
+    dt3_job_fix(J);
+    g_ui_colour = J->colour;
+    g_dt3_ctl = DT3_FD_CTL;
+
+    dt3_reach_t R;
+    memset(&R, 0, sizeof(R));
+    for (size_t i = 0; i < sizeof(J->rw) / sizeof(J->rw[0]); i++) R.rw[i] = J->rw[i];
+    R.ro[0] = J->ro;
+    dt3_msg_t m = { .type = DT3_M_READY };
+    int c = dt3_confine(&R, J->fault == DT3_FAULT_NO_LANDLOCK, J->fault == DT3_FAULT_ENTER, m.text, sizeof(m.text));
+    m.flag = c > 0;
+    m.rc = c < 0 ? MPCP_ERR_CONFINE : MPCP_OK;
+    dt3_report(&m, true);
+    if (c < 0) _exit(1);
+
+    pthread_mutex_lock(&g_dt3_seen_mu);
+    memcpy(g_dt3_seen, J->seen, sizeof(J->seen));
+    g_dt3_nseen = J->nseen;
+    pthread_mutex_unlock(&g_dt3_seen_mu);
+    static dt3_ear_t ear;
+    mpcp_contact_t *list[MAX_CONTACTS];
+    for (int i = 0; i < J->n; i++) list[i] = &J->list[i];
+    dt3_link_t L;
+    memset(&L, 0, sizeof(L));
+    L.fd = -1;
+    dt3_out_t O;
+    memset(&O, 0, sizeof(O));
+    O.rc = MPCP_ERR_ALLOC;
+    bool ok;
+    if (J->kind == DT3_JOB_SERVER) {
+        g_dt3_own_sk = J->sec.ed_sk;
+        ear.names = dt3_names_new(list, J->n, false);
+        ok = ear.names != NULL;
+        for (int i = 0; ok && i < J->n; i++) ok = dt3_worker_hear(&ear); /* where they are now */
+    } else {
+        L = J->link;
+        L.fd = DT3_FD_NET;
+        L.cfg = &J->cfg;
+        ok = (L.sec = sodium_malloc(sizeof(*L.sec))) != NULL;
+        if (ok) *L.sec = J->sec;
+        sodium_memzero(&J->sec, sizeof(J->sec));
+    }
+    pthread_t th;
+    ok = ok && pthread_create(&th, NULL, dt3_worker_ear, &ear) == 0;
+    if (J->fault == DT3_FAULT_DEAF) {
+        sigaddset(&none, SIGINT);
+        pthread_sigmask(SIG_BLOCK, &none, NULL);
+        for (;;) pause();
+    }
+    m = (dt3_msg_t){ .type = DT3_M_DONE };
+    if (ok && J->fault == DT3_FAULT_PROBE) {
+        m.a = dt3_worker_probe(J);
+        O.rc = MPCP_OK;
+    } else if (ok) {
+        dt3_server_t sv = { &J->cfg, list, J->n, ear.revoked, ear.names };
+        dt3_job_do(J, &L, &sv, &O);
+    }
+    dt3_link_close(&L);
+    m.rc = O.rc;
+    m.flag = O.nothing;
+    if (O.peer.sin6_family == AF_INET6) m.addr = O.peer;
+    snprintf(m.path, sizeof(m.path), "%s", O.saved);
+    memcpy(m.id, O.pair.pk, 32);
+    memcpy(m.secret, O.pair.secret, 32);
+    memcpy(m.what, O.pair.code, sizeof(O.pair.code));
+    m.port = O.pair.port;
+    dt3_report(&m, true);
+    sodium_memzero(&m, sizeof(m));
+    sodium_memzero(&O, sizeof(O));
+    sodium_free(J);
+    fflush(stdout);
+    _exit(0);
+}
+
+/* A folder that holds Delta-T's own files leaves them, and whatever else
+ * is in it, within the session's reach. */
+static void dt3_reach_check(const dt3_job_t *J)
+{
+    char own[2][PATH_MAX] = { { 0 } }, home[PATH_MAX] = { 0 }, dir[PATH_MAX], p[600];
+    contacts_path(p, sizeof(p));
+    *strrchr(p, '/') = '\0';
+    if (!realpath(p, own[0])) own[0][0] = '\0';
+    if (!realpath(J->cfg.auth_keydir, own[1])) own[1][0] = '\0';
+    const char *h = getenv("HOME");
+    if (!h || !realpath(h, home)) home[0] = '\0';
+    for (size_t i = 0; i <= sizeof(J->rw) / sizeof(J->rw[0]); i++) {
+        const char *want = i ? J->rw[i - 1] : J->ro;
+        if (!want[0] || !realpath(want, dir)) continue;
+        size_t l = strlen(dir);
+        if (l == 1) l = 0; /* "/" */
+        bool in = false;
+        for (int k = 0; k < 2; k++) in |= own[k][0] && strncmp(own[k], dir, l) == 0 && (own[k][l] == '/' || !own[k][l]);
+        if (!in) continue;
+        bool all = !strcmp(dir, home);
+        printf("  warning: the sandbox covers %s%s, with Delta-T's own keys and contacts in it.\n"
+               "           %s\n", all ? "your whole home folder" : "all of ", all ? "" : dir,
+               i ? "Receive into a folder of its own to keep them out of the session's reach."
+                 : "They are part of what you send.");
+    }
+}
+#endif
+
+/* Run J: L is its link (a server makes its own), side what goes on beside
+ * it.  Linux: in a worker.  Elsewhere here, as there is no sandbox. */
+static void dt3_job_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3_out_t *O)
+{
+    memset(O, 0, sizeof(*O));
+#ifdef __linux__
+    dt3_reach_check(J);
+    if (!g_dt3_gui) {
+        dt3_host_run(J, L, side, O);
+        return;
+    }
+    dt3_reach_t R;
+    memset(&R, 0, sizeof(R));
+    for (size_t i = 0; i < sizeof(J->rw) / sizeof(J->rw[0]); i++) R.rw[i] = J->rw[i];
+    R.ro[0] = J->ro;
+    char why[256];
+    int rs = g_fw_rec.fw != FW_NONE ? -1 : dt3_ll_ruleset(&R, &J->cfg, why, sizeof(why));
+#else
+    dt3_warn_open("this system has no Landlock (Linux 5.19 and later have it)");
+#endif
+    dt3_job_fix(J);
+    mpcp_contact_t *list[MAX_CONTACTS];
+    for (int i = 0; i < J->n; i++) list[i] = &J->list[i];
+    dt3_server_t sv = { &J->cfg, list, J->n, side && side->watch ? side->watch->revoked : NULL, NULL };
+    dt3_side_start(side);
+#ifdef __linux__
+    if (rs >= 0) {
+        (void)dt3_ll_enter(rs);
+        close(rs);
+    }
+#endif
+    dt3_job_do(J, L, &sv, O);
+    dt3_side_stop(side);
 }
 
 #ifndef _WIN32
@@ -10737,7 +11488,7 @@ static int ut_lookup(const char *host, uint16_t port, dt3_addr_t *out, int max)
 
 static void *ut_server_thread(void *arg)
 {
-    (void)dt3_server_loop(arg, NULL);
+    (void)dt3_server_loop(arg);
     return NULL;
 }
 
@@ -10855,7 +11606,7 @@ static void ut_server(void)
     ut_client_t bad;
     mpcp_contact_t *list[2] = { &ba, &bc };
     static atomic_uchar revoked[2];
-    dt3_server_t sv = { &cs, list, 2, revoked };
+    dt3_server_t sv = { &cs, list, 2, revoked, NULL };
     const uint64_t every = g_dt3_names_every, retry = g_dt3_names_retry, half = g_dt3_halfopen_ns;
     const uint64_t stall_ns = g_dt3_stall_ns;
     pthread_t th, tb;
@@ -11012,6 +11763,379 @@ static void ut_server(void)
     sodium_memzero(&ba, sizeof(ba));
     sodium_memzero(&cb, sizeof(cb));
     sodium_memzero(&bc, sizeof(bc));
+    dt3_rm_rf(dir);
+}
+#endif
+
+#ifdef __linux__
+/* The session process: what it can reach, that it does not start half
+ * confined, and that the program cleans up whatever becomes of it. */
+typedef struct {
+    mpcp_config_t *cfg;
+    dt3_sess_t s;
+    int rc;
+    double took;
+} ut_sess_t;
+
+static void *ut_sess(void *arg)
+{
+    ut_sess_t *u = arg;
+    uint64_t t0 = mpcp_now_ns();
+    u->rc = ui_run_session(u->cfg, &u->s);
+    u->took = (double)(mpcp_now_ns() - t0) / 1e9;
+    return NULL;
+}
+
+/* The other side, in this process: receives into dir/back, or pairs. */
+typedef struct {
+    mpcp_config_t *cfg;
+    mpcp_contact_t *ca;
+    char dir[512];
+    uint16_t port;
+    bool pair, inviter;
+    dt3_pairing_t P;
+    int rc;
+} ut_peer_t;
+
+static void *ut_peer(void *arg)
+{
+    ut_peer_t *u = arg;
+    dt3_link_t L;
+    u->rc = dt3_link_socket(&L, u->cfg, u->pair && !u->inviter, u->pair && u->inviter ? u->cfg->port_base : 0);
+    if (u->rc != MPCP_OK) return NULL;
+    u->rc = u->pair ? dt3_link_use_psk(&L) : dt3_link_use_contacts(&L, &u->ca, 1, false, false);
+    if (u->port) {
+        dt3_lo_addr(&L.peer, u->port, false);
+        L.peer_known = true;
+    }
+    if (u->rc == MPCP_OK) u->rc = dt3_handshake(&L, 10);
+    if (u->rc == MPCP_OK && u->pair) {
+        uint8_t pk[32], sk[64];
+        (void)dt3_identity(u->cfg, sk, pk);
+        u->rc = dt3_pair_exchange(&L, pk, 10000, &u->P);
+    } else if (u->rc == MPCP_OK) {
+        char to[600];
+        snprintf(to, sizeof(to), "%s/back", u->dir);
+        dt3_rxopt_t o = { to, true, false };
+        dt3_xfer_t x;
+        u->rc = dt3_recv_file(&L, &o, &x);
+    }
+    dt3_link_close(&L);
+    return NULL;
+}
+
+static void *ut_run_server(void *arg)
+{
+    ut_sess_t *u = arg;
+    u->rc = run_server(u->cfg);
+    return NULL;
+}
+
+/* Run a receive session for a second with a datagram already waiting.
+ * unread: it still is. */
+static int ut_confine(const mpcp_config_t *cfg, mpcp_contact_t *c, int fault, const char *ro, bool *unread)
+{
+    dt3_link_t L;
+    dt3_sess_t s;
+    memset(&s, 0, sizeof(s));
+    s.contact = c;
+    s.timeout_s = 1;
+    s.path_is_dir = true;
+    int rc = dt3_sess_link(cfg, &s, &L);
+    if (rc != MPCP_OK) return rc;
+    uint8_t junk[DT3_WIRE];
+    randombytes_buf(junk, sizeof(junk));
+    dt3_addr_t to;
+    dt3_lo_addr(&to, L.local_port, false);
+    dt3_sendto(L.fd, L.fam, junk, sizeof(junk), &to);
+    g_dt3_fault = fault;
+    dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_SESSION);
+    g_dt3_fault = 0;
+    J->s = s;
+    J->n = 1;
+    J->list[0] = *c;
+    snprintf(J->path, sizeof(J->path), "%s", ".");
+    snprintf(J->ro, sizeof(J->ro), "%s", ro);
+    dt3_out_t O;
+    dt3_job_run(J, &L, NULL, &O);
+    *unread = recv(L.fd, junk, sizeof(junk), MSG_DONTWAIT) == (ssize_t)DT3_WIRE;
+    sodium_free(J);
+    dt3_link_close(&L);
+    return O.rc;
+}
+
+/* What the program makes of message m from a worker that has started. */
+static bool ut_msg(const dt3_job_t *J, const dt3_msg_t *m, size_t size, dt3_out_t *O)
+{
+    static dt3_host_t H;
+    memset(&H, 0, sizeof(H));
+    memset(O, 0, sizeof(*O));
+    H.J = J;
+    H.O = O;
+    H.ready = true;
+    return dt3_host_msg(&H, m, size);
+}
+
+/* stdout goes to path; returns what to give ut_shown. */
+static int ut_capture(const char *path)
+{
+    fflush(stdout);
+    int keep = dup(STDOUT_FILENO), cap = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(cap, STDOUT_FILENO);
+    close(cap);
+    return keep;
+}
+
+static bool ut_shown(int keep, const char *path, const char *what)
+{
+    fflush(stdout);
+    dup2(keep, STDOUT_FILENO);
+    close(keep);
+    char b[4096] = { 0 };
+    FILE *f = fopen(path, "r");
+    if (f) (void)!fread(b, 1, sizeof(b) - 1, f), fclose(f);
+    return strstr(b, what) != NULL;
+}
+
+static void ut_worker(void)
+{
+    char dir[512], in[700], bin[700], p[800], kda[800], kdb[800], file[700], out[700], rules[800];
+    mpcp_contact_t ab, ba;
+    if (dt3_tmpdir(dir, sizeof(dir), "utwk") != 0 || dt3_test_pair(dir, kda, kdb, sizeof(kda), &ab, &ba) != 0) {
+        UT("worker: temp dir", false);
+        return;
+    }
+    snprintf(in, sizeof(in), "%s/in", dir);
+    snprintf(bin, sizeof(bin), "%s/bin", dir);
+    snprintf(out, sizeof(out), "%s/out", dir);
+    snprintf(file, sizeof(file), "%s/hello.txt", dir);
+    snprintf(rules, sizeof(rules), "%s/iptables.rules", bin);
+    mkdir(in, 0700);
+    mkdir(bin, 0700);
+    dt3_put_text(file, "hello\n");
+    for (int i = 0; i < 2; i++) {
+        snprintf(p, sizeof(p), "%s/%s", bin, i ? "ip6tables" : "iptables");
+        dt3_put_text(p, ut_fw_iptables);
+        (void)chmod(p, 0700);
+    }
+    snprintf(p, sizeof(p), "%s/calls", bin);
+    mpcp_config_t ca, cs;
+    ut_cfg(&ca, "");
+    ut_cfg(&cs, "");
+    snprintf(ca.auth_keydir, sizeof(ca.auth_keydir), "%.500s", kda);
+    snprintf(cs.auth_keydir, sizeof(cs.auth_keydir), "%.500s", kdb);
+    snprintf(cs.log_file, sizeof(cs.log_file), "%.480s/log", dir);
+    snprintf(cs.server_dir, sizeof(cs.server_dir), "%.480s/srv", dir);
+    dt3_link_t probe[2];
+    if (dt3_link_socket(&probe[0], &cs, false, 0) != MPCP_OK || dt3_link_socket(&probe[1], &ca, false, 0) != MPCP_OK) {
+        UT("worker: ports", false);
+        return;
+    }
+    cs.port_base = probe[0].local_port;
+    ca.port_base = probe[1].local_port;
+    dt3_link_close(&probe[0]);
+    dt3_link_close(&probe[1]);
+    const int had = contact_count;
+    const mpcp_contact_t keep0 = contacts[0];
+    contacts[0] = ba; /* the user's own files: there, and not for the worker */
+    contact_count = 1;
+    (void)contacts_save();
+    (void)mpcp_config_set("port_base", "10000");
+    dt3_log(&cs, "PAIR", "-", NULL, NULL, NULL, MPCP_OK, "");
+    const bool quiet = g_noninteractive, ll = dt3_ll_abi() >= 2;
+    const uint64_t grace = g_dt3_worker_grace;
+    g_noninteractive = g_cli_open_fw = true; /* every session opens a firewall port */
+    g_dt3_fake_sys = bin;
+    ut_sess_t u;
+    memset(&u, 0, sizeof(u));
+    u.cfg = &cs;
+    u.s.contact = &ba;
+    u.s.path = in;
+    u.s.path_is_dir = true;
+    pthread_t th;
+    bool ok, unread;
+
+    if (!ll) printf("  [SKIP] worker: confinement (this kernel has no Landlock, or it is switched off)\n");
+    if (ll) {
+        g_dt3_fault = DT3_FAULT_PROBE;
+        g_dt3_probe = 0;
+        (void)ut_sess(&u);
+        g_dt3_fault = 0;
+        UT("worker: with a firewall rule open, it can save, but not reach keys, contacts, settings, log or system",
+           u.rc == MPCP_OK && g_dt3_probe == 256 && ut_log_count(p, "iptables -I INPUT") > 0);
+        ok = ut_confine(&cs, &ba, DT3_FAULT_ENTER, "", &unread) == MPCP_ERR_CONFINE;
+        UT("worker: a sandbox that cannot be entered ends the session before it reads the network", ok && unread);
+        ok = ut_confine(&cs, &ba, 0, "/nonexistent/x", &unread) == MPCP_ERR_CONFINE;
+        UT("worker: so does a rule that cannot be added", ok && unread);
+    }
+    ok = ut_confine(&cs, &ba, 0, "", &unread) == MPCP_ERR_TIMEOUT;
+    UT("worker: otherwise the session runs", ok && !unread);
+    int keep = ut_capture(out);
+    ok = ut_confine(&cs, &ba, DT3_FAULT_NO_LANDLOCK, "", &unread) == MPCP_ERR_TIMEOUT;
+    UT("worker: without Landlock it runs too, and says so",
+       ut_shown(keep, out, "warning: this session is not sandboxed: this kernel has no Landlock") && ok && !unread);
+
+    /* killed, or deaf to Ctrl-C */
+    pthread_create(&th, NULL, ut_sess, &u);
+    for (int i = 0; i < 100 && !atomic_load(&g_dt3_worker_pid); i++) ui_sleep_ms(20);
+    ut_wait(300);
+    ok = dt3_has_text(rules, "") ? false : atomic_load(&g_dt3_worker_pid) > 0;
+    if (ok) kill(atomic_load(&g_dt3_worker_pid), SIGKILL);
+    else g_dt3_interrupted = 1;
+    pthread_join(th, NULL);
+    UT("worker: killed, its firewall rule is removed all the same",
+       ok && u.rc == MPCP_ERR_IO && u.took < 5.0 && dt3_has_text(rules, ""));
+    g_dt3_worker_grace = 300000000ULL;
+    g_dt3_fault = DT3_FAULT_DEAF;
+    pthread_create(&th, NULL, ut_sess, &u);
+    ut_wait(500);
+    g_dt3_interrupted = 1;
+    pthread_join(th, NULL);
+    g_dt3_fault = 0;
+    g_dt3_worker_grace = grace;
+    UT("worker: one that ignores a cancel is stopped", u.rc == MPCP_ERR_IO && u.took < 3.0 && dt3_has_text(rules, ""));
+    pthread_create(&th, NULL, ut_sess, &u);
+    ut_wait(500);
+    g_dt3_interrupted = 1;
+    pthread_join(th, NULL);
+    UT("worker: a cancel ends it at once", u.rc != MPCP_OK && u.took < 3.0);
+
+    /* a real transfer */
+    ut_client_t alice = { .cfg = &ca, .to = &ab, .file = file, .port = cs.port_base };
+    uint8_t id[16];
+    dt3_seen_id(ba.secret, DT3_ROLE_SENDER, id);
+    const bool fresh = dt3_seen_newer(id, 1, false);
+    pthread_create(&th, NULL, ut_sess, &u);
+    ut_wait(300);
+    ok = ut_push(alice, 5) == MPCP_OK;
+    pthread_join(th, NULL);
+    snprintf(p, sizeof(p), "%s/hello.txt", in);
+    UT("worker: receives a file and reports where it is",
+       ok && u.rc == MPCP_OK && !strcmp(u.s.saved, p) && dt3_has_text(p, "hello\n"));
+    UT("worker: the program writes the log", ut_log_count(cs.log_file, "RECV peer=alice") > 0 &&
+                                                 ut_log_count(cs.log_file, "name=\"hello.txt\" size=6") == 1);
+    UT("worker: a handshake it accepted cannot be replayed to the next one", fresh && !dt3_seen_newer(id, 1, false));
+    ut_peer_t peer = { .cfg = &ca, .ca = &ab, .port = cs.port_base };
+    snprintf(peer.dir, sizeof(peer.dir), "%s", dir);
+    memset(&u.s, 0, sizeof(u.s));
+    u.s.contact = &ba;
+    u.s.is_sender = true;
+    u.s.path = file;
+    u.s.timeout_s = 10;
+    snprintf(p, sizeof(p), "%s/back", dir);
+    mkdir(p, 0700);
+    pthread_create(&th, NULL, ut_sess, &u);
+    ut_wait(300);
+    (void)ut_peer(&peer);
+    pthread_join(th, NULL);
+    snprintf(p, sizeof(p), "%s/back/hello.txt", dir);
+    UT("worker: sends a file", peer.rc == MPCP_OK && u.rc == MPCP_OK && !u.s.saved[0] && dt3_has_text(p, "hello\n"));
+    const char *const code = "worker-coral-tandem-velvet-orbit-atlas-drum-ember";
+    for (int inviter = 1; inviter >= 0; inviter--) {
+        mpcp_config_t c = cs;
+        uint8_t my_pk[32], sk[64];
+        dt3_pairing_t P;
+        dt3_addr_t seen;
+        dt3_peer_t to = { .n = 0 };
+        if (!inviter) dt3_lo_addr(&to.a[to.n++], ca.port_base, false);
+        (void)dt3_identity(&c, sk, my_pk);
+        snprintf(c.psk, sizeof(c.psk), "%s", code);
+        snprintf(ca.psk, sizeof(ca.psk), "%s", code);
+        ca.psk_len = strlen(code);
+        peer.pair = true;
+        peer.inviter = !inviter;
+        peer.port = inviter ? c.port_base : 0;
+        if (!inviter) c.port_base = 0;
+        pthread_create(&th, NULL, ut_peer, &peer);
+        if (!inviter) ut_wait(500);
+        ok = dt3_pair_connect(&c, inviter, &to, my_pk, &P, &seen) == MPCP_OK;
+        pthread_join(th, NULL);
+        ok = ok && peer.rc == MPCP_OK && memcmp(P.secret, peer.P.secret, 32) == 0 && !strcmp(P.code, peer.P.code) &&
+             memcmp(P.pk, ab.pk, 32) != 0 && memcmp(P.pk, ba.pk, 32) == 0 && dt3_addr_is_v4(&seen);
+        UT(inviter ? "worker: pairs, showing the code" : "worker: pairs, entering the code", ok);
+    }
+
+    /* a server: addresses and removals reach it from outside */
+    const uint64_t every = g_dt3_names_every;
+    g_dt3_lookup = ut_lookup;
+    g_dt3_names_every = 200000000ULL;
+    atomic_store(&g_ut_dns, 77);
+    snprintf(contacts[0].host, sizeof(contacts[0].host), "alice.example");
+    (void)contacts_save();
+    pthread_create(&th, NULL, ut_run_server, &u);
+    ut_wait(500);
+    ok = ut_push(alice, 1) != MPCP_OK;
+    atomic_store(&g_ut_dns, 1);
+    ut_wait(700);
+    ok = ok && ut_push(alice, 5) == MPCP_OK;
+    UT("worker: a server learns a contact's new address", ok);
+    contact_count = 0;
+    (void)contacts_save();
+    pthread_join(th, NULL); /* ends by itself */
+    UT("worker: a server learns that a contact was removed", u.rc == 0 && dt3_has_text(rules, ""));
+    g_dt3_names_every = every;
+    g_dt3_lookup = dt3_resolve;
+
+    /* a worker that was taken over */
+    dt3_job_t *J = dt3_job_new(&cs, DT3_JOB_SESSION);
+    dt3_out_t O;
+    J->n = 1;
+    J->list[0] = ba;
+    snprintf(J->rw[0], sizeof(J->rw[0]), "%s", in);
+    dt3_job_fix(J);
+    dt3_msg_t m = { .type = DT3_M_DONE };
+    ok = ut_msg(J, &m, sizeof(m), &O) && !ut_msg(J, &m, sizeof(m) - 1, &O);
+    const dt3_msg_t bad[] = {
+        { .type = DT3_M_READY },
+        { .type = 99 },
+        { .type = DT3_M_DONE, .rc = 1 },
+        { .type = DT3_M_DONE, .rc = MPCP_ERR_CONFINE - 1 },
+        { .type = DT3_M_DONE, .addr = { .sin6_family = AF_INET } },
+        { .type = DT3_M_LOG, .what = "PAIR" },
+        { .type = DT3_M_LOG, .what = "RECV", .has_id = 1 },
+        { .type = DT3_M_SEEN, .a = UINT64_MAX },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) ok = ok && !ut_msg(J, &bad[i], sizeof(m), &O);
+    J->kind = DT3_JOB_PAIR;
+    memset(m.id, 1, sizeof(m.id));
+    memset(m.secret, 1, sizeof(m.secret));
+    m.port = 1;
+    snprintf(m.what, sizeof(m.what), "1234 5678 9012");
+    ok = ok && ut_msg(J, &m, sizeof(m), &O) && !strcmp(O.pair.code, m.what);
+    m.what[3] = '\033';
+    ok = ok && !ut_msg(J, &m, sizeof(m), &O);
+    J->kind = DT3_JOB_SESSION;
+    UT("worker: messages that make no sense are refused", ok);
+    static const char *const where[] = { "x", "", ".", "..", "../x", "a/b", "a\nb", "\302\233x" };
+    ok = true;
+    for (size_t i = 0; i < sizeof(where) / sizeof(where[0]); i++) {
+        m = (dt3_msg_t){ .type = DT3_M_DONE };
+        (void)snprintf(m.path, sizeof(m.path), "%s/%s", in, where[i]);
+        ok = ok && ut_msg(J, &m, sizeof(m), &O) && (O.saved[0] != '\0') == (i == 0);
+    }
+    snprintf(m.path, sizeof(m.path), "/etc/passwd");
+    ok = ok && ut_msg(J, &m, sizeof(m), &O) && !O.saved[0];
+    memset(m.path, 'a', sizeof(m.path)); /* no end */
+    ok = ok && ut_msg(J, &m, sizeof(m), &O) && !O.saved[0];
+    UT("worker: only a file in the receive folder counts as saved", ok);
+    m = (dt3_msg_t){ .type = DT3_M_LOG, .what = "RECV", .has_id = 1 };
+    memcpy(m.id, ba.pk, 32);
+    snprintf(m.text, sizeof(m.text), "a\"\n2026 forged");
+    int lines = ut_log_count(cs.log_file, "");
+    ok = ut_msg(J, &m, sizeof(m), &O) && ut_log_count(cs.log_file, "") == lines + 1;
+    UT("worker: it cannot add a line of its own to the log", ok && ut_log_count(cs.log_file, "note=\"a__2026 forged\"") == 1);
+    static dt3_host_t H;
+    static const char evil[] = "\033]0;x\007a\033[2Jb\302\233c\xff\n";
+    keep = ut_capture(out);
+    dt3_text_take(&H, evil, sizeof(evil) - 1);
+    UT("worker: what it prints cannot drive the terminal", ut_shown(keep, out, "]0;x_a[2Jb_c_\n") && dt3_has_text(out, "]0;x_a[2Jb_c_\n"));
+
+    sodium_free(J);
+    contacts[0] = keep0;
+    contact_count = had;
+    g_dt3_fake_sys = NULL;
+    g_cli_open_fw = false;
+    g_noninteractive = quiet;
     dt3_rm_rf(dir);
 }
 #endif
@@ -11732,6 +12856,9 @@ static int dt3_process_init(void)
 int main(int argc, char **argv)
 {
     if (dt3_process_init() != 0) return 1;
+#ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--worker")) return dt3_worker_main();
+#endif
     if (argc < 2) return run_menu();
     const char *c = argv[1];
     if (!strcmp(c, "--help") || !strcmp(c, "-h") || !strcmp(c, "help")) {
