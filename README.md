@@ -273,6 +273,8 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 - **Releasing a file.** Use *Inbox & log* or `./delta-t inbox --release N`:
   - files are moved to `~/Delta-T/released/<alias>/` with mode 0600, never executable;
   - folders are unpacked there with the same safe extraction.
+    If it fails or is stopped (Ctrl-C), what was unpacked is removed and the item stays in quarantine.
+    An archive may hold up to 500,000 entries, 66 folders deep.
 - **A contact fetches from you.** Put files or folders in `~/Delta-T/outbox/<alias>/`, or add them under *Outbox* in the desktop app.
   - When that contact runs `recv --from <server alias>`, it gets the oldest item. In the desktop app, *Receive → Collect from &lt;name&gt;'s server* gets all of them.
   - The item then moves to `outbox/<alias>/sent/`.

@@ -3721,14 +3721,26 @@ static int dt3_in_hash_prefix(dt3_in_t *in, uint64_t len, crypto_generichash_sta
  * brand-new folder, via openat/mkdirat with O_NOFOLLOW: absolute paths,
  * "..", links and device entries are refused.  No exec bits are set.
  * --------------------------------------------------------------------- */
+/* More entries than any folder worth sending: a 1 GiB archive could
+ * otherwise make about two million empty files. */
+#define DT3_TAR_MAX_ENTRIES 500000L
+/* Folders inside folders: what the sender's own walk (64 levels) makes. */
+#define DT3_TAR_MAX_DEPTH 66
+
+/* A number field.  Negative or over 64 bits: UINT64_MAX, which no size
+ * or checksum passes. */
 static uint64_t dt3_tar_num(const uint8_t *f, size_t w)
 {
-    if (f[0] & 0x80) { /* GNU base-256 */
-        uint64_t v = 0;
-        for (size_t i = 1; i < w; i++) v = (v << 8) | f[i];
+    uint64_t v = 0;
+    if (f[0] & 0x80) { /* GNU base-256, two's complement */
+        if (f[0] & 0x40) return UINT64_MAX;
+        v = f[0] & 0x3Fu;
+        for (size_t i = 1; i < w; i++) {
+            if (v >> 56) return UINT64_MAX;
+            v = (v << 8) | f[i];
+        }
         return v;
     }
-    uint64_t v = 0;
     for (size_t i = 0; i < w && f[i]; i++) {
         if (f[i] == ' ') continue;
         if (f[i] < '0' || f[i] > '7') break;
@@ -3901,6 +3913,19 @@ static void dt3_dir_close(dt3_dir_t d)
 {
     free(d);
 }
+
+static int dt3_dir_rmdir(dt3_dir_t d, const char *name)
+{
+    char *p = dt3_dir_join(d, name);
+    int r = p ? _rmdir(p) : -1;
+    free(p);
+    return r;
+}
+
+static DIR *dt3_dir_list(dt3_dir_t d)
+{
+    return opendir(d);
+}
 #else
 typedef int dt3_dir_t;
 #define DT3_DIR_NONE (-1)
@@ -4001,6 +4026,19 @@ static void dt3_dir_close(dt3_dir_t d)
 {
     if (d >= 0) close(d);
 }
+
+static int dt3_dir_rmdir(dt3_dir_t d, const char *name)
+{
+    return unlinkat(d, name, AT_REMOVEDIR);
+}
+
+static DIR *dt3_dir_list(dt3_dir_t d)
+{
+    int fd = openat(d, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *l = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!l && fd >= 0) close(fd);
+    return l;
+}
 #endif
 
 /* Open (creating) the parent folder of rel below root; *leaf = last part. */
@@ -4029,13 +4067,41 @@ static dt3_dir_t dt3_open_parent(dt3_dir_t root, char *rel, char **leaf)
     }
 }
 
-/* Extract tar_path into the new folder dest (must not exist).  Strips the
- * archive's top-level folder name.  Returns files extracted or <0. */
-static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *refused)
+/* Empty a folder that a failed extraction made.  Links are removed, never
+ * followed. */
+static void dt3_dir_wipe(dt3_dir_t d, int depth)
 {
-    int tfd = open(tar_path, O_RDONLY | O_CLOEXEC);
-    if (tfd < 0) return MPCP_ERR_IO;
-    if (mkdir(dest, 0700) != 0) {
+    DIR *l = dt3_dir_list(d);
+    if (!l) return;
+    struct dirent *de;
+    while ((de = readdir(l)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        dt3_dir_t sub = dt3_dir_sub(d, de->d_name);
+        if (sub == DT3_DIR_NONE) {
+            (void)dt3_dir_unlink(d, de->d_name);
+            continue;
+        }
+        if (depth <= DT3_TAR_MAX_DEPTH) dt3_dir_wipe(sub, depth + 1);
+        dt3_dir_close(sub);
+        (void)dt3_dir_rmdir(d, de->d_name);
+    }
+    closedir(l);
+}
+
+static int dt3_rel_depth(const char *rel)
+{
+    int n = 0;
+    for (const char *p = rel; *p; p++) n += *p == '/' && p[1] && p[1] != '/';
+    return n + 1;
+}
+
+/* Extract the archive open as tfd (closed here) into the new folder dest
+ * (must not exist).  Strips the archive's top-level folder name.  Returns
+ * files extracted, or <0: then dest is removed again, whatever it held. */
+static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
+{
+    struct stat ts;
+    if (fstat(tfd, &ts) != 0 || !S_ISREG(ts.st_mode) || mkdir(dest, 0700) != 0) {
         close(tfd);
         return MPCP_ERR_IO;
     }
@@ -4044,6 +4110,8 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
         close(tfd);
         return MPCP_ERR_IO;
     }
+    uint64_t left_in = (uint64_t)ts.st_size; /* archive bytes not read yet */
+    long entries = 0;
     long files = 0;
     uint32_t bad = 0;
     char longname[4097] = { 0 };
@@ -4051,17 +4119,29 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
     uint8_t h[512];
     uint8_t *buf = malloc(1u << 16);
     int rc = buf ? MPCP_OK : MPCP_ERR_ALLOC;
-    while (rc == MPCP_OK && read(tfd, h, 512) == 512) {
+    while (rc == MPCP_OK && left_in >= 512) {
+        if (g_dt3_interrupted) {
+            rc = MPCP_ERR_IO;
+            break;
+        }
+        if (read(tfd, h, 512) != 512) {
+            rc = MPCP_ERR_IO;
+            break;
+        }
+        left_in -= 512;
         bool zero = true;
         for (int i = 0; i < 512 && zero; i++) zero = h[i] == 0;
         if (zero) break;
         unsigned sum = 0;
         for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? ' ' : h[i];
-        if (sum != (unsigned)dt3_tar_num(h + 148, 8)) {
+        uint64_t size = dt3_tar_num(h + 124, 12);
+        /* compared before rounding up: that would wrap around */
+        if (sum != dt3_tar_num(h + 148, 8) || size > left_in || dt3_r512(size) > left_in ||
+            ++entries > DT3_TAR_MAX_ENTRIES) {
             rc = MPCP_ERR_PROTO;
             break;
         }
-        uint64_t size = dt3_tar_num(h + 124, 12);
+        left_in -= dt3_r512(size); /* every path below reads or skips it all */
         char type = (char)h[156];
         char name[4097];
         if (have_long) {
@@ -4097,7 +4177,7 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
         dt3_clean_rel(top ? top + 1 : name + strlen(name), rel, sizeof(rel));
         bool is_file = (type == '0' || type == '\0' || type == '7');
         bool is_dir = (type == '5');
-        bool ok = (is_file || is_dir) && dt3_safe_rel(rel);
+        bool ok = (is_file || is_dir) && dt3_safe_rel(rel) && dt3_rel_depth(rel) <= DT3_TAR_MAX_DEPTH;
         if (!ok && *rel) bad++;
         if (ok && *rel) {
             char relbuf[4097];
@@ -4118,6 +4198,10 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
                 }
                 uint64_t left = size;
                 while (rc == MPCP_OK && left > 0) {
+                    if (g_dt3_interrupted) {
+                        rc = MPCP_ERR_IO;
+                        break;
+                    }
                     size_t k = left < (1u << 16) ? (size_t)left : (1u << 16);
                     if (read(tfd, buf, k) != (ssize_t)k) {
                         rc = MPCP_ERR_PROTO;
@@ -4140,10 +4224,18 @@ static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *re
         if (lseek(tfd, (off_t)dt3_r512(size), SEEK_CUR) < 0) rc = MPCP_ERR_IO;
     }
     free(buf);
+    if (rc != MPCP_OK) dt3_dir_wipe(root, 0);
     dt3_dir_close(root);
+    if (rc != MPCP_OK) (void)rmdir(dest);
     close(tfd);
     if (refused) *refused = bad;
     return rc == MPCP_OK ? files : rc;
+}
+
+static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *refused)
+{
+    int tfd = open(tar_path, O_RDONLY | O_CLOEXEC);
+    return tfd < 0 ? MPCP_ERR_IO : dt3_tar_extract_fd(tfd, dest, refused);
 }
 
 /* ---------------------------------------------------------------------
@@ -5338,7 +5430,8 @@ static int dt3_unpack_folder(const char *tar_path, char *out, size_t cap)
     uint32_t refused = 0;
     long n = dt3_pick_path(dir, base, "", out, cap) ? dt3_tar_extract(tar_path, out, &refused) : MPCP_ERR_IO;
     if (n < 0) {
-        fprintf(stderr, "  error: could not unpack the folder (archive kept at %s)\n", tar_path);
+        fprintf(stderr, "  error: could not unpack the folder%s: nothing of it was left, the archive is kept at %s\n",
+                g_dt3_interrupted ? " (stopped)" : "", tar_path);
         return (int)n;
     }
     printf("  Unpacked %ld file(s) into %s%s\n", n, out,
@@ -6843,6 +6936,105 @@ static void ut_stream(bool compress)
 
 /* Folder archive: generated stream is a valid tar that unpacks exactly;
  * hostile archives cannot escape the destination. */
+/* Header h with a raw 12-byte size field and its checksum made right. */
+static void ut_tar_size(uint8_t h[512], const uint8_t f[12])
+{
+    memcpy(h + 124, f, 12);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? ' ' : h[i];
+    char ck[8];
+    snprintf(ck, sizeof(ck), "%06o", sum & 0777777u);
+    memcpy(h + 148, ck, 7);
+}
+
+/* One entry "top/a" of this type and size field, len bytes of data, end. */
+static long ut_tar_one(const char *tarp, const char *out, char type, const uint8_t f[12], size_t len)
+{
+    uint8_t h[512], z[1024] = { 0 };
+    int fd = open(tarp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dt3_tar_block(h, "top/a", 5, 0, 0, type, 0644);
+    ut_tar_size(h, f);
+    (void)!write(fd, h, 512);
+    (void)!write(fd, z, len);
+    (void)!write(fd, z, 1024);
+    close(fd);
+    return dt3_tar_extract(tarp, out, NULL);
+}
+
+static void *ut_interrupt_soon(void *arg)
+{
+    ui_sleep_ms(50);
+    g_dt3_interrupted = 1;
+    return arg;
+}
+
+/* Sizes that lie, archives without end, Ctrl-C. */
+static void ut_tar_hostile(const char *dir)
+{
+    char tarp[700], out[700];
+    snprintf(tarp, sizeof(tarp), "%s/size.tar", dir);
+    snprintf(out, sizeof(out), "%s/size.out", dir);
+    static const struct {
+        uint8_t f[12];
+        const char *name;
+    } v[] = {
+        { { 0x80, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0x00 }, "2^64-512" },
+        { { 0x80, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, "2^64-1" },
+        { { 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0 }, "2^63" },
+        { { 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, "2^64 (overflow)" },
+        { { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0x00 }, "-512" },
+        { "00000003000", "one block past the end" },
+    };
+    struct stat st;
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        bool ok = true;
+        for (const char *t = "052L"; *t; t++) {
+            bool r = ut_tar_one(tarp, out, *t, v[i].f, 0) < 0 && lstat(out, &st) != 0;
+            ok = ok && r;
+            dt3_rm_rf(out);
+        }
+        char nm[100];
+        snprintf(nm, sizeof(nm), "tar: size %s refused for file, folder, link and long name", v[i].name);
+        UT(nm, ok);
+    }
+    static const uint8_t f512[12] = "00000001000";
+    UT("tar: a file that ends with the archive is still accepted", ut_tar_one(tarp, out, '0', f512, 512) == 1);
+    dt3_rm_rf(out);
+
+    /* a folder nested deeper than any sender makes */
+    char deep[2 * 200 + 8] = "top";
+    for (int i = 0; i < 200; i++) memcpy(deep + 3 + 2 * i, "/d", 3);
+    uint8_t h[512], ln[512] = { 0 };
+    int fd = open(tarp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dt3_tar_block(h, "././@LongLink", 13, strlen(deep) + 1, 0, 'L', 0644);
+    (void)!write(fd, h, 512);
+    memcpy(ln, deep, strlen(deep));
+    (void)!write(fd, ln, 512);
+    dt3_tar_block(h, "top/x", 5, 0, 0, '5', 0755);
+    (void)!write(fd, h, 512);
+    close(fd);
+    uint32_t refused = 0;
+    long n = dt3_tar_extract(tarp, out, &refused);
+    UT("tar: over-deep nesting refused", n == 0 && refused == 1);
+    dt3_rm_rf(out);
+
+    /* 2 GiB of holes: takes seconds unless Ctrl-C works */
+    dt3_tar_block(h, "top/big", 7, 2ull << 30, 0, '0', 0644);
+    fd = open(tarp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    (void)!write(fd, h, 512);
+    bool ok = ftruncate(fd, (off_t)((2ull << 30) + 1536)) == 0;
+    close(fd);
+    pthread_t th;
+    g_dt3_interrupted = 0;
+    pthread_create(&th, NULL, ut_interrupt_soon, NULL);
+    n = dt3_tar_extract(tarp, out, NULL);
+    pthread_join(th, NULL);
+    g_dt3_interrupted = 0;
+    UT("tar: Ctrl-C stops a long extraction and removes what it made", ok && n < 0 && lstat(out, &st) != 0);
+    dt3_rm_rf(out);
+    unlink(tarp);
+}
+
 static void ut_tar(void)
 {
     char dir[512], tree[700], tarp[700], out[700];
@@ -6929,6 +7121,7 @@ static void ut_tar(void)
        lstat(escaped, &st) != 0 && refused == 4 && lstat(okp, &st) == 0 && n == 2 &&
            lstat(etcp, &st) != 0);
     UT("tar: entry names cleaned of escapes and direction overrides", lstat(spoofp, &st) == 0);
+    ut_tar_hostile(dir);
     dt3_rm_rf(dir);
 }
 
@@ -9224,10 +9417,14 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
         snprintf(base, sizeof(base), "%.*s", (int)(l - 4), q->name);
         bool named = dt3_pick_path(dest_dir, base, "", out, sizeof(out));
         (void)chmod(q->path, 0400);
+        int tfd = named ? open(q->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+        (void)chmod(q->path, 0); /* stays locked however this ends */
         uint32_t refused = 0;
-        long files = named ? dt3_tar_extract(q->path, out, &refused) : MPCP_ERR_IO;
+        dt3_sigsave_t old_sa;
+        if (!g_dt3_gui) dt3_sigint_install(&old_sa);
+        long files = tfd >= 0 ? dt3_tar_extract_fd(tfd, out, &refused) : MPCP_ERR_IO;
+        if (!g_dt3_gui) dt3_sigint_restore(&old_sa);
         if (files < 0) {
-            (void)chmod(q->path, 0);
             rc = (int)files;
         } else {
             printf("  Unpacked %ld file(s) into %s%s\n", files, out, refused ? " (unsafe entries refused)" : "");
@@ -9238,7 +9435,8 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
         else if (chmod(out, 0600) != 0) rc = MPCP_ERR_IO; /* readable, never executable */
         if (rc == MPCP_OK) printf("  Released to %s\n", out);
     }
-    if (rc != MPCP_OK) fprintf(stderr, "  error: release failed (%s)\n", mpcp_strerror((mpcp_err_t)rc));
+    if (rc != MPCP_OK)
+        fprintf(stderr, "  error: release failed (%s): it stays in quarantine\n", mpcp_strerror((mpcp_err_t)rc));
     else printf("  It is no longer locked: scan it before opening anything inside.\n");
     dt3_log(cfg, "RELEASE", q->alias, NULL, NULL, &x, rc, out);
     return rc;
