@@ -33,6 +33,8 @@ jobs:
         run: ./delta-t --test
       - name: Loopback self-test
         run: timeout 600 ./delta-t --selftest
+      - name: Command line in scripts (pairing, transfers, server, exit statuses)
+        run: timeout 300 .github/scripts/cli-test.sh ./delta-t
       - name: Desktop app starts
         run: xvfb-run -a env DELTA_T_SMOKE=1 HOME="$RUNNER_TEMP/smoke" ./delta-t-gui
       - name: Network tests (namespaces, IPv4 + IPv6, firewalls)

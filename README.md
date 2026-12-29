@@ -62,9 +62,11 @@ It comes as a **desktop app** for Linux and Windows and as a **terminal program*
   - Secrets are kept in locked memory, codes are typed hidden, no core dumps, no ptrace by other processes (Linux), and all files Delta-T creates are private to you.
 - **Easy to drive:**
   - A desktop app: pick a contact, drop a file, press Send. People, Server, Inbox, Activity and Settings each have a tab.
-  - A numbered menu in the terminal; contacts are picked by number.
+  - A console in the terminal: modules in folders, with Tab completion, history and built-in help.
+  - Every module is also one command line for scripts, with JSON output and an exit status that says what went wrong.
+  - Errors name what failed, on what, the system's reason and its number, the error code and the line of source that reported it.
   - Files and folders are picked in your desktop's own file chooser window, or in a built-in terminal browser when there is no desktop (SSH, server).
-  - Settings are changed from the menu and saved.
+  - Settings are changed in the app or with `config/set`, and saved.
   - Received files go to your Downloads folder by default.
 - **Profiles:**
   - `default`: LAN or internet.
@@ -154,7 +156,7 @@ Start **Delta-T** from your app launcher or the Start menu. It opens with a shor
 - **Collect from a server.** For a paired contact with an address, **Collect** fetches what their server queued for you, oldest first: everything, or with the switch off only the oldest item. The bottom bar says when nothing is queued, or when the server does not answer.
 - **Contacts.** **Pair a device** walks both sides through pairing: one shows a code, the other types it, and both compare the safety code. **Add address** stores an address you send to with codes. **Edit** and **Remove** are next to the contact's name.
 - **Server.** **Start server** at the top of the tab. Under *Outbox*, pick a contact and use **Add files**, **Add folder**, or drop files on it: copies are queued for that contact, even while the server runs. The list shows what goes next. **Remove** takes an item out of the queue (it goes to the Trash). *Turned away* lists the connections the server refused. Everything you received appears under *Inbox*.
-- **Inbox, Activity, Settings.** These match the terminal menu, described below. *Activity* shows the transaction log, including what you queued and removed, and can verify its chain.
+- **Inbox, Activity, Settings.** These match the folders of the terminal program, described below. *Activity* shows the transaction log, including what you queued and removed, and can verify its chain.
 
 The bar at the bottom shows progress, speed and time left, with **Stop**. Its row of cells stands for the wire: one cell sweeps while Delta-T waits for the other side, the cells flicker while data flows, and they turn red after a failure. A stopped transfer resumes when you run it again. **Details** shows the full technical output.
 
@@ -162,24 +164,55 @@ The bar at the bottom shows progress, speed and time left, with **Stop**. Its ro
 
 ## Terminal program
 
-Run `delta-t` for the menu:
+Run `delta-t` for the console:
 
 ```
-1  Send a file or folder
-2  Receive
-3  Contacts & pairing
-4  Server mode
-5  Inbox & log
-6  Settings
-7  Self-test & benchmark
-q  Quit
+        /\
+       /  \
+      / /\ \      ######b.  #######  ##       ########   .###.        ########
+     / /  \ \     ##   `##b ##       ##          ##     ##' `##          ##
+    / / /\ \ \    ##    ##  #####    ##          ##    ##     ##  ###    ##
+   / / /__\ \ \   ##    ##  ##       ##          ##    #########         ##
+  / /________\ \  ##   ,##P ##       ##          ##    ##     ##         ##
+ /______________\ ######P'  #######  #######     ##    ##     ##         ##
+
+       =[ delta-t v5.0 - direct, encrypted, nobody in between    ]
++ -- --=[ 25 modules in 6 folders                                ]
+
+delta-t > use transfer/send
+delta-t transfer(send) > set TO alice
+TO => alice
+delta-t transfer(send) > set PATH ~/photos
+PATH => ~/photos
+delta-t transfer(send) > run
+[*] delta-t transfer/send ~/photos --to=alice
 ```
 
-Every screen takes a number or a letter; `q` goes back.
+Everything Delta-T does is a **module** in one of six folders:
+
+| folder | modules |
+|---|---|
+| `transfer/` | `send`, `recv`, `code` (make a one-time code) |
+| `contact/` | `list`, `invite`, `join` (the two sides of pairing), `add`, `address`, `remove` |
+| `server/` | `start`, `inbox`, `release`, `delete`, `offer` (put a copy in an outbox), `outbox` |
+| `log/` | `show`, `verify` |
+| `config/` | `show`, `set`, `unset` |
+| `system/` | `id`, `version`, `errors`, `test`, `bench` |
+
+| in the console | |
+|---|---|
+| `ls [FOLDER]`, `cd FOLDER`, `search WORD` | look around |
+| `use MODULE`, `back` | take a module, leave it; `use 3` takes number 3 of the last list |
+| `options`, `info` | what can be set, and what it means |
+| `set OPTION [VALUE]`, `unset OPTION` | without a value you pick it: a file, a contact, an item |
+| `run` | do it; the line it prints is the same thing as a command line |
+| `help`, `banner`, `exit` | |
+
+A whole command line works in the console too: `send ~/photos --to alice`. Tab completes commands, modules, options, contacts and paths; the arrow keys bring back earlier lines (on Windows, only the latter); Ctrl-C stops what is running, not the console.
 
 ### Picking files
 
-When you send, press **Enter** to pick a file or **d** to pick a folder. You can also type, paste or drag-and-drop a path.
+`send` without a path, and `set PATH` without a value, let you pick the file or folder. You can also type, paste or drag-and-drop a path.
 
 - **On a desktop** (X11 or Wayland), the system's own file chooser window opens: `zenity` (GNOME and most desktops), `kdialog` (KDE), `yad` or `qarma`, whichever is installed.
 - **Without a desktop**, or if none of those is installed, a built-in browser lists the folder in the terminal:
@@ -188,53 +221,40 @@ When you send, press **Enter** to pick a file or **d** to pick a folder. You can
   - `0` goes up, `~` goes home, `h` shows hidden files, `.` chooses the current folder, `q` cancels;
   - long folders are split into pages (`Enter`/`n`, `p`).
 
-No shell is involved: Delta-T starts the picker program directly, so it works the same under bash, zsh, fish or anything else. *Settings → File picker* switches to the terminal browser for good.
+No shell is involved: Delta-T starts the picker program directly, so it works the same under bash, zsh, fish or anything else. `delta-t config/set file_picker terminal` switches to the terminal browser for good.
 
 ### 1. Pair with someone you trust (once)
 
-Both run *Contacts & pairing → Pair*.
+```sh
+delta-t pair --invite
+delta-t pair --join 203.0.113.7
+```
 
-1. One person picks **Show a pairing code** and gives the code to the other person, face to face or over a secure messenger.
-2. The other person picks **Enter the code** and types it, with the first person's address.
+1. One person runs the first line and gives the code it shows to the other person, face to face or over a secure messenger.
+2. The other person runs the second line, with the first person's address, and types the code.
 3. Both screens show a **safety code**. Check they match: if they do, nobody sat in between.
 4. Each side names the contact and stores its address. A dynamic-DNS hostname works if the IP changes.
 
-From the command line:
-
-```sh
-./delta-t pair --invite
-./delta-t pair --join 203.0.113.7
-```
-
-If both of you are behind NAT without UPnP, the inviter also gives the joiner's address (`--invite --from ADDR`), so both sides punch through at once.
+If both of you are behind NAT without UPnP, the inviter also gives the joiner's address (`--invite --address ADDR`), so both sides punch through at once.
 
 ### 2. Send and receive
 
-**In the menu:**
-
-- **Send:** choose a contact by number (or type an IP or hostname), pick the file, press Enter.
-- **Receive:** press Enter to accept from any paired contact (or type one contact's number), confirm the folder, press Enter.
+```sh
+delta-t recv                                   # from any paired contact, into the download folder
+delta-t recv --from alice --out ~/incoming
+delta-t send ./photos --to alice
+delta-t send --to alice                        # pick the file
+delta-t send big.iso --to 203.0.113.7          # someone who is not paired: asks for a one-time code
+```
 
 **Paired contacts** need nothing else. **Anyone else** uses a one-time code:
 
 - The receiver presses Enter to make one (8 words) and tells it to the sender, face to face or over a secure messenger.
 - The sender types it (it is not shown on screen).
 - Either side can make the code; the other one types it.
-- If both peers are behind NAT without UPnP, the receiver also types the sender's address.
+- If both peers are behind NAT without UPnP, the receiver also gives the sender's address (`--from ADDR`).
 
-Received files go to the download folder: `~/Downloads` if it exists, otherwise `~/Delta-T/received`. Change it in *Settings*.
-
-**Command line:**
-
-```sh
-./delta-t recv
-./delta-t send ./photos --to alice
-./delta-t send --to alice
-./delta-t recv --psk-file psk.txt --out ~/incoming
-./delta-t send big.iso --to 203.0.113.7 --psk-file psk.txt
-```
-
-`send` without a path opens the file picker. `recv` without `--out` saves into the download folder.
+Received files go to the download folder: `~/Downloads` if it exists, otherwise `~/Delta-T/received`. Change it with `delta-t config/set download_dir DIR`.
 
 Addresses can be written `203.0.113.7`, `203.0.113.7:10000`, `host.example`, `2001:db8::7` or `[2001:db8::7]:10000`. A name with several addresses (IPv6 and IPv4) is tried on all of them at once; the first that answers is used.
 
@@ -250,7 +270,7 @@ No website needed. When it starts, Delta-T prints every address the other person
 - **INTERNET (STUN)**: your public IPv4 address as seen by a public STUN server (Google, Cloudflare).
   - They see only your IP and port, the same as a "what is my IP" website.
   - They never see your peer or your files.
-  - Turn it off in *Settings → Discovery*, with `stun = off`, `--no-stun` or the `stealth` profile. UPnP still works.
+  - Turn it off with `delta-t config/set stun off`, `--no-stun` or the `stealth` profile. UPnP still works.
 
 Send the right address to the other person yourself (face to face, a secure messenger). Paired contacts store it once.
 
@@ -267,7 +287,7 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 
 ### 3. Server mode
 
-`./delta-t serve`, or menu → *Server mode*, runs an always-on endpoint for your paired contacts.
+`delta-t serve` runs an always-on endpoint for your paired contacts.
 
 - **Who may connect.** The server needs the contact's identity *and* the address you stored for them. The contact needs your address. A packet from any other address is dropped before any key is tried, and the attempt is logged.
   - For IPv6 contacts the check is on their /64 network, because IPv6 hosts rotate the last part of their address (privacy addresses).
@@ -277,12 +297,12 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
   - it is never opened or unpacked automatically.
   - it gets that name and lock only after its hash matched. Until then it is `<name>.<random>.dtpart`, mode 0600, and
     the inbox neither lists nor releases it. The inbox lists only locked (mode 000) items.
-- **Releasing a file.** Use *Inbox & log* or `./delta-t inbox --release N`:
+- **Releasing a file.** `delta-t inbox` lists what arrived; `delta-t release N`, or `release CONTACT/NAME`, unlocks an item:
   - files are moved to `~/Delta-T/released/<alias>/` with mode 0600, never executable;
   - folders are unpacked there with the same safe extraction.
     If it fails or is stopped (Ctrl-C), what was unpacked is removed and the item stays in quarantine.
     An archive may hold up to 500,000 entries, 66 folders deep.
-- **A contact fetches from you.** Put files or folders in `~/Delta-T/outbox/<alias>/`, or add them under *Outbox* in the desktop app.
+- **A contact fetches from you.** `delta-t offer PATH --to CONTACT` puts a copy in `~/Delta-T/outbox/<alias>/`; so does *Outbox* in the desktop app.
   - When that contact runs `recv --from <server alias>`, it gets the oldest item. In the desktop app, *Receive → Collect from &lt;name&gt;'s server* gets all of them.
   - The item then moves to `outbox/<alias>/sent/`.
   - An empty outbox answers "nothing queued".
@@ -299,32 +319,122 @@ Delta-T also warns when the router's own internet address is private (carrier-gr
 `~/.config/mpcp/transfers.log` gets one line per event: time, event, contact, address, identity, file name, size, BLAKE2b hash, status. Each line also carries a chain value.
 
 ```sh
-./delta-t log --tail 50
-./delta-t log --verify
+delta-t log --tail 50
+delta-t log --verify
 ```
 
-`--verify` exits 3 if any line was changed or removed.
+`--verify` exits with 79 if any line was changed or removed.
+
+### 5. In scripts
+
+Every module is one command line: `delta-t FOLDER/MODULE [ARGUMENTS]`. `delta-t help` lists them, `delta-t help transfer/send` explains one.
+
+```sh
+if ! path=$(delta-t recv --from alice --quiet); then
+    echo "failed with status $?" >&2
+fi
+```
+
+- **`--quiet`** prints errors on stderr and nothing on stdout, or only where the file is (`recv`, `release`, `offer`). Modules that exist to print something, such as `log/show`, refuse it.
+- **`--json`** prints one JSON object a line on stdout; everything meant for people goes to stderr.
+- Neither ever asks a question: what is missing is an error. Without them, `delta-t` asks what it needs, also in a pipe.
+- **One-time codes** never go on the command line, where other programs could read them: `--psk-file FILE` takes the first line of a file, `--psk-file -` that of stdin. `delta-t code` makes one.
+
+```
+$ delta-t recv --from alice --json 2>/dev/null
+{"time":"2026-01-02T03:04:05Z","event":"address","kind":"lan","address":"192.0.2.2:10000","how":"eth0"}
+{"time":"2026-01-02T03:04:05Z","event":"ready","port":10000}
+{"time":"2026-01-02T03:04:09Z","event":"progress","doing":"recv","done":31457280,"total":60000000,"bytes_per_second":31457280}
+{"time":"2026-01-02T03:04:10Z","event":"recv","ok":true,"peer":"alice","address":"198.51.100.4:10000","identity":"9d96 a436 5514 aa42","name":"photo.raw","size":60000000,"blake2b":"8914a43c…","code":"MPCP_OK","note":""}
+{"time":"2026-01-02T03:04:10Z","event":"saved","path":"/home/me/Downloads/photo.raw"}
+{"time":"2026-01-02T03:04:10Z","event":"end","ok":true,"exit":0}
+```
+
+| event | when |
+|---|---|
+| `address`, `ready` | an address of this device; the port is open |
+| `progress` | once a second during a transfer |
+| `send`, `recv`, `pair`, `reject`, `tamper`, `release`, `delete` | what also goes into the log |
+| `saved`, `nothing` | where the file is; nothing was queued on the server |
+| `code`, `safety` | a code made here; the safety code of a pairing |
+| `contact`, `item`, `setting`, `log`, `id`, `version`, `module`, `meaning` | one line of a list |
+| `warning` | something to know that did not stop it |
+| `end` | always the last line; after an error it has all of it |
+
+**Pairing without a person.** `contact/invite` and `contact/join` print the event `safety` with this device's safety code, and then read the *other* device's code from stdin. Fetch that one over a channel you trust, such as SSH. If it differs, nothing is saved and the exit status is 79. A plain `y` is not accepted from a script.
+
+```sh
+delta-t contact/invite --name bob --json                        # prints the event "code"
+delta-t contact/join 203.0.113.7 --name alice --psk-file code --json
+```
+
+**Console scripts.** `delta-t console FILE`, or console commands on stdin, are done line by line without questions. The first error ends the script with its exit status, and the line number is shown. `#` starts a comment.
+
+`.github/scripts/cli-test.sh` is a complete example: two devices pair, send, serve and collect.
+
+### Errors
+
+```
+$ delta-t send notes.txt --to alice
+delta-t: transfer/send: notes.txt: No such file or directory
+         errno 2 (ENOENT), MPCP_ERR_IO (-5), Delta-T.c:12743
+$ echo $?
+66
+```
+
+The first line says which module failed, on what, and why. The second has the system's error, Delta-T's own code and the line of `Delta-T.c` that reported it. A `hint:` line follows when there is something to do about it. With `--json`, the event `end` has the same in the fields `where`, `message`, `errno`, `errno_name`, `code`, `source` and `hint`.
+
+The exit status follows BSD's `sysexits.h`; `delta-t errors` lists every status and code, `delta-t errors 75` explains one.
+
+| status | |
+|---|---|
+| 0 | done |
+| 64 | the command line is wrong |
+| 65 | a value is not usable: a weak or mistyped code |
+| 66 | a file or folder named is not there |
+| 67 | no such contact, or it is not paired |
+| 68 | an address could not be resolved |
+| 69 | the port is taken, no network, or the system lacks something |
+| 70 | a fault in Delta-T itself, or a failed self-test |
+| 71 | no memory, or the session could not be sandboxed |
+| 73 | no disk space, here or on the other side |
+| 74 | reading or writing failed |
+| 75 | no answer, or the other side stopped: try again |
+| 76 | the other side is not a matching Delta-T |
+| 77 | permission denied |
+| 78 | the settings or contacts file cannot be used |
+| 79 | data was forged or changed: someone may be interfering |
+| 130 | stopped with Ctrl-C or `kill` |
 
 ### Command-line reference
 
 ```
-delta-t                                  interactive menu
+delta-t                                  the console
+delta-t console FILE                     console commands from a file
+delta-t help [MODULE]
 delta-t send [PATH] --to PEER            file or folder; no PATH = pick one
 delta-t recv [--from PEER] [--out DIR]   default: any paired contact, into the download folder
-delta-t serve                            server mode
-delta-t pair [--invite [--from ADDR] | --join ADDR]
-delta-t contacts | id
-delta-t inbox [--release N [--into DIR] | --delete N]
-delta-t log [--verify] [--tail N]
-delta-t --test | --selftest | --bench
+delta-t code                             make a one-time code
+delta-t pair --invite [--address ADDR] | --join ADDR
+delta-t contacts                         contact/add, contact/address, contact/remove change them
+delta-t serve
+delta-t inbox | outbox
+delta-t release ITEM [--into DIR]        ITEM = its number, or CONTACT/NAME
+delta-t offer PATH --to CONTACT
+delta-t log [--tail N | --verify]
+delta-t config/show [KEY] | config/set KEY VALUE | config/unset KEY
+delta-t id | version | errors [CODE] | test [--full] | bench
 
-Options: --port N  --profile default|fast|stealth|lan  --timeout SECONDS
-         --psk-file FILE  --no-stun  --open-firewall
+For all:       --json | --quiet
+For sessions:  --port N  --profile default|fast|stealth|lan  --timeout SECONDS
+               --psk-file FILE  --no-stun  --open-firewall
 ```
+
+The command lines of earlier versions (`inbox --release N`, `--test`, `--selftest`, `--bench`, ...) still work.
 
 ### Configuration
 
-*Settings* in the menu covers the common options and saves them to `~/.config/mpcp/mpcp.conf`. The file can also be edited by hand: one `key = value` per line, `#` for comments. The `profile` line is applied first, and the other lines adjust it. `--profile` on the command line replaces the file's profile.
+`delta-t config/show` lists the settings, `config/set KEY VALUE` checks one and saves it to `~/.config/mpcp/mpcp.conf`, `config/unset KEY` goes back to the default. The file can also be edited by hand: one `key = value` per line, `#` for comments. The `profile` line is applied first, and the other lines adjust it. `--profile` on the command line replaces the file's profile.
 
 | key | meaning |
 |-----|---------|
@@ -362,7 +472,7 @@ Other files:
 - **Versions.** Both sides must run the same protocol version: 5 for transfers, 6 for pairing. An older peer is recognised and reported.
   - Pairing changed with version 6. A device with an older Delta-T cannot pair with a newer one: the newer one says so within seconds, the older one only when it gives up. Update both, then pair with a new code.
   - Contacts paired before stay valid, and transfers between older and newer devices work.
-- **Pairing.** Pairing is the one step a man-in-the-middle could target. Comparing the safety code defeats that, so do it. In the terminal the question defaults to *no*: only a typed `y` saves the contact.
+- **Pairing.** Pairing is the one step a man-in-the-middle could target. Comparing the safety code defeats that, so do it. In the terminal the question defaults to *no*: only a typed `y`, or the other device's safety code, saves the contact. A script has to give that code.
   - This holds even if the one in between knows the pairing code. Each device first commits to its key and a random number, and shows them only once it has the other's commitment. So nobody can search for values that make the two safety codes match: there is one blind guess per pairing, 1 in 1,000,000,000,000. Values that do not fit their commitment end the pairing.
   - Before version 6 the codes could be forced to match by someone who knew the pairing code. If you sent such a code over a channel that others could read, pair that contact again.
 - **Replays.** Each packet's counter is inside the encryption and accepted once. Each handshake carries the sender's clock time inside its signature, and a handshake older than one already seen from that key is refused. If a device's clock is set back, a long-running server refuses it until restarted; the error says so.
