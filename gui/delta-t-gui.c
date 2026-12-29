@@ -721,7 +721,7 @@ static int job_pair(job_t *j)
         mpcp_contact_t *ct = NULL;
         if (dt3_resolve_peer(j->peer, &peer, &ct) != 1) return MPCP_ERR_PARAM;
     }
-    return dt3_pair_connect(&g_wcfg, j->inviter, &peer, pk, &j->P, &j->seen);
+    return dt3_pair_connect(&g_wcfg, j->inviter, &peer, pk, j->inviter ? 0 : 180, &j->P, &j->seen);
 }
 
 static gboolean job_done(gpointer data);
@@ -735,7 +735,7 @@ static gpointer job_thread(gpointer data)
     case OP_FETCH: j->rc = job_fetch(j); break;
     case OP_PAIR: j->rc = job_pair(j); break;
     case OP_SERVER: j->rc = run_server(&g_wcfg); break;
-    case OP_RELEASE: j->rc = dt3_release(&g_wcfg, &j->item, j->path); break;
+    case OP_RELEASE: j->rc = dt3_release(&g_wcfg, &j->item, j->path, NULL, 0); break;
     case OP_SELFTEST: {
         int a = main_test(), b = run_selftest();
         j->rc = (a == 0 && b == 0) ? MPCP_OK : MPCP_ERR_IO;
@@ -3362,7 +3362,7 @@ static void settings_sync(void)
     mpcp_config_path(p, sizeof(p));
     path_set(st.conf_path, p);
     path_set(st.log_path, g_cfg.log_file);
-    snprintf(t, sizeof(t), "Delta-T 5.0, protocol version %u, pairing %u", DT3_VERSION, DT3_PAIR_VERSION);
+    snprintf(t, sizeof(t), "Delta-T " DT_VERSION ", protocol version %u, pairing %u", DT3_VERSION, DT3_PAIR_VERSION);
     label_text(st.conf, t);
     label_text(st.me, gtk_label_get_text(GTK_LABEL(pp.me)));
     st.syncing = false;
