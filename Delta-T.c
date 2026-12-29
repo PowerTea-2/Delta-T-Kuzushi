@@ -10588,7 +10588,7 @@ static bool dt3_outbox_next(const char *dir, char *out, size_t cap)
     struct dirent *de;
     bool found = false;
     time_t best = 0;
-    char bestname[256] = { 0 };
+    char bestname[300] = { 0 }; /* longer than any name */
     while ((de = readdir(d)) != NULL) {
         char p[1200];
         struct stat st;
