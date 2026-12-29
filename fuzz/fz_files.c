@@ -33,7 +33,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     FZ_QUIET((void)mpcp_config_load_file(&c, conf));
     FZ_CHECK(c.psk_len < sizeof(c.psk));
     fz_write_file(cont, part[1] ? part[1] : (const uint8_t *)"", len[1]);
-    FZ_QUIET(contacts_load());
+    FZ_QUIET((void)contacts_load());
     FZ_CHECK(contact_count >= 0 && contact_count <= MAX_CONTACTS);
     for (int i = 0; i < contact_count; i++) {
         FZ_CHECK(contact_alias_ok(contacts[i].alias));

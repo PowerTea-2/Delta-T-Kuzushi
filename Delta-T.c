@@ -36,6 +36,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sodium.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <sys/time.h>
@@ -62,6 +63,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sodium.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -91,6 +93,7 @@
 #define dt3_is_reparse(p) false /* lstat already sees links */
 #endif
 static bool g_ui_colour = false;
+static bool g_ui_err_colour = false; /* stderr may go elsewhere */
 static bool g_noninteractive = false; /* CLI mode: never prompt */
 static bool g_cli_open_fw = false;    /* CLI --open-firewall       */
 static bool g_dt3_gui = false;        /* desktop app: no terminal  */
@@ -142,6 +145,7 @@ static void ui_colour_init(void)
 #endif
     g_ui_colour = isatty(STDOUT_FILENO) && no_col == NULL && ui_no == NULL &&
                   term != NULL && strcmp(term, "dumb") != 0;
+    g_ui_err_colour = isatty(STDERR_FILENO) && no_col == NULL && ui_no == NULL && term != NULL && strcmp(term, "dumb") != 0;
 }
 
 static void ui_particle_burst(void)
@@ -263,7 +267,358 @@ typedef enum {
     MPCP_ERR_MIDDLE = -15, /* the lowest */
 } mpcp_err_t;
 
-extern const char *mpcp_strerror(mpcp_err_t err);
+const char *mpcp_strerror(mpcp_err_t err);
+
+/* ---------------------------------------------------------------------
+ * Errors.  Every place that fails notes what it tried, on what, and why
+ * (errno), and returns one of the codes above.  Whoever ends the operation
+ * shows that note, the way BSD programs do, and under it what a bug report
+ * or a script needs: errno, the code, and the source line that failed.
+ *
+ *   delta-t: send: open /srv/in: Permission denied
+ *            errno 13 (EACCES), MPCP_ERR_IO (-5), Delta-T.c:4312
+ * --------------------------------------------------------------------- */
+typedef enum { /* exit statuses: sysexits.h, and two of our own */
+    DT_EX_OK = 0,
+    DT_EX_USAGE = 64,
+    DT_EX_DATAERR = 65,
+    DT_EX_NOINPUT = 66,
+    DT_EX_NOUSER = 67,
+    DT_EX_NOHOST = 68,
+    DT_EX_UNAVAILABLE = 69,
+    DT_EX_SOFTWARE = 70,
+    DT_EX_OSERR = 71,
+    DT_EX_CANTCREAT = 73,
+    DT_EX_IOERR = 74,
+    DT_EX_TEMPFAIL = 75,
+    DT_EX_PROTOCOL = 76,
+    DT_EX_NOPERM = 77,
+    DT_EX_CONFIG = 78,
+    DT_EX_TAMPER = 79,
+    DT_EX_INTR = 130,
+} dt_ex_t;
+
+static const struct {
+    int ex;
+    const char *name, *text;
+} dt_exits[] = {
+    { DT_EX_OK, "EX_OK", "done" },
+    { DT_EX_USAGE, "EX_USAGE", "the command line is wrong" },
+    { DT_EX_DATAERR, "EX_DATAERR", "a value given is not usable (a weak or mistyped code)" },
+    { DT_EX_NOINPUT, "EX_NOINPUT", "a file or folder named is not there" },
+    { DT_EX_NOUSER, "EX_NOUSER", "no such contact, or it is not paired" },
+    { DT_EX_NOHOST, "EX_NOHOST", "an address could not be resolved" },
+    { DT_EX_UNAVAILABLE, "EX_UNAVAILABLE", "the port is taken, no network, or the system lacks something" },
+    { DT_EX_SOFTWARE, "EX_SOFTWARE", "a fault in Delta-T itself, or a failed self-test" },
+    { DT_EX_OSERR, "EX_OSERR", "no memory, or the session could not be sandboxed" },
+    { DT_EX_CANTCREAT, "EX_CANTCREAT", "no disk space, here or on the other side" },
+    { DT_EX_IOERR, "EX_IOERR", "reading or writing failed" },
+    { DT_EX_TEMPFAIL, "EX_TEMPFAIL", "no answer, or the other side stopped: try again" },
+    { DT_EX_PROTOCOL, "EX_PROTOCOL", "the other side is not a matching Delta-T" },
+    { DT_EX_NOPERM, "EX_NOPERM", "permission denied" },
+    { DT_EX_CONFIG, "EX_CONFIG", "the settings or contacts file cannot be used" },
+    { DT_EX_TAMPER, "EX_TAMPER", "data was forged or changed: someone may be interfering" },
+    { DT_EX_INTR, "SIGINT", "stopped with Ctrl-C or kill" },
+};
+
+static const struct {
+    mpcp_err_t rc;
+    const char *name;
+    dt_ex_t ex;
+    const char *text, *hint;
+} mpcp_errs[] = {
+    { MPCP_OK, "MPCP_OK", DT_EX_OK, "ok", NULL },
+    { MPCP_ERR_PARAM, "MPCP_ERR_PARAM", DT_EX_USAGE, "bad parameter", NULL },
+    { MPCP_ERR_ENTROPY, "MPCP_ERR_ENTROPY", DT_EX_DATAERR, "PSK below minimum entropy",
+      "let Delta-T make the code: 8 words = 64 bits" },
+    { MPCP_ERR_CRYPTO, "MPCP_ERR_CRYPTO", DT_EX_TAMPER, "cryptographic failure", NULL },
+    { MPCP_ERR_ALLOC, "MPCP_ERR_ALLOC", DT_EX_OSERR, "memory allocation failure", NULL },
+    { MPCP_ERR_IO, "MPCP_ERR_IO", DT_EX_IOERR, "I/O error", NULL },
+    { MPCP_ERR_TIMEOUT, "MPCP_ERR_TIMEOUT", DT_EX_TEMPFAIL, "timeout",
+      "is Delta-T still running there, and reachable?" },
+    { MPCP_ERR_TRIPWIRE, "MPCP_ERR_TRIPWIRE", DT_EX_TAMPER, "tripwire - interception detected",
+      "a flood of forged packets or a changed path: possible interception; the keys were wiped" },
+    { MPCP_ERR_PROTO, "MPCP_ERR_PROTO", DT_EX_PROTOCOL, "protocol violation",
+      "both sides must run the same Delta-T version" },
+    { MPCP_ERR_UNSUPPORTED, "MPCP_ERR_UNSUPPORTED", DT_EX_UNAVAILABLE, "kernel feature unsupported", NULL },
+    { MPCP_ERR_NAT, "MPCP_ERR_NAT", DT_EX_UNAVAILABLE, "NAT traversal failed",
+      "forward the UDP port on one router, or use IPv6" },
+    { MPCP_ERR_ABORTED, "MPCP_ERR_ABORTED", DT_EX_TEMPFAIL, "the other side stopped the transfer",
+      "run the same transfer again to resume" },
+    { MPCP_ERR_NOSPACE, "MPCP_ERR_NOSPACE", DT_EX_CANTCREAT, "not enough free disk space on the receiving side",
+      "free some space there, or send less at once (some space always stays free)" },
+    { MPCP_ERR_CONFINE, "MPCP_ERR_CONFINE", DT_EX_OSERR, "the session could not be sandboxed", NULL },
+    { MPCP_ERR_VERSION, "MPCP_ERR_VERSION", DT_EX_PROTOCOL,
+      "the other device runs a different Delta-T version, or is not pairing",
+      "update Delta-T on both devices, then pair again with a new code" },
+    { MPCP_ERR_MIDDLE, "MPCP_ERR_MIDDLE", DT_EX_TAMPER,
+      "the other device changed its values midway - someone may be in between",
+      "nothing was saved: pair again with a new code, over a channel you trust" },
+};
+#define MPCP_NERRS (sizeof(mpcp_errs) / sizeof(mpcp_errs[0]))
+
+const char *mpcp_strerror(mpcp_err_t err)
+{
+    for (size_t i = 0; i < MPCP_NERRS; i++)
+        if (mpcp_errs[i].rc == err) return mpcp_errs[i].text;
+    return "unknown error";
+}
+
+static const char *mpcp_errname(int rc)
+{
+    for (size_t i = 0; i < MPCP_NERRS; i++)
+        if ((int)mpcp_errs[i].rc == rc) return mpcp_errs[i].name;
+    return "?";
+}
+
+static const char *dt_exname(int ex)
+{
+    for (size_t i = 0; i < sizeof(dt_exits) / sizeof(dt_exits[0]); i++)
+        if (dt_exits[i].ex == ex) return dt_exits[i].name;
+    return "?";
+}
+
+/* The same names and words on every system, whatever its C library says. */
+static const struct {
+    int e;
+    const char *name, *text;
+} dt_errnos[] = {
+#define X(e, text) { e, #e, text }
+    X(EPERM, "Operation not permitted"), X(ENOENT, "No such file or directory"),
+    X(EINTR, "Interrupted system call"), X(EIO, "Input/output error"),
+    X(EBADF, "Bad file descriptor"), X(EAGAIN, "Resource temporarily unavailable"),
+    X(ENOMEM, "Cannot allocate memory"), X(EACCES, "Permission denied"),
+    X(EBUSY, "Device or resource busy"), X(EEXIST, "File exists"),
+    X(EXDEV, "Cross-device link"), X(ENOTDIR, "Not a directory"),
+    X(EISDIR, "Is a directory"), X(EINVAL, "Invalid argument"),
+    X(ENFILE, "Too many open files in system"), X(EMFILE, "Too many open files"),
+    X(EFBIG, "File too large"), X(ENOSPC, "No space left on device"),
+    X(ESPIPE, "Illegal seek"), X(EROFS, "Read-only file system"),
+    X(EMLINK, "Too many links"), X(EPIPE, "Broken pipe"),
+    X(ENAMETOOLONG, "File name too long"), X(ENOSYS, "Function not implemented"),
+    X(ENOTEMPTY, "Directory not empty"), X(EILSEQ, "Illegal byte sequence"),
+    X(ELOOP, "Too many levels of symbolic links"),
+    X(EMSGSIZE, "Message too long"), X(EAFNOSUPPORT, "Address family not supported"),
+    X(EADDRINUSE, "Address already in use"), X(EADDRNOTAVAIL, "Cannot assign requested address"),
+    X(ENETDOWN, "Network is down"), X(ENETUNREACH, "Network is unreachable"),
+    X(ECONNABORTED, "Connection aborted"), X(ECONNRESET, "Connection reset by peer"),
+    X(ENOBUFS, "No buffer space available"), X(ETIMEDOUT, "Connection timed out"),
+    X(ECONNREFUSED, "Connection refused"), X(EHOSTUNREACH, "No route to host"),
+    X(EOPNOTSUPP, "Operation not supported"),
+#ifdef EDQUOT
+    X(EDQUOT, "Disk quota exceeded"),
+#endif
+#ifdef ESTALE
+    X(ESTALE, "Stale file handle"),
+#endif
+#ifdef ENOTCONN
+    X(ENOTCONN, "Socket is not connected"),
+#endif
+#undef X
+};
+
+static const char *dt_errname(int e)
+{
+    for (size_t i = 0; i < sizeof(dt_errnos) / sizeof(dt_errnos[0]); i++)
+        if (dt_errnos[i].e == e) return dt_errnos[i].name;
+    return "?";
+}
+
+static const char *dt_strerror(int e)
+{
+    for (size_t i = 0; i < sizeof(dt_errnos) / sizeof(dt_errnos[0]); i++)
+        if (dt_errnos[i].e == e) return dt_errnos[i].text;
+    return strerror(e);
+}
+
+typedef struct { /* why the last operation of this thread failed; rc 0 = nothing noted */
+    int rc, err, line, ex;
+    char text[480], hint[400];
+} dt3_cause_t;
+
+static _Thread_local dt3_cause_t g_cause;
+
+#ifdef _WIN32 /* __USE_MINGW_ANSI_STDIO: %zu and the like work */
+#define DT_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))
+#else
+#define DT_PRINTF(f, a) __attribute__((format(printf, f, a)))
+#endif
+static volatile sig_atomic_t g_dt3_interrupted;
+static atomic_bool g_ui_bar;       /* a progress bar is on the line the cursor is in */
+
+static size_t dt3_utf8_next(const uint8_t *p, size_t n, uint32_t *cp);
+static bool dt3_cp_unsafe(uint32_t c);
+
+/* s in place, as far as it is harmless to print: a file's name may hold
+ * anything, escape sequences included.  Line ends stay, or not. */
+static void dt_printable(char *s, bool lines)
+{
+    size_t n = strlen(s), j = 0;
+    for (size_t i = 0; i < n;) {
+        uint32_t cp = 0;
+        size_t l = dt3_utf8_next((const uint8_t *)s + i, n - i, &cp);
+        if (l == 0 || (dt3_cp_unsafe(cp) && !(lines && cp == '\n'))) s[j++] = l && cp == '\n' ? ' ' : '_';
+        else memmove(s + j, s + i, l), j += l;
+        i += l ? l : 1;
+    }
+    s[j] = '\0';
+}
+
+/* Note why this fails and return rc.  err: errno, or 0 if it says nothing. */
+DT_PRINTF(4, 5) static int dt3_fail(int line, int rc, int err, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    memset(&g_cause, 0, sizeof(g_cause));
+    (void)vsnprintf(g_cause.text, sizeof(g_cause.text), fmt, ap);
+    va_end(ap);
+    dt_printable(g_cause.text, false);
+    g_cause.rc = rc;
+    g_cause.err = err;
+    g_cause.line = line;
+    errno = err;
+    return rc;
+}
+#define DT3_SYS(rc, ...) dt3_fail(__LINE__, rc, errno, __VA_ARGS__)
+#define DT3_ERR(rc, ...) dt3_fail(__LINE__, rc, 0, __VA_ARGS__)
+
+/* ... with an exit status of its own. */
+static int dt3_as(dt_ex_t ex, int rc)
+{
+    g_cause.ex = (int)ex;
+    return rc;
+}
+
+/* ... and what to do about it. */
+DT_PRINTF(1, 2) static void dt3_hint(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g_cause.hint, sizeof(g_cause.hint), fmt, ap);
+    va_end(ap);
+    dt_printable(g_cause.hint, true);
+}
+
+/* The note for rc, if there is one. */
+static dt3_cause_t dt3_cause(int rc)
+{
+    dt3_cause_t c = { .rc = rc };
+    if (rc != MPCP_OK && g_cause.rc == rc) c = g_cause;
+    for (size_t i = 0; i < MPCP_NERRS; i++) {
+        if ((int)mpcp_errs[i].rc != rc) continue;
+        if (!c.ex) c.ex = (int)mpcp_errs[i].ex;
+        if (!c.text[0]) snprintf(c.text, sizeof(c.text), "%s", mpcp_errs[i].text);
+        if (!c.hint[0] && mpcp_errs[i].hint) snprintf(c.hint, sizeof(c.hint), "%s", mpcp_errs[i].hint);
+    }
+    return c;
+}
+
+/* "open /srv/in: Permission denied" */
+static const char *dt3_why(int rc, char *out, size_t cap)
+{
+    const dt3_cause_t c = dt3_cause(rc);
+    snprintf(out, cap, "%s%s%s", c.text, c.err ? ": " : "", c.err ? dt_strerror(c.err) : "");
+    return out;
+}
+
+/* The exit status for rc.  What the system said narrows "I/O error" down. */
+static int dt_exit_status(int rc)
+{
+    const dt3_cause_t c = dt3_cause(rc);
+    if (rc == MPCP_OK) return DT_EX_OK;
+    if (g_dt3_interrupted) return DT_EX_INTR;
+    if (rc != MPCP_ERR_IO || c.ex != DT_EX_IOERR) return c.ex ? c.ex : DT_EX_SOFTWARE;
+    switch (c.err) {
+    case ENOENT:
+    case ENOTDIR: return DT_EX_NOINPUT;
+    case EACCES:
+    case EPERM:
+    case EROFS: return DT_EX_NOPERM;
+    case ENOSPC:
+#ifdef EDQUOT
+    case EDQUOT:
+#endif
+    case EFBIG: return DT_EX_CANTCREAT;
+    case EADDRINUSE:
+    case EADDRNOTAVAIL:
+    case ENETDOWN:
+    case ENETUNREACH: return DT_EX_UNAVAILABLE;
+    case ENOMEM:
+    case EMFILE:
+    case ENFILE: return DT_EX_OSERR;
+    default: return DT_EX_IOERR;
+    }
+}
+
+/* One message on stderr, BSD style: "delta-t: where: [warning: ]text".
+ * Further lines of the text are indented under it. */
+static void dt_say(const char *where, bool warning, const char *text)
+{
+    char out[2048];
+    const char *a = g_ui_err_colour ? (warning ? C_GOLD : C_ROSE) : "", *z = g_ui_err_colour ? C_RESET : "";
+    int n = snprintf(out, sizeof(out), "%sdelta-t:%s %s%s%s", a, z, where, *where ? ": " : "", warning ? "warning: " : "");
+    size_t j = n > 0 ? (size_t)n : 0;
+    for (const char *p = text; *p && j + 12 < sizeof(out); p++) {
+        out[j++] = *p;
+        if (*p == '\n') memset(out + j, ' ', 9), j += 9;
+    }
+    out[j++] = '\n';
+    if (atomic_exchange(&g_ui_bar, false)) putchar('\n');
+    fflush(stdout);
+    fwrite(out, 1, j, stderr);
+    fflush(stderr);
+}
+
+DT_PRINTF(2, 3) static void dt_warnx(const char *where, const char *fmt, ...)
+{
+    char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    dt_printable(text, true);
+    dt_say(where, true, text);
+}
+
+/* ... ending in what the system said (errno). */
+DT_PRINTF(2, 3) static void dt_warn(const char *where, const char *fmt, ...)
+{
+    const int e = errno;
+    char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    dt_printable(text, false);
+    size_t l = strlen(text);
+    snprintf(text + l, sizeof(text) - l, ": %s (errno %d, %s)", dt_strerror(e), e, dt_errname(e));
+    dt_say(where, true, text);
+}
+
+/* A warning about something that failed with rc and left a note. */
+static void dt_warn_rc(const char *where, int rc)
+{
+    char why[600];
+    const dt3_cause_t c = dt3_cause(rc);
+    dt3_why(rc, why, sizeof(why));
+    if (c.err) dt_warnx(where, "%s (errno %d, %s)", why, c.err, dt_errname(c.err));
+    else dt_warnx(where, "%s", why);
+}
+
+/* The error that ended an operation, whole: see the top of this section. */
+static void mpcp_perror(const char *where, int rc)
+{
+    const dt3_cause_t c = dt3_cause(rc);
+    char text[1600], why[600];
+    dt3_why(rc, why, sizeof(why));
+    int n = snprintf(text, sizeof(text), "%s\n", why);
+    if (c.err) n += snprintf(text + n, sizeof(text) - (size_t)n, "errno %d (%s), ", c.err, dt_errname(c.err));
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "%s (%d)", mpcp_errname(rc), rc);
+    if (c.line) n += snprintf(text + n, sizeof(text) - (size_t)n, ", Delta-T.c:%d", c.line);
+    if (c.hint[0]) snprintf(text + n, sizeof(text) - (size_t)n, "\nhint: %s", c.hint);
+    dt_say(where, false, text);
+}
+
 #define MPCP_PSK_MAX 256u
 #define MPCP_PSK_FLOOR 60u /* bits; with Argon2id on top, out of reach of guessing */
 
@@ -498,71 +853,9 @@ static int xml_extract(const char *xml, const char *tag,
 int mpcp_crypto_init(void)
 {
     if (sodium_init() < 0) {
-        fprintf(stderr, "[crypto] sodium_init() failed\n");
-        return MPCP_ERR_CRYPTO;
+        return DT3_ERR(MPCP_ERR_CRYPTO, "sodium_init() failed: no usable source of random numbers");
     }
     return MPCP_OK;
-}
-
-const char *mpcp_strerror(mpcp_err_t err)
-{
-    switch (err) {
-    case MPCP_OK: return "ok";
-    case MPCP_ERR_PARAM: return "bad parameter";
-    case MPCP_ERR_ENTROPY: return "PSK below minimum entropy";
-    case MPCP_ERR_CRYPTO: return "cryptographic failure";
-    case MPCP_ERR_ALLOC: return "memory allocation failure";
-    case MPCP_ERR_IO: return "I/O error";
-    case MPCP_ERR_TIMEOUT: return "timeout";
-    case MPCP_ERR_TRIPWIRE: return "tripwire - interception detected";
-    case MPCP_ERR_PROTO: return "protocol violation";
-    case MPCP_ERR_UNSUPPORTED: return "kernel feature unsupported";
-    case MPCP_ERR_NAT: return "NAT traversal failed";
-    case MPCP_ERR_ABORTED: return "the other side stopped the transfer";
-    case MPCP_ERR_NOSPACE: return "not enough free disk space on the receiving side";
-    case MPCP_ERR_CONFINE: return "the session could not be sandboxed";
-    case MPCP_ERR_VERSION: return "the other device runs a different Delta-T version, or is not pairing";
-    case MPCP_ERR_MIDDLE: return "the other device changed its values midway - someone may be in between";
-    default: return "unknown error";
-    }
-}
-
-static void mpcp_perror(const char *stage, int rc)
-{
-    if (g_ui_colour)
-        fprintf(stderr, "\n  %s" GLYPH_FAIL " error [%s]:%s %s\n",
-                C_ROSE, stage, C_RESET, mpcp_strerror((mpcp_err_t)rc));
-    else
-        fprintf(stderr, "\n  error [%s]: %s\n", stage, mpcp_strerror((mpcp_err_t)rc));
-    const char *hint = NULL;
-    const char *icon = GLYPH_ARR;
-    switch ((mpcp_err_t)rc) {
-    case MPCP_ERR_ENTROPY: hint = "let Delta-T generate the code (8 words = 64 bits)"; break;
-    case MPCP_ERR_CRYPTO: hint = "the file hash did not match or a packet was forged - nothing was kept as valid"; break;
-    case MPCP_ERR_TIMEOUT: hint = "the peer stopped answering - is it still running and reachable?"; break;
-    case MPCP_ERR_PROTO: hint = "unexpected packet - both sides must run the same Delta-T version"; break;
-    case MPCP_ERR_TRIPWIRE:
-        hint = "forged-packet flood or path change - possible interception; keys wiped";
-        icon = GLYPH_SKULL;
-        break;
-    case MPCP_ERR_NAT: hint = "no direct path - forward the UDP port on one router, or use IPv6"; break;
-    case MPCP_ERR_ABORTED: hint = "they cancelled it - run the same transfer again to resume"; break;
-    case MPCP_ERR_NOSPACE: hint = "free some space there, or send less at once (some space always stays free)"; break;
-    case MPCP_ERR_IO: hint = "check the path exists, the disk has space and you have permission"; break;
-    case MPCP_ERR_ALLOC: hint = "out of memory"; break;
-    case MPCP_ERR_UNSUPPORTED: hint = "this system lacks a needed feature"; break;
-    case MPCP_ERR_PARAM: hint = "invalid input"; break;
-    case MPCP_ERR_VERSION: hint = "update Delta-T on both devices, then pair again with a new code"; break;
-    case MPCP_ERR_MIDDLE: hint = "nothing was saved - pair again with a new code, over a channel you trust"; break;
-    default: break;
-    }
-    if (hint) {
-        if (g_ui_colour)
-            fprintf(stderr, "  %s%s hint:%s  %s\n", C_GOLD, icon, C_RESET, hint);
-        else
-            fprintf(stderr, "  hint:  %s\n", hint);
-    }
-    fprintf(stderr, "\n");
 }
 
 /* 256 words = exactly 8 bits per word. */
@@ -715,6 +1008,7 @@ static const char *const legacy_keys[] = {
     "ring_depth", "timing_core_id", NULL
 };
 
+/* 0 = applied, 1 = no such key, -1 = not a value for it. */
 static int apply_kv(mpcp_config_t *cfg, const char *key, const char *val)
 {
 #define BOOL_KEY(name, field)                \
@@ -747,8 +1041,8 @@ static int apply_kv(mpcp_config_t *cfg, const char *key, const char *val)
         return 0;
     }
     if (!strcmp(key, "psk")) {
-        fprintf(stderr, "[config] 'psk' is no longer read from the config file (plaintext secret):\n"
-                        "         pair with the contact, or use --psk-file. Remove the line.\n");
+        dt_warnx("config", "'psk' is no longer read from the config file (plaintext secret):\n"
+                           "pair with the contact, or use --psk-file. Remove the line.");
         return 0;
     }
     UINT_KEY("psk_min_entropy", psk_min_entropy)
@@ -790,8 +1084,7 @@ static int apply_kv(mpcp_config_t *cfg, const char *key, const char *val)
 #undef STR_KEY
     for (size_t i = 0; legacy_keys[i]; i++)
         if (!strcmp(key, legacy_keys[i])) return 0;
-    fprintf(stderr, "[config] unknown key '%s' - ignored\n", key);
-    return 0;
+    return 1;
 }
 
 int mpcp_config_load_file(mpcp_config_t *cfg, const char *path)
@@ -799,8 +1092,7 @@ int mpcp_config_load_file(mpcp_config_t *cfg, const char *path)
     FILE *f = fopen(path, "r");
     if (!f) {
         if (errno == ENOENT) return MPCP_OK;
-        fprintf(stderr, "[config] cannot open %s: %s\n", path, strerror(errno));
-        return MPCP_ERR_IO;
+        return dt3_as(DT_EX_CONFIG, DT3_SYS(MPCP_ERR_IO, "open %s", path));
     }
     char line[1024];
     int lineno = 0;
@@ -812,7 +1104,7 @@ int mpcp_config_load_file(mpcp_config_t *cfg, const char *path)
         *eq = '\0';
         if (strcmp(strip(s), "profile") != 0 || cfg->profile_locked) continue;
         if (mpcp_profile_apply(cfg, strip(eq + 1)) != 0)
-            fprintf(stderr, "[config] unknown profile '%s' - using %s\n", strip(eq + 1), cfg->profile);
+            dt_warnx("config", "%s: unknown profile '%s' - using %s", path, strip(eq + 1), cfg->profile);
     }
     rewind(f);
     while (fgets(line, sizeof(line), f)) {
@@ -821,16 +1113,18 @@ int mpcp_config_load_file(mpcp_config_t *cfg, const char *path)
         if (*s == '\0' || *s == '#') continue;
         char *eq = strchr(s, '=');
         if (!eq) {
-            fprintf(stderr, "[config] line %d: no '=' found - skipped\n", lineno);
+            dt_warnx("config", "%s:%d: no '=' in this line - skipped", path, lineno);
             continue;
         }
         *eq = '\0';
         char *key = strip(s);
         char *val = strip(eq + 1);
-        if (apply_kv(cfg, key, val) != 0)
-            fprintf(stderr, "[config] line %d: invalid value for '%s'\n", lineno, key);
+        int r = apply_kv(cfg, key, val);
+        if (r > 0) dt_warnx("config", "%s:%d: unknown key '%s' - ignored", path, lineno, key);
+        else if (r < 0) dt_warnx("config", "%s:%d: '%s' is not a value for %s - ignored", path, lineno, val, key);
     }
     sodium_memzero(line, sizeof(line));
+    if (ferror(f)) dt_warn("config", "read %s", path);
     fclose(f);
     return MPCP_OK;
 }
@@ -850,11 +1144,22 @@ int mpcp_config_load_default(mpcp_config_t *cfg)
 
 static int mkdir_p(const char *path);
 
+/* Close f and put it, whole and on the disk, in the place of path.  ok:
+ * false = what was to go in it is incomplete: only clean up. */
+static bool dt3_replace(FILE *f, const char *tmp, const char *path, bool ok)
+{
+    if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0)) (void)DT3_SYS(MPCP_ERR_IO, "write %s", tmp), ok = false;
+    if (fclose(f) != 0 && ok) (void)DT3_SYS(MPCP_ERR_IO, "write %s", tmp), ok = false;
+    if (ok && rename(tmp, path) != 0) (void)DT3_SYS(MPCP_ERR_IO, "rename %s to %s", tmp, path), ok = false;
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
 /* Set (value != NULL) or remove (value == NULL) one key in the config file,
  * keeping every other line and comment.  Written atomically, mode 0600. */
 static int mpcp_config_set_in(const char *path, const char *key, const char *value)
 {
-    if (value && strpbrk(value, "\r\n")) return MPCP_ERR_PARAM;
+    if (value && strpbrk(value, "\r\n")) return DT3_ERR(MPCP_ERR_PARAM, "%s: a value is one line", key);
     char dir[512], tmp[600];
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
@@ -867,10 +1172,17 @@ static int mpcp_config_set_in(const char *path, const char *key, const char *val
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!out) {
+        (void)DT3_SYS(MPCP_ERR_IO, "create %s", tmp);
         if (fd >= 0) close(fd);
         return MPCP_ERR_IO;
     }
     FILE *in = fopen(path, "r");
+    if (!in && errno != ENOENT) { /* there is one: do not replace what cannot be read */
+        (void)DT3_SYS(MPCP_ERR_IO, "open %s", path);
+        fclose(out);
+        unlink(tmp);
+        return MPCP_ERR_IO;
+    }
     bool done = false, line_start = true;
     char line[1024];
     while (in && fgets(line, sizeof(line), in)) {
@@ -890,24 +1202,18 @@ static int mpcp_config_set_in(const char *path, const char *key, const char *val
         fputs(line, out);
     }
     if (!line_start) fputc('\n', out); /* last line had no line ending */
+    bool ok = !in || !ferror(in);
+    if (!ok) (void)DT3_SYS(MPCP_ERR_IO, "read %s", path);
     if (in) fclose(in);
     if (value && !done) fprintf(out, "%s = %s\n", key, value);
-    bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
-    ok = (fclose(out) == 0) && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return MPCP_ERR_IO;
-    }
-    return MPCP_OK;
+    return dt3_replace(out, tmp, path, ok) ? MPCP_OK : MPCP_ERR_IO;
 }
 
 static int mpcp_config_set(const char *key, const char *value)
 {
     char path[512];
     mpcp_config_path(path, sizeof(path));
-    int rc = mpcp_config_set_in(path, key, value);
-    if (rc != MPCP_OK) fprintf(stderr, "  warning: could not save %s to %s\n", key, path);
-    return rc;
+    return mpcp_config_set_in(path, key, value);
 }
 
 double mpcp_psk_entropy(const char *psk, size_t len)
@@ -969,18 +1275,12 @@ double mpcp_psk_entropy(const char *psk, size_t len)
 
 int mpcp_config_check_psk(const mpcp_config_t *cfg)
 {
-    if (cfg->psk_len == 0) {
-        return MPCP_ERR_ENTROPY;
-    }
+    if (cfg->psk_len == 0) return DT3_ERR(MPCP_ERR_ENTROPY, "the one-time code is empty");
     double h = mpcp_psk_entropy(cfg->psk, cfg->psk_len);
     /* a config file may ask for more, never for less than 60 bits */
     uint32_t min = cfg->psk_min_entropy > MPCP_PSK_FLOOR ? cfg->psk_min_entropy : MPCP_PSK_FLOOR;
     if (h < (double)min) {
-        fprintf(stderr,
-                "  That code is only %.0f bits strong (minimum %u) - or it was mistyped.\n"
-                "  Let Delta-T make one: 8 words = 64 bits.\n",
-                h, min);
-        return MPCP_ERR_ENTROPY;
+        return DT3_ERR(MPCP_ERR_ENTROPY, "the one-time code is only %.0f bits strong (minimum %u) - or it was mistyped", h, min);
     }
     return MPCP_OK;
 }
@@ -1008,9 +1308,7 @@ int mpcp_generate_psk(char *out, size_t out_size)
         pos += wlen;
     }
     buf[pos] = '\0';
-    if (pos + 1 > out_size) {
-        return MPCP_ERR_PARAM;
-    }
+    if (pos + 1 > out_size) return DT3_ERR(MPCP_ERR_PARAM, "no room for a one-time code");
     memcpy(out, buf, pos + 1);
     return MPCP_OK;
 }
@@ -1019,7 +1317,7 @@ static int key_path(const char *keydir, const char *filename,
                     char *buf, size_t buf_size)
 {
     int n = snprintf(buf, buf_size, "%s/%s", keydir, filename);
-    if (n < 0 || (size_t)n >= buf_size) return MPCP_ERR_PARAM;
+    if (n < 0 || (size_t)n >= buf_size) return DT3_ERR(MPCP_ERR_PARAM, "%s/%s: path too long", keydir, filename);
     return MPCP_OK;
 }
 
@@ -1027,8 +1325,9 @@ static size_t dt3_path_root(const char *p);
 
 static int mkdir_p(const char *path)
 {
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    char tmp[PATH_MAX];
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s", path) >= sizeof(tmp))
+        return DT3_ERR(MPCP_ERR_IO, "mkdir %.60s...: path too long", path);
 #ifdef _WIN32
     dt_slashes(tmp);
 #endif
@@ -1037,11 +1336,11 @@ static int mkdir_p(const char *path)
     for (char *p = tmp + (root > 1 ? root : 1); *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return MPCP_ERR_IO;
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return DT3_SYS(MPCP_ERR_IO, "mkdir %s", tmp);
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return MPCP_ERR_IO;
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return DT3_SYS(MPCP_ERR_IO, "mkdir %s", tmp);
     return MPCP_OK;
 }
 
@@ -1049,43 +1348,40 @@ static int write_key_file(const char *path, mode_t mode,
                           const uint8_t *data, size_t len)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
-    if (fd < 0) {
-        fprintf(stderr, "[keygen] open %s: %s\n", path, strerror(errno));
-        return MPCP_ERR_IO;
-    }
+    if (fd < 0) return DT3_SYS(MPCP_ERR_IO, "open %s", path);
 #ifndef _WIN32
     (void)fchmod(fd, mode); /* a file that already existed keeps its old mode otherwise */
 #endif
     ssize_t written = write(fd, data, len);
-    if (close(fd) != 0 || written != (ssize_t)len) {
-        fprintf(stderr, "[keygen] write %s: short write\n", path);
+    if (written < 0) {
+        (void)DT3_SYS(MPCP_ERR_IO, "write %s", path);
+        close(fd);
         return MPCP_ERR_IO;
     }
+    if (close(fd) != 0) return DT3_SYS(MPCP_ERR_IO, "write %s", path);
+    if (written != (ssize_t)len) return DT3_ERR(MPCP_ERR_IO, "write %s: %zd of %zu bytes written", path, written, len);
     return MPCP_OK;
 }
 
 static int read_key_file(const char *path, uint8_t *buf, size_t len)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        fprintf(stderr, "[keygen] open %s: %s\n", path, strerror(errno));
-        return MPCP_ERR_IO;
-    }
+    if (fd < 0) return DT3_SYS(MPCP_ERR_IO, "open %s", path);
 #ifndef _WIN32
     struct stat st;
     if (len == crypto_sign_SECRETKEYBYTES && fstat(fd, &st) == 0 && (st.st_mode & 077)) {
         /* like ssh: a secret key others can read is not private any more */
-        fprintf(stderr, "  warning: %s was readable by other users - made private (0600).\n"
-                        "           If others use this machine, pair your contacts again.\n", path);
+        dt_warnx("key", "%s was readable by other users - made private (0600).\n"
+                        "If others use this machine, pair your contacts again.", path);
         (void)fchmod(fd, 0600);
     }
 #endif
     ssize_t n = read(fd, buf, len);
+    if (n < 0) (void)DT3_SYS(MPCP_ERR_IO, "read %s", path);
     close(fd);
-    if (n != (ssize_t)len) {
-        fprintf(stderr, "[keygen] read %s: expected %zu got %zd\n", path, len, n);
-        return MPCP_ERR_IO;
-    }
+    if (n < 0) return MPCP_ERR_IO;
+    if (n != (ssize_t)len)
+        return DT3_ERR(MPCP_ERR_IO, "read %s: %zd bytes, expected %zu: not a key file, or damaged", path, n, len);
     return MPCP_OK;
 }
 
@@ -1100,7 +1396,6 @@ int mpcp_ed25519_keygen(const char *keydir)
     if (key_path(keydir, "mpcp_ed25519.pk", pk_path, sizeof(pk_path)) != MPCP_OK)
         return MPCP_ERR_PARAM;
     if (access(sk_path, F_OK) == 0) {
-        fprintf(stderr, "[keygen] keypair already exists in %s\n", keydir);
         return MPCP_OK;
     }
     uint8_t *pk = sodium_malloc(crypto_sign_PUBLICKEYBYTES);
@@ -1108,13 +1403,13 @@ int mpcp_ed25519_keygen(const char *keydir)
     if (!pk || !sk) {
         sodium_free(pk);
         sodium_free(sk);
-        return MPCP_ERR_ALLOC;
+        return DT3_ERR(MPCP_ERR_ALLOC, "no locked memory for the identity key");
     }
     if (crypto_sign_keypair(pk, sk) != 0) {
         sodium_memzero(sk, crypto_sign_SECRETKEYBYTES);
         sodium_free(pk);
         sodium_free(sk);
-        return MPCP_ERR_CRYPTO;
+        return DT3_ERR(MPCP_ERR_CRYPTO, "making the identity key failed");
     }
     rc = write_key_file(sk_path, 0600, sk, crypto_sign_SECRETKEYBYTES);
     if (rc == MPCP_OK)
@@ -1122,8 +1417,6 @@ int mpcp_ed25519_keygen(const char *keydir)
     sodium_memzero(sk, crypto_sign_SECRETKEYBYTES);
     sodium_free(pk);
     sodium_free(sk);
-    if (rc == MPCP_OK)
-        fprintf(stderr, "[keygen] Ed25519 keypair written to %s\n", keydir);
     return rc;
 }
 
@@ -1553,7 +1846,7 @@ static void fw_recover(uint16_t port)
             printf("  Closed.\n");
             fw_rec_drop(&r);
         } else {
-            printf("  warning: could not close it - remove the rule by hand, or try again later.\n");
+            dt_warnx("firewall", "could not close UDP port %u in %s: remove the rule by hand, or try again later", p, fw_name(r.fw));
             close(r.fd);
         }
     }
@@ -1568,7 +1861,7 @@ static bool fw_open_port(fw_type_t fw, uint16_t port)
     bool ours = fw_rec_take(port, &old); /* a crashed session's rule: taken over */
     int st = fw_run(fw, port, true, 0);
     int added = st > FW_ADDED && st < FW_THERE ? st - FW_ADDED : 0;
-    if (added & FW_V6_FAILED) printf("  warning: ip6tables refused: UDP port %u stays closed for IPv6.\n", port);
+    if (added & FW_V6_FAILED) dt_warnx("firewall", "ip6tables refused: UDP port %u stays closed for IPv6", port);
     int what = added & (FW_V4 | FW_V6);
     bool open = added || st == FW_THERE;
     if (ours && old.fw == fw && open) {
@@ -1584,7 +1877,8 @@ static bool fw_open_port(fw_type_t fw, uint16_t port)
         return false;
     }
     if (!open) {
-        printf("  Could not open the port (%s refused, or no sudo rights).\n", fw_name(fw));
+        dt_warnx("firewall", "could not open UDP port %u: %s %s %d (or there are no sudo rights)", port, fw_name(fw),
+                 st < 0 ? "could not be run:" : "ended with status", st);
         return false;
     }
     if (!what) {
@@ -1595,7 +1889,7 @@ static bool fw_open_port(fw_type_t fw, uint16_t port)
     g_fw_rec.port = port;
     g_fw_rec.what = what;
     if (!fw_rec_make(&g_fw_rec))
-        printf("  warning: cannot note the new rule in ~/.config/mpcp - after a crash, remove it by hand.\n");
+        dt_warnx("firewall", "cannot note the new rule in ~/.config/mpcp: after a crash, remove it by hand");
     printf("  -> UDP port %u opened (closed again afterwards)\n", port);
     return true;
 }
@@ -1638,8 +1932,8 @@ static void fw_cleanup(void)
         fw_rec_drop(&g_fw_rec);
         return;
     }
-    printf("  warning: could not close firewall port %u again - remove the rule by hand, or let the next\n"
-           "           session try.\n", g_fw_rec.port);
+    dt_warnx("firewall", "could not close UDP port %u again: remove the rule by hand, or let the next session try",
+             g_fw_rec.port);
     if (g_fw_rec.fd >= 0) close(g_fw_rec.fd); /* the record stays */
     g_fw_rec.fd = -1;
     g_fw_rec.fw = FW_NONE;
@@ -1839,7 +2133,9 @@ static bool contact_parse(const char *line, mpcp_contact_t *c)
     return true;
 }
 
-static void contacts_load(void)
+static int contacts_rc = MPCP_OK; /* could the file be read? */
+
+static int contacts_load(void)
 {
     static bool locked = false;
     if (!locked) {
@@ -1851,19 +2147,29 @@ static void contacts_load(void)
     char path[512];
     contacts_path(path, sizeof(path));
     FILE *f = fopen(path, "r");
-    if (!f) return;
+    contacts_rc = MPCP_OK;
+    if (!f && errno == ENOENT) return MPCP_OK;
+    if (!f) return contacts_rc = dt3_as(DT_EX_CONFIG, DT3_SYS(MPCP_ERR_IO, "open %s", path));
 #ifndef _WIN32 /* Windows: the profile folder's access list keeps it private */
     struct stat st;
     if (fstat(fileno(f), &st) == 0 && (st.st_mode & 077))
         (void)fchmod(fileno(f), 0600); /* holds pair secrets */
 #endif
     char line[512];
-    while (fgets(line, sizeof(line), f) && contact_count < MAX_CONTACTS) {
-        if (!contact_parse(line, &contacts[contact_count])) continue;
-        contact_count++;
+    static bool told = false;
+    int no = 0;
+    while (fgets(line, sizeof(line), f)) {
+        no++;
+        if (line[0] == '#' || !line[strspn(line, " \t\r\n")]) continue;
+        const char *bad = contact_count >= MAX_CONTACTS ? "one contact too many" : "not a contact";
+        if (contact_count < MAX_CONTACTS && contact_parse(line, &contacts[contact_count])) contact_count++;
+        else if (!told) dt_warnx("contacts", "%s:%d: %s - ignored, and gone when contacts are next saved", path, no, bad);
     }
+    told = true;
+    contacts_rc = ferror(f) ? dt3_as(DT_EX_CONFIG, DT3_SYS(MPCP_ERR_IO, "read %s", path)) : MPCP_OK;
     sodium_memzero(line, sizeof(line));
     fclose(f);
+    return contacts_rc;
 }
 
 static int contacts_save(void)
@@ -1871,16 +2177,18 @@ static int contacts_save(void)
     const char *home = getenv("HOME");
     if (!home) home = "~";
     char dir[512], path[512], tmp[600];
-    snprintf(dir, sizeof(dir), "%s/.config/mpcp", home);
-    (void)mkdir_p(dir);
     contacts_path(path, sizeof(path));
+    if (contacts_rc != MPCP_OK) /* what is in it would be lost */
+        return dt3_as(DT_EX_CONFIG, DT3_ERR(MPCP_ERR_IO, "%s could not be read, so it is not replaced", path));
+    snprintf(dir, sizeof(dir), "%s/.config/mpcp", home);
+    if (mkdir_p(dir) != MPCP_OK) return MPCP_ERR_IO;
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     (void)unlink(tmp); /* a stale one would keep its old mode */
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!f) {
+        (void)DT3_SYS(MPCP_ERR_IO, "create %s", tmp);
         if (fd >= 0) close(fd);
-        fprintf(stderr, "  warning: could not save contacts to %s\n", path);
         return MPCP_ERR_IO;
     }
     fprintf(f, "# Delta-T contacts: alias host port [ed25519-pk pair-secret]\n"
@@ -1897,14 +2205,7 @@ static int contacts_save(void)
         }
         fputc('\n', f);
     }
-    bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
-    ok = (fclose(f) == 0) && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        fprintf(stderr, "  warning: could not save contacts to %s\n", path);
-        return MPCP_ERR_IO;
-    }
-    return MPCP_OK;
+    return dt3_replace(f, tmp, path, true) ? MPCP_OK : MPCP_ERR_IO;
 }
 
 static mpcp_contact_t *contact_find(const char *alias)
@@ -2340,7 +2641,10 @@ static int dt3_resolve(const char *spec, uint16_t default_port, dt3_addr_t *out,
 {
     char host[256];
     uint16_t port;
-    if (dt3_split_hostport(spec, host, sizeof(host), &port, default_port) != 0) return 0;
+    if (dt3_split_hostport(spec, host, sizeof(host), &port, default_port) != 0) {
+        (void)dt3_as(DT_EX_USAGE, DT3_ERR(MPCP_ERR_PARAM, "'%s' is not an address: use HOST, HOST:PORT or [IPv6]:PORT", spec));
+        return 0;
+    }
     struct in_addr v4;
     if (inet_pton(AF_INET, host, &v4) == 1) {
         dt3_addr_v4(&out[0], v4, htons(port));
@@ -2350,7 +2654,11 @@ static int dt3_resolve(const char *spec, uint16_t default_port, dt3_addr_t *out,
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = dt3_have_v6() ? AF_UNSPEC : AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return 0;
+    int gr = getaddrinfo(host, NULL, &hints, &res);
+    if (gr != 0 || !res) {
+        (void)dt3_as(DT_EX_NOHOST, DT3_ERR(MPCP_ERR_PARAM, "resolve %s: %s", host, gr ? gai_strerror(gr) : "no address"));
+        return 0;
+    }
     int n = 0;
     for (struct addrinfo *r = res; r && n < max; r = r->ai_next) {
         dt3_addr_t a;
@@ -2361,6 +2669,7 @@ static int dt3_resolve(const char *spec, uint16_t default_port, dt3_addr_t *out,
         if (!dup) out[n++] = a;
     }
     freeaddrinfo(res);
+    if (n == 0) (void)dt3_as(DT_EX_NOHOST, DT3_ERR(MPCP_ERR_PARAM, "resolve %s: no address this machine can use", host));
     return n;
 }
 
@@ -2554,6 +2863,7 @@ static void dt3_canary(const mpcp_config_t *cfg, const char *what)
     int fd = open(cfg->canary_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
     if (!f) {
+        dt_warn("tripwire", "open %s", cfg->canary_log);
         if (fd >= 0) close(fd);
         return;
     }
@@ -2573,7 +2883,7 @@ static void dt3_trip(dt3_link_t *L, const char *what)
     if (L->sec) sodium_memzero(L->sec, sizeof(*L->sec));
     L->have_keys = false;
     dt3_canary(L->cfg, what);
-    fprintf(stderr, "\n  [tripwire] %s - keys wiped, session aborted\n", what);
+    (void)DT3_ERR(MPCP_ERR_TRIPWIRE, "tripwire: %s - the keys were wiped and the session ended", what);
 }
 
 static void dt3_link_close(dt3_link_t *L)
@@ -2604,7 +2914,7 @@ static int dt3_link_socket(dt3_link_t *L, const mpcp_config_t *cfg,
     if (lp) L->loss_ppm = (uint32_t)strtoul(lp, NULL, 10);
 
     L->sec = sodium_malloc(sizeof(dt3_secrets_t));
-    if (!L->sec) return MPCP_ERR_ALLOC;
+    if (!L->sec) return DT3_ERR(MPCP_ERR_ALLOC, "no locked memory for the session keys");
     sodium_memzero(L->sec, sizeof(*L->sec));
 
     /* One dual-stack socket serves IPv4 and IPv6 peers alike. */
@@ -2625,6 +2935,7 @@ static int dt3_link_socket(dt3_link_t *L, const mpcp_config_t *cfg,
         L->fam = AF_INET;
     }
     if (fd < 0) {
+        (void)DT3_SYS(MPCP_ERR_IO, "open a UDP socket");
         dt3_link_close(L);
         return MPCP_ERR_IO;
     }
@@ -2669,12 +2980,11 @@ static int dt3_link_socket(dt3_link_t *L, const mpcp_config_t *cfg,
     }
     if (brc != 0) {
         int e = errno;
-        fprintf(stderr, "  error [socket]: cannot use UDP port %u: %s\n", local_port, strerror(e));
+        (void)DT3_SYS(MPCP_ERR_IO, "bind UDP port %u", local_port);
         if (e == EADDRINUSE)
-            fprintf(stderr, "  hint:  another program (another Delta-T, server mode?) holds it -\n"
-                            "         stop it, or pick another port in Settings / with --port\n");
-        else if (e == EACCES)
-            fprintf(stderr, "  hint:  ports below 1024 need root - use 1024-65535\n");
+            dt3_hint("another program (another Delta-T, server mode?) holds it: stop it, or use\n"
+                     "another port (--port, or port_base in the settings)");
+        else if (e == EACCES) dt3_hint("ports below 1024 need root: use 1024-65535");
         dt3_link_close(L);
         return MPCP_ERR_IO;
     }
@@ -2710,7 +3020,7 @@ static int dt3_link_use_psk(dt3_link_t *L)
                       crypto_pwhash_OPSLIMIT_INTERACTIVE,
                       crypto_pwhash_MEMLIMIT_INTERACTIVE,
                       crypto_pwhash_ALG_ARGON2ID13) != 0)
-        return MPCP_ERR_ALLOC;
+        return DT3_ERR(MPCP_ERR_ALLOC, "no memory to turn the one-time code into a key (Argon2id, 64 MB)");
     L->ncand = 0;
     dt3_set_boot(L);
     return MPCP_OK;
@@ -2736,9 +3046,9 @@ static int dt3_identity(const mpcp_config_t *cfg, uint8_t sk[64], uint8_t pk[32]
     }
     char path[600];
     snprintf(path, sizeof(path), "%s/mpcp_ed25519.sk", cfg->auth_keydir);
-    if (access(path, F_OK) != 0 && mpcp_ed25519_keygen(cfg->auth_keydir) != MPCP_OK)
-        return MPCP_ERR_IO;
-    if (mpcp_ed25519_load_sk(cfg->auth_keydir, sk) != MPCP_OK) return MPCP_ERR_IO;
+    int rc = access(path, F_OK) != 0 ? mpcp_ed25519_keygen(cfg->auth_keydir) : MPCP_OK;
+    if (rc == MPCP_OK) rc = mpcp_ed25519_load_sk(cfg->auth_keydir, sk);
+    if (rc != MPCP_OK) return rc;
     crypto_sign_ed25519_sk_to_pk(pk, sk);
     return MPCP_OK;
 }
@@ -2827,6 +3137,7 @@ static void *dt3_names_thread(void *arg)
             dt3_addr_t a[DT3_MAX_ADDR];
             pthread_mutex_unlock(&N->mu); /* may take long */
             int k = g_dt3_lookup(N->e[i].host, N->e[i].port, a, DT3_MAX_ADDR);
+            const char *why = k <= 0 && g_cause.rc ? g_cause.text : "no address";
             pthread_mutex_lock(&N->mu);
             if (N->stop) break;
             if (k > 0) {
@@ -2838,8 +3149,8 @@ static void *dt3_names_thread(void *arg)
                 }
                 N->e[i].wait = 0;
             } else if (!N->e[i].failing) {
-                fprintf(stderr, "  warning: cannot resolve %s for contact %s - %s, trying again\n", N->e[i].host,
-                        N->e[i].alias, N->e[i].nip ? "keeping the last address" : "refused until it resolves");
+                dt_warnx("contacts", "%s: %s - %s, trying again", N->e[i].alias, why,
+                         N->e[i].nip ? "keeping the last address" : "refused until it resolves");
             }
             N->e[i].failing = k <= 0;
             if (k <= 0) N->e[i].wait = N->e[i].wait ? N->e[i].wait * 2 : g_dt3_names_retry;
@@ -2903,13 +3214,9 @@ static void dt3_names_apply(dt3_link_t *L)
 static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int n,
                                  bool flex_role, bool ip_check)
 {
-    if (n <= 0 || n > MAX_CONTACTS) return MPCP_ERR_PARAM;
-    if (dt3_identity(L->cfg, L->sec->ed_sk, L->my_pk) != MPCP_OK) {
-        fprintf(stderr, "  error: cannot load or create this device's identity key in %s\n",
-                L->cfg->auth_keydir);
-        return MPCP_ERR_IO;
-    }
-    int k = 0;
+    if (n <= 0 || n > MAX_CONTACTS) return dt3_as(DT_EX_NOUSER, DT3_ERR(MPCP_ERR_PARAM, "no contact to talk to"));
+    int k = 0, rc = dt3_identity(L->cfg, L->sec->ed_sk, L->my_pk);
+    if (rc != MPCP_OK) return rc;
     for (int i = 0; i < n; i++) {
         const mpcp_contact_t *c = list[i];
         if (!c->paired) continue;
@@ -2918,7 +3225,7 @@ static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int
         if (ip_check && !L->srv) {
             int na = dt3_resolve(c->host, c->port, L->cand_ip[k], DT3_MAX_ADDR);
             if (na <= 0) {
-                fprintf(stderr, "  warning: cannot resolve %s for contact %s - skipped\n", c->host, c->alias);
+                dt_warnx("contacts", "%s: %s - skipped", c->alias, g_cause.text);
                 continue;
             }
             L->cand_nip[k] = (uint8_t)na;
@@ -2930,7 +3237,7 @@ static int dt3_link_use_contacts(dt3_link_t *L, mpcp_contact_t *const *list, int
         memcpy(L->cand_pk[k], c->pk, 32);
         k++;
     }
-    if (k == 0) return MPCP_ERR_PARAM;
+    if (k == 0) return dt3_as(DT_EX_NOUSER, DT3_ERR(MPCP_ERR_PARAM, "no paired contact to talk to"));
     L->ncand = k;
     L->flex_role = flex_role;
     if (L->srv) dt3_names_apply(L);
@@ -3143,7 +3450,8 @@ static void dt3_send_hello(dt3_link_t *L)
 static int dt3_derive_session(dt3_link_t *L)
 {
     uint8_t ctx[32 * 5];
-    if (crypto_scalarmult(ctx + 128, L->sec->eph_sk, L->peer_eph) != 0) return MPCP_ERR_CRYPTO;
+    if (crypto_scalarmult(ctx + 128, L->sec->eph_sk, L->peer_eph) != 0)
+        return DT3_ERR(MPCP_ERR_CRYPTO, "the other side sent an unusable session key");
     const uint8_t *s_pk = L->is_sender ? L->eph_pk : L->peer_eph;
     const uint8_t *r_pk = L->is_sender ? L->peer_eph : L->eph_pk;
     const uint8_t *s_n = L->is_sender ? L->my_nonce : L->peer_nonce;
@@ -3311,7 +3619,7 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
             errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH)
             return 0;
-        return MPCP_ERR_IO;
+        return DT3_SYS(MPCP_ERR_IO, "receive on UDP port %u", L->local_port);
     }
     if (n != (ssize_t)DT3_WIRE) return 0;
     if (L->ncand > 0 && L->sel < 0) { /* nobody selected yet */
@@ -3320,7 +3628,8 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
     }
     /* responder: the contact it is half-way through a handshake with went
      * quiet (a lone replayed HELLO, or it gave up): let another one in */
-    if (L->srv && atomic_load(&L->srv->revoked[L->cand_src[L->sel]])) return MPCP_ERR_ABORTED;
+    if (L->srv && atomic_load(&L->srv->revoked[L->cand_src[L->sel]]))
+        return DT3_ERR(MPCP_ERR_ABORTED, "the contact was removed");
     if (!L->confirmed && L->flex_role && !dt3_limit_ok(&L->lim, &from, mpcp_now_ns())) {
         L->limited++;
         L->last_reject = from;
@@ -3393,36 +3702,45 @@ static int dt3_rx(dt3_link_t *L, uint64_t timeout_ns, dt3_pkt_t *pk)
 static uint64_t g_dt3_halfopen_ns = 15000000000ULL; /* a contact that started but never finished */
 static bool dt3_srv_tick(dt3_link_t *L);
 
+/* Nobody could be reached: which of the many reasons is it? */
+static int dt3_no_handshake(const dt3_link_t *L, uint32_t timeout_s)
+{
+    char to[96] = "the other side";
+    if (L->peer_known) dt3_addr_str(&L->peer, true, to, sizeof(to));
+    int rc = DT3_ERR(MPCP_ERR_TIMEOUT, "no session with %s within %u s", to, timeout_s);
+    if (L->ver_clash) dt3_hint("the peer runs a different Delta-T version: both sides must update");
+    else if (L->role_clash) dt3_hint("the peer chose the same mode: one side must send, the other receive");
+    else if (L->bad_sig) dt3_hint("the peer's identity signature did not verify: pair again");
+    else if (L->stale_hello)
+        dt3_hint("a handshake older than one already seen from that key was refused: a recording\n"
+                 "played back, or the peer's clock went back.  If its clock was changed, restart\n"
+                 "Delta-T on this side");
+    else if (L->noise > 0)
+        dt3_hint("%u packet(s) arrived but failed authentication: %s mismatch?", L->noise, L->ncand ? "contact keys" : "PSK");
+    else if (L->peer_known)
+        dt3_hint("nothing came back: check the peer's address and port, that it is running, and that\n"
+                 "BOTH sides entered each other's address if both are behind NAT");
+    else dt3_hint("nobody connected: does the other side use this device's current address?");
+    return rc;
+}
+
+static int dt3_stopped(void)
+{
+    return DT3_ERR(MPCP_ERR_IO, "stopped");
+}
+
 static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
 {
     uint64_t start = mpcp_now_ns();
     uint64_t deadline = timeout_s ? start + (uint64_t)timeout_s * 1000000000ULL : UINT64_MAX;
     while (!(L->have_keys && L->confirmed)) {
-        if (g_dt3_interrupted) return MPCP_ERR_IO;
+        if (g_dt3_interrupted) return dt3_stopped();
         if (L->pairing && L->ver_clash && !L->have_keys) {
             for (int i = 0; i < 3; i++) dt3_send_hello(L); /* so that the other side can tell, too */
-            return MPCP_ERR_VERSION;
+            return DT3_ERR(MPCP_ERR_VERSION, "%s", mpcp_strerror(MPCP_ERR_VERSION));
         }
         uint64_t now = mpcp_now_ns();
-        if (now >= deadline) {
-            if (L->ver_clash)
-                fprintf(stderr, "  hint:  the peer runs a different Delta-T version - both sides must update\n");
-            else if (L->role_clash)
-                fprintf(stderr, "  hint:  the peer chose the same mode - one side must send, the other receive\n");
-            else if (L->bad_sig)
-                fprintf(stderr, "  hint:  the peer's identity signature did not verify - pair again\n");
-            else if (L->stale_hello)
-                fprintf(stderr, "  hint:  a handshake older than one already seen from that key was refused:\n"
-                                "         a recording played back, or the peer's clock went back -\n"
-                                "         restart Delta-T on this side if its clock was changed\n");
-            else if (L->noise > 0)
-                fprintf(stderr, "  hint:  %u packet(s) arrived but failed authentication - %s mismatch?\n",
-                        L->noise, L->ncand ? "contact keys" : "PSK");
-            else if (L->peer_known)
-                fprintf(stderr, "  hint:  nothing came back - check the peer address/port, that the peer is\n"
-                                "         running, and that BOTH sides entered each other's address if both are behind NAT\n");
-            return MPCP_ERR_TIMEOUT;
-        }
+        if (now >= deadline) return dt3_no_handshake(L, timeout_s);
         /* responder: a contact that started but never finished is dropped */
         if (L->ncand > 0 && (L->ncand > 1 || L->flex_role) && L->sel >= 0 &&
             !L->confirmed && (now - L->last_rx_ns > g_dt3_halfopen_ns || now - L->sel_ns > g_dt3_halfopen_ns)) {
@@ -3430,7 +3748,7 @@ static int dt3_handshake(dt3_link_t *L, uint32_t timeout_s)
                 L->srv->hold_until[L->cand_src[L->sel]] = now + g_dt3_halfopen_ns / 3;
             dt3_link_unselect(L);
         }
-        if (L->srv && !dt3_srv_tick(L)) return MPCP_ERR_ABORTED;
+        if (L->srv && !dt3_srv_tick(L)) return DT3_ERR(MPCP_ERR_ABORTED, "no paired contact is left");
         if (L->peer_known && now - L->last_hello_ns >= 200000000ULL &&
             (L->ncand == 0 || L->sel >= 0))
             dt3_send_hello(L);
@@ -3726,13 +4044,13 @@ static int dt3_upnp_open(dt3_upnp_t *u, uint16_t port)
     }
     u->mapped = u->ours = true;
     if (u->lease == 0)
-        printf("    warning: this forward never expires; Delta-T removes it when the session ends\n");
+        dt_warnx("upnp", "this forward never expires; Delta-T removes it when the session ends");
     dt3_upnp_rec_line(u, line);
     if (rec < 0) rec = dt3_rec_make(dt3_upnp_rec(port, nm), line);
     else if (!dt3_rec_write(rec, line)) dt3_rec_drop(dt3_upnp_rec(port, nm), &rec);
     u->rec = rec;
     if (rec < 0 && u->lease == 0)
-        printf("    warning: cannot note it in ~/.config/mpcp - after a crash, remove it in the router\n");
+        dt_warnx("upnp", "cannot note it in ~/.config/mpcp: after a crash, remove it in the router");
     return 0;
 }
 
@@ -3770,11 +4088,10 @@ static void *dt3_upnp_keeper(void *arg)
         last = now;
         bool ok = dt3_upnp_renew(g_upnp_keep.u);
         if (!ok && !failed)
-            fprintf(stderr, "\n  warning: the router did not renew the forward of UDP %u: from the internet this\n"
-                            "           device may soon be unreachable (IPv4).  Trying again every %d minutes.\n",
-                    g_upnp_keep.u->ext_port, (int)(g_upnp_keep.retry / 60));
-        else if (ok && failed)
-            fprintf(stderr, "\n  the router forwards UDP %u again\n", g_upnp_keep.u->ext_port);
+            dt_warnx("upnp", "the router did not renew the forward of UDP %u: from the internet this\n"
+                             "device may soon be unreachable (IPv4).  Trying again every %d minutes.",
+                     g_upnp_keep.u->ext_port, (int)(g_upnp_keep.retry / 60));
+        else if (ok && failed) printf("  The router forwards UDP %u again.\n", g_upnp_keep.u->ext_port);
         failed = !ok;
         wait = ok ? g_upnp_keep.every : g_upnp_keep.retry;
     }
@@ -3808,7 +4125,8 @@ static int dt3_upnp_map(uint16_t port, bool permanent_ok, dt3_upnp_t *u)
     u->rec = -1;
     u->permanent_ok = permanent_ok;
     int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (sock < 0) return -1;
+    g_cause.rc = MPCP_OK;
+    if (sock < 0) return DT3_SYS(MPCP_ERR_NAT, "open a UDP socket");
     struct sockaddr_in mc;
     memset(&mc, 0, sizeof(mc));
     mc.sin_family = AF_INET;
@@ -3821,8 +4139,9 @@ static int dt3_upnp_map(uint16_t port, bool permanent_ok, dt3_upnp_t *u)
         "MX: 2\r\n"
         "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     if (sendto(sock, msearch, strlen(msearch), 0, (struct sockaddr *)&mc, sizeof(mc)) < 0) {
+        (void)DT3_SYS(MPCP_ERR_NAT, "search for a router");
         dt3_sock_close(sock);
-        return -1;
+        return MPCP_ERR_NAT;
     }
     /* first answer from a LAN device whose description it serves itself */
     char resp[4096], path[512];
@@ -3840,16 +4159,16 @@ static int dt3_upnp_map(uint16_t port, bool permanent_ok, dt3_upnp_t *u)
         found = dt3_ssdp_location(resp, &from.sin_addr, u->host, &u->port, path, sizeof(path));
     }
     dt3_sock_close(sock);
-    if (!found) return -1;
+    if (!found) return DT3_ERR(MPCP_ERR_NAT, "no router with UPnP answered within 2.5 s");
     static char xml[32768];
     char req[700];
     int rl = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s:%u\r\nConnection: close\r\n\r\n", path,
                       u->host, u->port);
     if (rl < 0 || (size_t)rl >= sizeof(req) || upnp_http(u->host, u->port, req, (size_t)rl, xml, sizeof(xml)) <= 0 ||
         !upnp_http_ok(xml))
-        return -1;
+        return DT3_ERR(MPCP_ERR_NAT, "the router %s does not serve its own UPnP description", u->host);
     if (!dt3_igd_parse(xml, u->host, u->port, u->svc, sizeof(u->svc), u->ctrl, sizeof(u->ctrl), &u->port))
-        return -1;
+        return DT3_ERR(MPCP_ERR_NAT, "the router %s offers no port forwarding", u->host);
     /* our LAN address as seen on the route to the router */
     {
         int s2 = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -3859,8 +4178,9 @@ static int dt3_upnp_map(uint16_t port, bool permanent_ok, dt3_upnp_t *u)
         r.sin_port = htons(u->port);
         if (s2 < 0 || inet_pton(AF_INET, u->host, &r.sin_addr) != 1 ||
             connect(s2, (struct sockaddr *)&r, sizeof(r)) != 0) {
+            (void)DT3_SYS(MPCP_ERR_NAT, "find the route to the router %s", u->host);
             if (s2 >= 0) dt3_sock_close(s2);
-            return -1;
+            return MPCP_ERR_NAT;
         }
         struct sockaddr_in me;
         socklen_t ml = sizeof(me);
@@ -3888,8 +4208,8 @@ static void dt3_upnp_unmap(dt3_upnp_t *u)
     char nm[32];
     dt3_upnp_entry_t e = dt3_upnp_query(u, u->ext_port);
     if (e == UPNP_UNKNOWN || (e == UPNP_HERE && dt3_upnp_delete(u, u->ext_port) != 0)) {
-        printf("  warning: could not remove the forward of UDP %u from the router%s.\n", u->ext_port,
-               u->lease ? ": it expires within two hours" : " - the next session tries again");
+        dt_warnx("upnp", "could not remove the forward of UDP %u from the router%s", u->ext_port,
+                 u->lease ? ": it expires within two hours" : " - the next session tries again");
         if (u->rec >= 0) close(u->rec);
         u->rec = -1;
         return;
@@ -4043,10 +4363,12 @@ static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
         printf("    INTERNET  %s:%u  (UPnP port mapping on router %s)\n",
                upnp->ext_ip[0] ? upnp->ext_ip : "?", upnp->ext_port, upnp->host);
         if (double_nat)
-            printf("    warning: the router's own internet address is private: there is a second\n"
-                   "             NAT above it (carrier-grade NAT or two routers), so this\n"
-                   "             mapping is not reachable from the internet. Use IPv6, or\n"
-                   "             let the other side be the one that is reachable.\n");
+            dt_warnx("network", "the router's own internet address is private: there is a second NAT above it\n"
+                                "(carrier-grade NAT or two routers), so this mapping is not reachable from the\n"
+                                "internet.  Use IPv6, or let the other side be the one that is reachable.");
+    } else if (g_cause.rc == MPCP_ERR_NAT) {
+        char why[600];
+        printf("    UPnP      %s\n", dt3_why(MPCP_ERR_NAT, why, sizeof(why)));
     }
     if (!L->cfg->stun) {
         if (!upnp->mapped)
@@ -4062,13 +4384,11 @@ static void dt3_print_addresses(dt3_link_t *L, dt3_upnp_t *upnp)
         char sip[64];
         dt3_addr_str(&st.mapped, false, sip, sizeof(sip));
         if (upnp->mapped && upnp->ext_ip[0] && strcmp(sip, upnp->ext_ip) != 0 && !double_nat)
-            printf("    warning: STUN and the router disagree on your internet address:\n"
-                   "             probably a second NAT above the router (UPnP mapping unusable).\n");
+            dt_warnx("network", "STUN and the router disagree on your internet address:\n"
+                                "probably a second NAT above the router (UPnP mapping unusable).");
         if (st.symmetric)
-            printf("    warning: your NAT is symmetric (port changes per destination).\n"
-                   "             Hole punching only works if the peer is reachable\n"
-                   "             directly (public IP, UPnP, or forwarded port %u).\n",
-                   L->local_port);
+            dt_warnx("network", "your NAT is symmetric (port changes per destination).  Hole punching only works\n"
+                                "if the peer is reachable directly (public IP, UPnP, or forwarded port %u).", L->local_port);
     } else if (!upnp->mapped) {
         printf("    INTERNET  unknown (no UPnP router / STUN unreachable)\n");
     }
@@ -4126,6 +4446,7 @@ static void dt3_progress(dt3_progress_t *p, const char *verb, uint64_t done,
            (double)done / 1048576.0, (double)total / 1048576.0, mbps,
            (unsigned)(eta / 60.0), (unsigned)fmod(eta, 60.0),
            (p->tty && !final) ? "" : "\n");
+    atomic_store(&g_ui_bar, p->tty && !final);
     fflush(stdout);
 }
 
@@ -4135,12 +4456,14 @@ static void dt3_progress(dt3_progress_t *p, const char *verb, uint64_t done,
 static int dt3_hash_prefix(int fd, uint64_t len, crypto_generichash_state *hs)
 {
     uint8_t *buf = malloc(1u << 20);
-    if (!buf) return MPCP_ERR_ALLOC;
+    if (!buf) return DT3_SYS(MPCP_ERR_ALLOC, "allocate 1 MB");
     uint64_t off = 0;
     while (off < len) {
         size_t want = (len - off) < (1u << 20) ? (size_t)(len - off) : (1u << 20);
         ssize_t n = pread(fd, buf, want, (off_t)off);
         if (n <= 0) {
+            if (n < 0) (void)DT3_SYS(MPCP_ERR_IO, "read the partial file");
+            else (void)DT3_ERR(MPCP_ERR_IO, "the partial file ends early");
             free(buf);
             return MPCP_ERR_IO;
         }
@@ -4157,7 +4480,7 @@ static int dt3_write_all(int fd, const uint8_t *p, size_t n)
         ssize_t w = write(fd, p, n);
         if (w < 0) {
             if (errno == EINTR) continue;
-            return MPCP_ERR_IO;
+            return DT3_SYS(MPCP_ERR_IO, "write");
         }
         p += w;
         n -= (size_t)w;
@@ -4176,7 +4499,7 @@ typedef struct {
     char *abs; /* path on disk (NULL for folders)             */
     uint64_t size;
     uint64_t mtime;
-    bool dir;
+    bool dir, bad; /* bad: could not be read, and that was said */
     uint64_t off; /* archive offset of the entry's first header */
     uint32_t hdr; /* header bytes: 512, or long-name record + 512 */
 } dt3_tent_t;
@@ -4190,6 +4513,7 @@ typedef struct {
     size_t n, cap;
     int cur_fd; /* tar: data file currently open */
     size_t cur_i;
+    const char *path; /* as given, for messages */
     uint32_t skipped; /* symlinks / devices / unreadable: not sent */
 } dt3_in_t;
 
@@ -4206,7 +4530,7 @@ static int dt3_tar_add(dt3_in_t *in, const char *rel, const char *abs, bool dir,
     if (in->n == in->cap) {
         size_t nc = in->cap ? in->cap * 2 : 64;
         dt3_tent_t *ne = realloc(in->e, nc * sizeof(*ne));
-        if (!ne) return MPCP_ERR_ALLOC;
+        if (!ne) return DT3_SYS(MPCP_ERR_ALLOC, "list %zu entries", nc);
         in->e = ne;
         in->cap = nc;
     }
@@ -4214,7 +4538,7 @@ static int dt3_tar_add(dt3_in_t *in, const char *rel, const char *abs, bool dir,
     memset(t, 0, sizeof(*t));
     size_t rl = strlen(rel);
     t->rel = malloc(rl + 2);
-    if (!t->rel) return MPCP_ERR_ALLOC;
+    if (!t->rel) return DT3_SYS(MPCP_ERR_ALLOC, "list %s", rel);
     memcpy(t->rel, rel, rl + 1);
     if (dir) {
         t->rel[rl] = '/';
@@ -4223,6 +4547,7 @@ static int dt3_tar_add(dt3_in_t *in, const char *rel, const char *abs, bool dir,
     }
     t->abs = abs ? strdup(abs) : NULL;
     if (abs && !t->abs) {
+        (void)DT3_SYS(MPCP_ERR_ALLOC, "list %s", rel);
         free(t->rel);
         return MPCP_ERR_ALLOC;
     }
@@ -4234,12 +4559,23 @@ static int dt3_tar_add(dt3_in_t *in, const char *rel, const char *abs, bool dir,
     return MPCP_OK;
 }
 
+/* Something in the folder is not sent: say what, and why.  The first ones;
+ * the total is said later. */
+#define DT3_SAY_MAX 10u
+static void dt3_tar_skip(dt3_in_t *in, const char *path, const char *why)
+{
+    if (in->skipped++ < DT3_SAY_MAX) dt_warnx("send", "%s: %s - left out", path, why);
+}
+
 static int dt3_tar_walk(dt3_in_t *in, const char *abs, const char *rel, int depth)
 {
-    if (depth > 64) return MPCP_OK;
+    if (depth > 64) {
+        dt3_tar_skip(in, abs, "more than 64 folders deep");
+        return MPCP_OK;
+    }
     DIR *d = opendir(abs);
     if (!d) {
-        in->skipped++;
+        dt3_tar_skip(in, abs, dt_strerror(errno));
         return MPCP_OK;
     }
     char **names = NULL;
@@ -4256,24 +4592,30 @@ static int dt3_tar_walk(dt3_in_t *in, const char *abs, const char *rel, int dept
         if (!(names[nn] = strdup(de->d_name))) break;
         nn++;
     }
+    int rc = de ? DT3_SYS(MPCP_ERR_ALLOC, "list %s", abs) : MPCP_OK;
     closedir(d);
     if (nn) qsort(names, nn, sizeof(*names), dt3_cmpstr); /* stable order = stable resume */
-    int rc = MPCP_OK;
     for (size_t i = 0; i < nn; i++) {
         char a[4096], r[4096];
         int la = snprintf(a, sizeof(a), "%s/%s", abs, names[i]);
         int lr = snprintf(r, sizeof(r), "%s/%s", rel, names[i]);
         struct stat st;
-        if (rc != MPCP_OK || la >= (int)sizeof(a) || lr >= (int)sizeof(r) - 2 ||
-            lstat(a, &st) != 0 || dt3_is_reparse(a)) {
-            in->skipped++;
+        if (rc != MPCP_OK) { /* only the names are left to free */
+        } else if (la >= (int)sizeof(a) || lr >= (int)sizeof(r) - 2) {
+            dt3_tar_skip(in, a, "path too long");
+        } else if (lstat(a, &st) != 0) {
+            dt3_tar_skip(in, a, dt_strerror(errno));
+        } else if (S_ISLNK(st.st_mode) || dt3_is_reparse(a)) {
+            dt3_tar_skip(in, a, "a link");
         } else if (S_ISDIR(st.st_mode)) {
             rc = dt3_tar_add(in, r, NULL, true, 0, (uint64_t)st.st_mtime);
             if (rc == MPCP_OK) rc = dt3_tar_walk(in, a, r, depth + 1);
-        } else if (S_ISREG(st.st_mode) && access(a, R_OK) == 0) {
-            rc = dt3_tar_add(in, r, a, false, (uint64_t)st.st_size, (uint64_t)st.st_mtime);
+        } else if (!S_ISREG(st.st_mode)) {
+            dt3_tar_skip(in, a, "not a file or folder");
+        } else if (access(a, R_OK) != 0) {
+            dt3_tar_skip(in, a, dt_strerror(errno));
         } else {
-            in->skipped++; /* symlinks, devices, sockets, unreadable */
+            rc = dt3_tar_add(in, r, a, false, (uint64_t)st.st_size, (uint64_t)st.st_mtime);
         }
         free(names[i]);
     }
@@ -4309,25 +4651,18 @@ static int dt3_in_open(dt3_in_t *in, const char *path, char *name, size_t name_c
     const char *base = strrchr(clean, '/');
     base = base ? base + 1 : clean;
     struct stat st;
-    if (stat(clean, &st) != 0) {
-        fprintf(stderr, "  error [file]: %s: %s\n", path, strerror(errno));
-        return MPCP_ERR_IO;
-    }
+    in->path = path;
+    if (stat(clean, &st) != 0) return DT3_SYS(MPCP_ERR_IO, "%s", path);
     if (S_ISREG(st.st_mode)) {
         in->fd = open(clean, O_RDONLY | O_CLOEXEC);
-        if (in->fd < 0) {
-            fprintf(stderr, "  error [file]: %s: %s\n", path, strerror(errno));
-            return MPCP_ERR_IO;
-        }
+        if (in->fd < 0) return DT3_SYS(MPCP_ERR_IO, "open %s", path);
         in->size = (uint64_t)st.st_size;
         in->mtime = (uint64_t)st.st_mtime;
         snprintf(name, name_cap, "%s", base);
         return MPCP_OK;
     }
-    if (!S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "  error [file]: %s is neither a file nor a folder\n", path);
-        return MPCP_ERR_IO;
-    }
+    if (!S_ISDIR(st.st_mode))
+        return dt3_as(DT_EX_NOINPUT, DT3_ERR(MPCP_ERR_IO, "%s: neither a file nor a folder", path));
     const char *top = (base[0] && strcmp(base, ".") && strcmp(base, "..")) ? base : "folder";
     in->tar = true;
     int rc = dt3_tar_add(in, top, NULL, true, 0, (uint64_t)st.st_mtime);
@@ -4341,6 +4676,7 @@ static int dt3_in_open(dt3_in_t *in, const char *path, char *name, size_t name_c
         in->e[i].off = off;
         off += in->e[i].hdr + dt3_r512(in->e[i].size);
     }
+    if (in->skipped > DT3_SAY_MAX) dt_warnx("send", "%s: %u entries left out in all", path, in->skipped);
     in->size = off + 1024u; /* two zero blocks end the archive */
     in->mtime = (uint64_t)st.st_mtime;
     snprintf(name, name_cap, "%s.tar", top);
@@ -4407,6 +4743,7 @@ static ssize_t dt3_in_pread(dt3_in_t *in, uint8_t *buf, size_t len, uint64_t off
             ssize_t r = pread(in->fd, buf + got, len - got, (off_t)(off + got));
             if (r < 0) {
                 if (errno == EINTR) continue;
+                (void)DT3_SYS(MPCP_ERR_IO, "read %s", in->path);
                 return -1;
             }
             if (r == 0) break;
@@ -4450,7 +4787,12 @@ static ssize_t dt3_in_pread(dt3_in_t *in, uint8_t *buf, size_t len, uint64_t off
                     in->cur_fd = open(t->abs, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                     in->cur_i = lo;
                 }
-                ssize_t r = in->cur_fd >= 0 ? pread(in->cur_fd, buf + got, want, (off_t)d) : 0;
+                ssize_t r = in->cur_fd >= 0 ? pread(in->cur_fd, buf + got, want, (off_t)d) : -1;
+                if (r < (ssize_t)want && !t->bad) {
+                    t->bad = true;
+                    if (r < 0) dt_warn("send", "%s: sent as zeros", t->abs);
+                    else dt_warnx("send", "%s: got shorter while it was sent - the rest is sent as zeros", t->abs);
+                }
                 if (r < 0) r = 0;
                 /* a file that shrank since indexing is zero-filled: the
                  * archive keeps its announced size and stays consistent */
@@ -4495,14 +4837,14 @@ static int dt3_in_fingerprint(dt3_in_t *in, uint8_t fp[32])
 static int dt3_in_hash_prefix(dt3_in_t *in, uint64_t len, crypto_generichash_state *hs)
 {
     uint8_t *buf = malloc(1u << 20);
-    if (!buf) return MPCP_ERR_ALLOC;
+    if (!buf) return DT3_SYS(MPCP_ERR_ALLOC, "allocate 1 MB");
     uint64_t off = 0;
     while (off < len) {
         size_t want = (len - off) < (1u << 20) ? (size_t)(len - off) : (1u << 20);
         ssize_t n = dt3_in_pread(in, buf, want, off);
         if (n <= 0) {
             free(buf);
-            return MPCP_ERR_IO;
+            return n < 0 ? MPCP_ERR_IO : DT3_ERR(MPCP_ERR_IO, "%s: got shorter while it was sent", in->path);
         }
         crypto_generichash_update(hs, buf, (size_t)n);
         off += (uint64_t)n;
@@ -4898,11 +5240,13 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
 {
     struct stat ts;
     if (fstat(tfd, &ts) != 0 || !S_ISREG(ts.st_mode) || mkdir(dest, 0700) != 0) {
+        (void)DT3_SYS(MPCP_ERR_IO, "mkdir %s", dest);
         close(tfd);
         return MPCP_ERR_IO;
     }
     dt3_dir_t root = dt3_dir_root(dest);
     if (root == DT3_DIR_NONE) {
+        (void)DT3_SYS(MPCP_ERR_IO, "open %s", dest);
         close(tfd);
         return MPCP_ERR_IO;
     }
@@ -4914,14 +5258,14 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
     bool have_long = false;
     uint8_t h[512];
     uint8_t *buf = malloc(1u << 16);
-    int rc = buf ? MPCP_OK : MPCP_ERR_ALLOC;
+    int rc = buf ? MPCP_OK : DT3_SYS(MPCP_ERR_ALLOC, "unpack");
     while (rc == MPCP_OK && left_in >= 512) {
         if (g_dt3_interrupted) {
-            rc = MPCP_ERR_IO;
+            rc = dt3_stopped();
             break;
         }
         if (read(tfd, h, 512) != 512) {
-            rc = MPCP_ERR_IO;
+            rc = DT3_SYS(MPCP_ERR_IO, "read the archive");
             break;
         }
         left_in -= 512;
@@ -4934,7 +5278,9 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
         /* compared before rounding up: that would wrap around */
         if (sum != dt3_tar_num(h + 148, 8) || size > left_in || dt3_r512(size) > left_in ||
             ++entries > DT3_TAR_MAX_ENTRIES) {
-            rc = MPCP_ERR_PROTO;
+            rc = entries > DT3_TAR_MAX_ENTRIES
+                     ? DT3_ERR(MPCP_ERR_PROTO, "the archive has more than %ld entries", (long)DT3_TAR_MAX_ENTRIES)
+                     : DT3_ERR(MPCP_ERR_PROTO, "the archive is damaged at entry %ld", entries + 1);
             break;
         }
         left_in -= dt3_r512(size); /* every path below reads or skips it all */
@@ -4952,14 +5298,14 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
         }
         if (type == 'L') {
             if (size > 4096) {
-                rc = MPCP_ERR_PROTO;
+                rc = DT3_ERR(MPCP_ERR_PROTO, "a name in the archive is %" PRIu64 " bytes long", size);
                 break;
             }
             size_t r = (size_t)dt3_r512(size);
             uint8_t *ln = malloc(r);
             if (!ln || read(tfd, ln, r) != (ssize_t)r) {
                 free(ln);
-                rc = MPCP_ERR_PROTO;
+                rc = DT3_ERR(MPCP_ERR_PROTO, "the archive ends in the middle of a name");
                 break;
             }
             memcpy(longname, ln, (size_t)size);
@@ -4974,36 +5320,39 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
         bool is_file = (type == '0' || type == '\0' || type == '7');
         bool is_dir = (type == '5');
         bool ok = (is_file || is_dir) && dt3_safe_rel(rel) && dt3_rel_depth(rel) <= DT3_TAR_MAX_DEPTH;
-        if (!ok && *rel) bad++;
+        if (!ok && *rel && bad++ < DT3_SAY_MAX)
+            dt_warnx("unpack", "refused %.200s: %s", rel, is_file || is_dir ? "unsafe path" : "a link or special file");
         if (ok && *rel) {
             char relbuf[4097];
             snprintf(relbuf, sizeof(relbuf), "%s", rel);
             char *leaf = NULL;
             dt3_dir_t pd = dt3_open_parent(root, relbuf, &leaf);
             if (pd == DT3_DIR_NONE) {
-                rc = MPCP_ERR_IO;
+                rc = DT3_SYS(MPCP_ERR_IO, "open the folder of %s/%s", dest, rel);
                 break;
             }
             if (is_dir) {
-                if (*leaf && dt3_dir_mkdir(pd, leaf) != 0 && errno != EEXIST) rc = MPCP_ERR_IO;
+                if (*leaf && dt3_dir_mkdir(pd, leaf) != 0 && errno != EEXIST)
+                    rc = DT3_SYS(MPCP_ERR_IO, "mkdir %s/%s", dest, rel);
             } else {
                 int ofd = dt3_dir_create(pd, leaf);
                 if (ofd < 0) {
-                    bad++;
+                    if (bad++ < DT3_SAY_MAX) dt_warn("unpack", "create %s/%s", dest, rel);
                     is_file = false;
                 }
                 uint64_t left = size;
                 while (rc == MPCP_OK && left > 0) {
                     if (g_dt3_interrupted) {
-                        rc = MPCP_ERR_IO;
+                        rc = dt3_stopped();
                         break;
                     }
                     size_t k = left < (1u << 16) ? (size_t)left : (1u << 16);
                     if (read(tfd, buf, k) != (ssize_t)k) {
-                        rc = MPCP_ERR_PROTO;
+                        rc = DT3_ERR(MPCP_ERR_PROTO, "the archive ends in the middle of %s", rel);
                         break;
                     }
-                    if (ofd >= 0 && dt3_write_all(ofd, buf, k) != MPCP_OK) rc = MPCP_ERR_IO;
+                    if (ofd >= 0 && dt3_write_all(ofd, buf, k) != MPCP_OK)
+                        rc = DT3_SYS(MPCP_ERR_IO, "write %s/%s", dest, rel);
                     left -= k;
                 }
                 if (ofd >= 0) {
@@ -5011,13 +5360,15 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
                     files++;
                 }
                 size = dt3_r512(size) - size; /* only the padding is left */
-                if (size && lseek(tfd, (off_t)size, SEEK_CUR) < 0) rc = MPCP_ERR_IO;
+                if (rc == MPCP_OK && size && lseek(tfd, (off_t)size, SEEK_CUR) < 0)
+                    rc = DT3_SYS(MPCP_ERR_IO, "read the archive");
                 dt3_dir_close(pd);
                 continue;
             }
             dt3_dir_close(pd);
         }
-        if (lseek(tfd, (off_t)dt3_r512(size), SEEK_CUR) < 0) rc = MPCP_ERR_IO;
+        if (rc == MPCP_OK && lseek(tfd, (off_t)dt3_r512(size), SEEK_CUR) < 0)
+            rc = DT3_SYS(MPCP_ERR_IO, "read the archive");
     }
     free(buf);
     if (rc != MPCP_OK) dt3_dir_wipe(root, 0);
@@ -5031,7 +5382,7 @@ static long dt3_tar_extract_fd(int tfd, const char *dest, uint32_t *refused)
 static long dt3_tar_extract(const char *tar_path, const char *dest, uint32_t *refused)
 {
     int tfd = open(tar_path, O_RDONLY | O_CLOEXEC);
-    return tfd < 0 ? MPCP_ERR_IO : dt3_tar_extract_fd(tfd, dest, refused);
+    return tfd < 0 ? DT3_SYS(MPCP_ERR_IO, "open %s", tar_path) : dt3_tar_extract_fd(tfd, dest, refused);
 }
 
 /* ---------------------------------------------------------------------
@@ -5086,7 +5437,7 @@ static int dt3_src_fill(dt3_src_t *s)
         ZSTD_outBuffer ob = { s->obuf, s->ocap, 0 };
         size_t rem = ZSTD_compressStream2(s->cctx, &ob, &in,
                                           s->in_eof ? ZSTD_e_end : ZSTD_e_continue);
-        if (ZSTD_isError(rem)) return MPCP_ERR_IO;
+        if (ZSTD_isError(rem)) return DT3_ERR(MPCP_ERR_IO, "compress %s: %s", s->in->path, ZSTD_getErrorName(rem));
         s->ipos = in.pos;
         s->olen = ob.pos;
         if (s->in_eof && in.pos == in.size && rem == 0) s->zdone = true;
@@ -5540,7 +5891,7 @@ static bool dt3_stalled(dt3_stall_t *w, uint64_t n, uint64_t now, bool padded)
 
 static void dt3_stall_end(dt3_link_t *L)
 {
-    fprintf(stderr, "\n  error: the contact keeps the server busy without a transfer going on - ended\n");
+    (void)DT3_ERR(MPCP_ERR_TIMEOUT, "the contact keeps the server busy without a transfer going on: ended");
     L->stalled = true;
     (void)dt3_send(L, DT3_T_ABORT, 0, 0, NULL, 0);
 }
@@ -5551,10 +5902,10 @@ static int dt3_meta_exchange(dt3_link_t *L, const uint8_t *meta, size_t mlen, ui
     L->locked = true;
     for (;;) {
         uint64_t now = mpcp_now_ns();
-        if (g_dt3_interrupted) return MPCP_ERR_IO;
+        if (g_dt3_interrupted) return dt3_stopped();
         if (now - t0 > 30000000000ULL) {
             L->stalled = true;
-            return MPCP_ERR_TIMEOUT;
+            return DT3_ERR(MPCP_ERR_TIMEOUT, "the receiver did not answer the file announcement within 30 s");
         }
         if (now - last > 300000000ULL) {
             (void)dt3_send(L, DT3_T_META, 0, 0, meta, mlen);
@@ -5564,18 +5915,14 @@ static int dt3_meta_exchange(dt3_link_t *L, const uint8_t *meta, size_t mlen, ui
         int r = dt3_rx(L, 50000000ULL, &pk);
         if (r < 0) return r;
         if (r == 1 && pk.type == DT3_T_META_ACK && pk.blen >= 9) {
-            if (pk.body[8] == 2) {
-                fprintf(stderr, "  error: the receiver has no room for it (it always keeps some disk space free)\n");
-                return MPCP_ERR_NOSPACE;
-            }
-            if (pk.body[8] != 1) {
-                fprintf(stderr, "  error: receiver rejected the file\n");
-                return MPCP_ERR_IO;
-            }
+            if (pk.body[8] == 2) return DT3_ERR(MPCP_ERR_NOSPACE, "the receiver has no room for it");
+            if (pk.body[8] != 1)
+                return DT3_ERR(MPCP_ERR_IO, "the receiver refused the file (its own messages say why)");
             *offset = dt3_get64(pk.body);
             return MPCP_OK;
         }
-        if (r == 1 && pk.type == DT3_T_ABORT) return MPCP_ERR_IO;
+        if (r == 1 && pk.type == DT3_T_ABORT)
+            return DT3_ERR(MPCP_ERR_ABORTED, "the receiver ended the session before the transfer began");
     }
 }
 
@@ -5589,16 +5936,25 @@ static int dt3_send_nothing(dt3_link_t *L)
     return dt3_meta_exchange(L, meta, sizeof(meta), &off);
 }
 
+/* The other side went quiet in the middle of a transfer. */
+static int dt3_silent(const dt3_link_t *L, const char *who)
+{
+    char ips[96];
+    dt3_addr_str(&L->peer, true, ips, sizeof(ips));
+    return DT3_ERR(MPCP_ERR_TIMEOUT, "the %s (%s) has been silent for %u s", who, ips, (unsigned)(DT3_IDLE_NS / 1000000000ULL));
+}
+
 static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
 {
     const mpcp_config_t *cfg = L->cfg;
     dt3_in_t IN;
     char name[256];
-    if (dt3_in_open(&IN, path, name, sizeof(name)) != MPCP_OK) return MPCP_ERR_IO;
+    int rc = dt3_in_open(&IN, path, name, sizeof(name));
+    if (rc != MPCP_OK) return rc;
     uint64_t fsize = IN.size;
     if (IN.tar)
         printf("  Folder: %zu entries, %.1f MB as %s%s\n", IN.n, (double)fsize / 1048576.0, name,
-               IN.skipped ? " (symlinks/special files skipped)" : "");
+               IN.skipped ? " (some left out)" : "");
     if (info) {
         memset(info, 0, sizeof(*info));
         snprintf(info->name, sizeof(info->name), "%s", name);
@@ -5654,7 +6010,6 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
     S.pos = offset;
     S.compress = compress;
     crypto_generichash_init(&S.hs, NULL, 0, 32);
-    int rc = MPCP_OK;
     if (offset > 0) rc = dt3_in_hash_prefix(&IN, offset, &S.hs);
     S.icap = 1u << 18;
     S.ocap = compress ? ZSTD_CStreamOutSize() : (1u << 18);
@@ -5670,7 +6025,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
     T.txq = calloc(DT3_TXQ, sizeof(dt3_txrec_t));
     T.lostq = calloc(DT3_WIN * 2u, sizeof(uint64_t));
     if (rc == MPCP_OK && (!S.ibuf || !S.obuf || (compress && !S.cctx) || !T.slot || !T.txq || !T.lostq))
-        rc = MPCP_ERR_ALLOC;
+        rc = DT3_SYS(MPCP_ERR_ALLOC, "allocate the send window");
     T.total = UINT64_MAX;
     T.cwnd = 32.0;
     T.mode = BBR_STARTUP;
@@ -5696,7 +6051,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         uint64_t now = mpcp_now_ns();
         if (g_dt3_interrupted) {
             (void)dt3_send(L, DT3_T_ABORT, 0, 0, NULL, 0);
-            rc = MPCP_ERR_IO;
+            rc = dt3_stopped();
             break;
         }
         dt3_pkt_t pk;
@@ -5704,7 +6059,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         while ((r = dt3_rx(L, 0, &pk)) == 1) {
             if (pk.type == DT3_T_ACK) dt3_on_ack(L, &T, &pk, mpcp_now_ns());
             else if (pk.type == DT3_T_ABORT) {
-                r = MPCP_ERR_ABORTED;
+                r = DT3_ERR(MPCP_ERR_ABORTED, "the receiver stopped the transfer");
                 break;
             }
         }
@@ -5734,7 +6089,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
             break;
         }
         if (now - L->last_rx_ns > DT3_IDLE_NS) {
-            rc = MPCP_ERR_TIMEOUT;
+            rc = dt3_silent(L, "receiver");
             break;
         }
 
@@ -5762,7 +6117,8 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
                 dt3_txslot_t *s = &T.slot[seq % DT3_WIN];
                 if (seq < T.base || s->state != TX_LOST) continue;
                 if (++s->retx > DT3_MAX_RETX) {
-                    rc = MPCP_ERR_TIMEOUT;
+                    rc = DT3_ERR(MPCP_ERR_TIMEOUT, "packet %" PRIu64 " was lost %u times: the path does not carry them", seq,
+                                 (unsigned)DT3_MAX_RETX);
                     break;
                 }
                 dt3_tx_slot(L, &T, seq, now);
@@ -5818,7 +6174,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         r = dt3_rx(L, wait, &pk);
         if (r == 1) {
             if (pk.type == DT3_T_ACK) dt3_on_ack(L, &T, &pk, mpcp_now_ns());
-            else if (pk.type == DT3_T_ABORT) rc = MPCP_ERR_ABORTED;
+            else if (pk.type == DT3_T_ABORT) rc = DT3_ERR(MPCP_ERR_ABORTED, "the receiver stopped the transfer");
         } else if (r < 0) {
             rc = r;
         }
@@ -5835,7 +6191,7 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
         dt3_put64(fin + 8, fsize);
         memcpy(fin + 16, hash, 32);
         uint64_t last = 0, t0 = mpcp_now_ns();
-        rc = MPCP_ERR_TIMEOUT;
+        rc = DT3_ERR(MPCP_ERR_TIMEOUT, "all data was sent, but the receiver did not confirm the file within 30 s");
         while (mpcp_now_ns() - t0 < 30000000000ULL && !g_dt3_interrupted) {
             uint64_t now = mpcp_now_ns();
             if (now - last > 250000000ULL) {
@@ -5850,21 +6206,16 @@ static int dt3_send_file(dt3_link_t *L, const char *path, dt3_xfer_t *info)
             }
             if (r == 1 && pk.type == DT3_T_FIN_ACK && pk.blen >= 1) {
                 if (pk.body[0] == DT3_FIN_OK) rc = MPCP_OK;
-                else {
-                    fprintf(stderr, "  error: receiver reports %s\n",
-                            pk.body[0] == DT3_FIN_HASH ? "file hash MISMATCH (corrupted / stale partial file)"
-                                                       : "a write error on its side");
-                    rc = MPCP_ERR_IO;
-                }
+                else if (pk.body[0] == DT3_FIN_HASH)
+                    rc = DT3_ERR(MPCP_ERR_IO, "the receiver reports a file hash MISMATCH (corrupt, or a stale partial file)");
+                else rc = DT3_ERR(MPCP_ERR_IO, "the receiver reports a write error on its side");
                 break;
             }
             if (r == 1 && pk.type == DT3_T_ABORT) {
-                rc = MPCP_ERR_ABORTED;
+                rc = DT3_ERR(MPCP_ERR_ABORTED, "the receiver stopped before it confirmed the file");
                 break;
             }
         }
-    } else {
-        printf("\n");
     }
     if (rc == MPCP_OK) {
         double secs = (double)(mpcp_now_ns() - prog.start_ns) / 1e9;
@@ -5898,10 +6249,16 @@ typedef struct {
     crypto_generichash_state hs;
 } dt3_sink_t;
 
+static int dt3_sink_bad(const char *zstd)
+{
+    if (zstd) return DT3_ERR(MPCP_ERR_PROTO, "the sender's data does not decompress: %s", zstd);
+    return DT3_ERR(MPCP_ERR_PROTO, "the sender sends more data than it announced");
+}
+
 static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
 {
     if (!k->compressed) {
-        if (len > k->limit - k->written) return MPCP_ERR_PROTO;
+        if (len > k->limit - k->written) return dt3_sink_bad(NULL);
         if (dt3_write_all(k->fd, data, len) != MPCP_OK) return MPCP_ERR_IO;
         crypto_generichash_update(&k->hs, data, len);
         k->written += len;
@@ -5911,7 +6268,7 @@ static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
     while (in.pos < in.size) {
         ZSTD_outBuffer ob = { k->obuf, k->ocap, 0 };
         size_t r = ZSTD_decompressStream(k->dctx, &ob, &in);
-        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return MPCP_ERR_PROTO;
+        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return dt3_sink_bad(ZSTD_isError(r) ? ZSTD_getErrorName(r) : NULL);
         if (ob.pos) {
             if (dt3_write_all(k->fd, k->obuf, ob.pos) != MPCP_OK) return MPCP_ERR_IO;
             crypto_generichash_update(&k->hs, k->obuf, ob.pos);
@@ -5924,7 +6281,7 @@ static int dt3_sink_push(dt3_sink_t *k, const uint8_t *data, size_t len)
         ZSTD_outBuffer ob = { k->obuf, k->ocap, 0 };
         ZSTD_inBuffer none = { NULL, 0, 0 };
         size_t r = ZSTD_decompressStream(k->dctx, &ob, &none);
-        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return MPCP_ERR_PROTO;
+        if (ZSTD_isError(r) || ob.pos > k->limit - k->written) return dt3_sink_bad(ZSTD_isError(r) ? ZSTD_getErrorName(r) : NULL);
         if (ob.pos == 0) break;
         if (dt3_write_all(k->fd, k->obuf, ob.pos) != MPCP_OK) return MPCP_ERR_IO;
         crypto_generichash_update(&k->hs, k->obuf, ob.pos);
@@ -6029,10 +6386,10 @@ typedef struct {
 static int dt3_meta_parse(const uint8_t *b, size_t blen, dt3_meta_t *m)
 {
     memset(m, 0, sizeof(*m));
-    if (blen < 50 || blen > DT3_BODY) return MPCP_ERR_PROTO;
+    if (blen < 50 || blen > DT3_BODY) return DT3_ERR(MPCP_ERR_PROTO, "a file announcement of %zu bytes", blen);
     m->size = dt3_get64(b);
     m->flags = b[8];
-    if (m->size > (uint64_t)INT64_MAX) return MPCP_ERR_PROTO; /* not a file size */
+    if (m->size > (uint64_t)INT64_MAX) return DT3_ERR(MPCP_ERR_PROTO, "the announced file size is not one");
     memcpy(m->fp, b + 16, 32);
     size_t nl = dt3_get16(b + 48);
     if (nl > blen - 50) nl = blen - 50;
@@ -6125,18 +6482,18 @@ static int dt3_place(dt3_dir_t a, const char *from, dt3_dir_t d, const char *dir
         char nm[300];
         if (!dt3_name_try(name, suffix, k, nm, sizeof(nm)) ||
             (size_t)snprintf(path, cap, "%s/%s", dir, nm) >= cap)
-            return MPCP_ERR_IO;
+            return DT3_ERR(MPCP_ERR_IO, "%s/%s: path too long", dir, name);
         if (dt3_rename_new(a, from, d, nm) == 0) return MPCP_OK;
-        if (errno != EEXIST) return MPCP_ERR_IO;
+        if (errno != EEXIST) return DT3_SYS(MPCP_ERR_IO, "rename %s to %s", from, path);
     }
-    return MPCP_ERR_IO;
+    return DT3_ERR(MPCP_ERR_IO, "%s/%s: %d files of that name are there already", dir, name, DT3_NAME_TRIES);
 }
 
 /* dt3_place for a path. */
 static int dt3_move_new(const char *from, const char *dir, const char *name, char *path, size_t cap)
 {
     dt3_dir_t d = dt3_dir_open(dir);
-    if (d == DT3_DIR_NONE) return MPCP_ERR_IO;
+    if (d == DT3_DIR_NONE) return DT3_SYS(MPCP_ERR_IO, "open %s", dir);
     int rc = dt3_place(DT3_DIR_CWD, from, d, dir, name, "", path, cap);
     dt3_dir_close(d);
     return rc;
@@ -6227,10 +6584,14 @@ static bool dt3_resume_save(const dt3_resume_t *r, int fd)
     snprintf(tmp, sizeof(tmp), "%s.tmp", r->path);
     (void)unlink(tmp);
     int sfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (sfd < 0) return false;
+    if (sfd < 0) {
+        (void)DT3_SYS(MPCP_ERR_IO, "create %s", tmp);
+        return false;
+    }
     bool ok = dt3_write_all(sfd, (const uint8_t *)line, (size_t)n) == MPCP_OK;
     if (close(sfd) != 0) ok = false;
     if (ok && rename(tmp, r->path) == 0) return true;
+    (void)DT3_SYS(MPCP_ERR_IO, "write %s", r->path);
     (void)unlink(tmp);
     return false;
 }
@@ -6269,15 +6630,16 @@ static int dt3_unpack_folder(const char *tar_path, char *out, size_t cap)
     size_t bl = strlen(base);
     if (bl > 4 && !strcmp(base + bl - 4, ".tar")) base[bl - 4] = '\0';
     uint32_t refused = 0;
-    long n = dt3_pick_path(dir, base, "", out, cap) ? dt3_tar_extract(tar_path, out, &refused) : MPCP_ERR_IO;
+    long n = dt3_pick_path(dir, base, "", out, cap) ? dt3_tar_extract(tar_path, out, &refused)
+                                                    : DT3_ERR(MPCP_ERR_IO, "%s/%s: no free name", dir, base);
     if (n < 0) {
-        fprintf(stderr, "  error: could not unpack the folder%s: nothing of it was left, the archive is kept at %s\n",
-                g_dt3_interrupted ? " (stopped)" : "", tar_path);
+        dt_warn_rc("unpack", (int)n);
+        dt_warnx("unpack", "the folder is not unpacked: the archive is kept at %s", tar_path);
         return (int)n;
     }
     printf("  Unpacked %ld file(s) into %s%s\n", n, out,
            refused ? " (unsafe entries refused)" : "");
-    unlink(tar_path);
+    if (unlink(tar_path) != 0) dt_warn("unpack", "remove %s", tar_path);
     return MPCP_OK;
 }
 
@@ -6301,11 +6663,11 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     bool have_meta = false;
     uint64_t hello_last = 0;
     while (!have_meta) {
-        if (g_dt3_interrupted) return MPCP_ERR_IO;
+        if (g_dt3_interrupted) return dt3_stopped();
         uint64_t now = mpcp_now_ns();
         if (now - t0 > 30000000000ULL) {
             L->stalled = true;
-            return MPCP_ERR_TIMEOUT;
+            return DT3_ERR(MPCP_ERR_TIMEOUT, "the sender announced no file within 30 s");
         }
         if (!L->confirmed && now - hello_last > 200000000ULL) {
             dt3_send_hello(L);
@@ -6314,7 +6676,8 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         int r = dt3_rx(L, 100000000ULL, &pk);
         if (r < 0) return r;
         if (r == 1 && pk.type == DT3_T_META && pk.blen >= 50) have_meta = true;
-        if (r == 1 && pk.type == DT3_T_ABORT) return MPCP_ERR_IO;
+        if (r == 1 && pk.type == DT3_T_ABORT)
+            return DT3_ERR(MPCP_ERR_ABORTED, "the sender ended the session before the transfer began");
     }
     dt3_meta_t M;
     if (dt3_meta_parse(pk.body, pk.blen, &M) != MPCP_OK) {
@@ -6351,29 +6714,32 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     else snprintf(path, sizeof(path), "%s", o->out);
     snprintf(info->path, sizeof(info->path), "%s", path);
     if (!named) {
-        fprintf(stderr, "  Refused: no free name for %s in %s\n", name, dir);
         dt3_refuse(L, 0);
-        return MPCP_ERR_IO;
+        return DT3_ERR(MPCP_ERR_IO, "no free name for %s in %s", name, dir);
     }
     dt3_dir_t D = dt3_dir_open(dir);
+    if (D == DT3_DIR_NONE) {
+        int rc = DT3_SYS(MPCP_ERR_IO, "open %s", dir);
+        dt3_refuse(L, 0);
+        return rc;
+    }
     dt3_resume_t P;
     dt3_resume_key(&P, dir, target, !o->out_is_dir, &M, L);
     uint64_t offset = 0;
-    int fd = D == DT3_DIR_NONE ? -1 : dt3_resume_open(&P, D, fsize, &offset);
+    int fd = dt3_resume_open(&P, D, fsize, &offset);
     info->resumed = offset;
     printf("  Incoming: %s (%.1f MB)%s\n", name, (double)fsize / 1048576.0,
            offset ? " - resuming partial file" : "");
     /* a folder is unpacked next to its archive: room for both */
     uint64_t need = fsize - offset + (is_tar && !o->quarantine ? fsize : 0), avail, reserve;
     if (!dt3_room_for(dir, need, &avail, &reserve)) {
-        fprintf(stderr, "  Refused: it needs %.1f MB here, %.1f MB are free and %.1f MB always stay free.\n",
-                (double)need / 1048576.0, (double)avail / 1048576.0, (double)reserve / 1048576.0);
         dt3_refuse(L, 2); /* no room */
         if (fd >= 0) close(fd);
         dt3_dir_close(D);
-        return MPCP_ERR_NOSPACE;
+        return DT3_ERR(MPCP_ERR_NOSPACE, "refused %s: it needs %.1f MB in %s, %.1f MB are free and %.1f MB always stay free",
+                       name, (double)need / 1048576.0, dir, (double)avail / 1048576.0, (double)reserve / 1048576.0);
     }
-    if (fd < 0 && D != DT3_DIR_NONE) {
+    if (fd < 0) {
         if (o->out_is_dir) {
             fd = dt3_part_new(&P, D, name);
         } else { /* --out FILE: that file, replaced if it exists */
@@ -6382,7 +6748,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         }
     }
     if (fd < 0) {
-        fprintf(stderr, "  error [file]: %s: %s\n", path, strerror(errno));
+        (void)DT3_SYS(MPCP_ERR_IO, "create %s", path);
         dt3_refuse(L, 0);
         dt3_dir_close(D);
         return MPCP_ERR_IO;
@@ -6395,6 +6761,8 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     if (offset > 0 && dt3_hash_prefix(fd, offset, &K.hs) != MPCP_OK) offset = 0;
     if (offset == 0) crypto_generichash_init(&K.hs, NULL, 0, 32);
     if (ftruncate(fd, (off_t)offset) != 0 || lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+        (void)DT3_SYS(MPCP_ERR_IO, "truncate %s", path);
+        dt3_refuse(L, 0);
         close(fd);
         dt3_dir_close(D);
         return MPCP_ERR_IO;
@@ -6402,13 +6770,16 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
     K.fd = fd;
     K.written = offset;
     K.limit = fsize; /* never more than announced: no decompression bomb, no disk fill */
+    g_cause.rc = MPCP_OK;
     bool saved = dt3_resume_save(&P, fd);
-    if (!saved) fprintf(stderr, "  warning: cannot save resume state - if this is interrupted it starts over\n");
+    if (!saved)
+        dt_warnx("receive", "cannot save the resume state%s%s - if this is interrupted it starts over",
+                 g_cause.rc ? ": " : "", g_cause.rc ? dt3_why(g_cause.rc, (char[600]){ 0 }, 600) : "");
     if (compressed) {
         K.dctx = ZSTD_createDCtx();
         K.ocap = ZSTD_DStreamOutSize();
         K.obuf = malloc(K.ocap);
-        if (!K.dctx || !K.obuf) rc = MPCP_ERR_ALLOC;
+        if (!K.dctx || !K.obuf) rc = DT3_SYS(MPCP_ERR_ALLOC, "allocate the decompressor");
     }
     uint8_t meta_ack[9];
     dt3_put64(meta_ack, offset);
@@ -6422,7 +6793,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
 
     rslot_t *ring = calloc(DT3_WIN, sizeof(rslot_t));
     uint8_t *bits = calloc(DT3_WIN / 8u, 1);
-    if (!ring || !bits) rc = MPCP_ERR_ALLOC;
+    if (!ring || !bits) rc = DT3_SYS(MPCP_ERR_ALLOC, "allocate the receive window");
 
     uint64_t cum = 0, highest = 0;
     uint32_t pending = 0;
@@ -6441,11 +6812,11 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         if (fin_status && (now > linger_until || g_dt3_interrupted)) break; /* file complete */
         if (g_dt3_interrupted) {
             (void)dt3_send(L, DT3_T_ABORT, 0, 0, NULL, 0);
-            rc = MPCP_ERR_IO;
+            rc = dt3_stopped();
             break;
         }
         if (!fin_status && now - L->last_rx_ns > DT3_IDLE_NS) {
-            rc = MPCP_ERR_TIMEOUT;
+            rc = dt3_silent(L, "sender");
             break;
         }
         if (L->srv && !fin_status && dt3_stalled(&stall, cum, now, true)) {
@@ -6497,8 +6868,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     bits[ci >> 3] &= (uint8_t) ~(1u << (ci & 7u));
                     cum++;
                 }
-                if (rc == MPCP_ERR_PROTO)
-                    fprintf(stderr, "\n  error: invalid data stream (corrupt, or more than the sender announced)\n");
+                if (rc == MPCP_ERR_IO) (void)DT3_SYS(rc, "write %s/%s", dir, P.part);
                 break;
             }
             case DT3_T_FIN:
@@ -6509,11 +6879,16 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                 if (!fin_status && total != UINT64_MAX && cum >= total) {
                     uint8_t got_hash[32];
                     crypto_generichash_final(&K.hs, got_hash, 32);
-                    if (compressed && !K.frame_done) fin_status = DT3_FIN_IO;
-                    else if (K.written != fsize ||
+                    if (compressed && !K.frame_done) {
+                        fin_status = DT3_FIN_IO;
+                        (void)DT3_ERR(MPCP_ERR_IO, "%s: the compressed data ends early", name);
+                    } else if (K.written != fsize ||
                              sodium_memcmp(got_hash, want_hash, 32) != 0) fin_status = DT3_FIN_HASH;
                     else fin_status = DT3_FIN_OK;
-                    if (fsync(fd) != 0 && fin_status == DT3_FIN_OK) fin_status = DT3_FIN_IO;
+                    if (fin_status == DT3_FIN_OK && fsync(fd) != 0) {
+                        fin_status = DT3_FIN_IO;
+                        (void)DT3_SYS(MPCP_ERR_IO, "write %s/%s", dir, P.part);
+                    }
                     if (fin_status == DT3_FIN_OK) {
                         /* locked and named before the sender is told the file arrived */
 #ifdef _WIN32
@@ -6521,7 +6896,10 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                         snprintf(pp, sizeof(pp), "%s/%s", dir, P.part);
                         dt_mark_of_web(pp);
 #endif
-                        if (o->quarantine && fchmod(fd, 0) != 0) fin_status = DT3_FIN_IO;
+                        if (o->quarantine && fchmod(fd, 0) != 0) {
+                            fin_status = DT3_FIN_IO;
+                            (void)DT3_SYS(MPCP_ERR_IO, "chmod 000 %s/%s", dir, P.part);
+                        }
                         close(fd); /* Windows cannot rename an open file */
                         fd = -1;
                         if (fin_status == DT3_FIN_OK && o->out_is_dir &&
@@ -6548,7 +6926,7 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
                     need_ack = true;
                 }
                 break;
-            case DT3_T_ABORT: rc = MPCP_ERR_ABORTED; break;
+            case DT3_T_ABORT: rc = DT3_ERR(MPCP_ERR_ABORTED, "the sender stopped the transfer"); break;
             case DT3_T_GHOST:
                 /* answer some decoys so the reverse direction looks the same
                  * whether data or padding is flowing */
@@ -6581,13 +6959,10 @@ static int dt3_recv_file(dt3_link_t *L, const dt3_rxopt_t *o, dt3_xfer_t *info)
         }
         if (!fin_status) dt3_progress(&prog, "Receiving", K.written, fsize, false);
     }
-    if (!fin_status && rc != MPCP_OK) printf("\n");
-    if (rc == MPCP_OK && fin_status != DT3_FIN_OK) {
-        fprintf(stderr, "  error: %s\n",
-                fin_status == DT3_FIN_HASH ? "file hash MISMATCH - the corrupt file was deleted; transfer it again"
-                                           : "could not finish writing the file");
-        rc = fin_status == DT3_FIN_HASH ? MPCP_ERR_CRYPTO : MPCP_ERR_IO;
-    }
+    if (rc == MPCP_OK && fin_status == DT3_FIN_HASH) {
+        rc = DT3_ERR(MPCP_ERR_CRYPTO, "file hash MISMATCH: %s is not what was sent, and was deleted", name);
+        dt3_hint("transfer it again");
+    } else if (rc == MPCP_OK && fin_status != DT3_FIN_OK) rc = MPCP_ERR_IO; /* noted where it happened */
     if (rc == MPCP_OK) {
         printf("  Verified: BLAKE2b-256 matches the sender's file.\n");
         info->quarantined = o->quarantine; /* mode 000 until released */
@@ -6729,7 +7104,10 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
         (void)mkdir_p(dir);
     }
     int fd = open(cfg->log_file, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return;
+    if (fd < 0) {
+        dt_warn("log", "this %s is not in the log: open %s", what, cfg->log_file);
+        return;
+    }
     (void)flock(fd, LOCK_EX);
     /* previous chain value = last line's */
     char prev[33];
@@ -6784,8 +7162,9 @@ static void dt3_log(const mpcp_config_t *cfg, const char *what, const char *peer
     dt3_log_chain(prev, line, ch);
     char rec[1500];
     int rl = snprintf(rec, sizeof(rec), "%s chain=%s\n", line, ch);
-    if (rl > 0 && (size_t)rl < sizeof(rec)) (void)dt3_write_all(fd, (const uint8_t *)rec, (size_t)rl);
-    (void)fsync(fd);
+    if (rl > 0 && (size_t)rl < sizeof(rec) &&
+        (dt3_write_all(fd, (const uint8_t *)rec, (size_t)rl) != MPCP_OK || fsync(fd) != 0))
+        dt_warn("log", "this %s may not be in the log: write %s", what, cfg->log_file);
     (void)flock(fd, LOCK_UN);
     close(fd);
 }
@@ -6802,7 +7181,7 @@ static void dt3_report_tamper(const mpcp_config_t *cfg, const dt3_link_t *L, con
     char note[160];
     snprintf(note, sizeof(note), "dropped %u forged and %u replayed packet(s) - someone on the path is meddling",
              L->auth_fail, L->replays);
-    printf("  warning: %s. Nothing of theirs was accepted.\n", note);
+    dt_warnx("session", "%s.\nNothing of theirs was accepted.", note);
     dt3_log(cfg, "TAMPER", who, L->peer_known ? &L->peer : NULL, peer_pk, NULL, MPCP_ERR_PROTO, note);
 }
 
@@ -7045,6 +7424,30 @@ static void dt3_rm_rf(const char *path)
         (void)chmod(path, 0600);
         unlink(path);
     }
+}
+
+/* What fd (1, 2) gets goes to path; returns what to give ut_shown. */
+static int ut_capture(int fd, const char *path)
+{
+    fflush(stdout);
+    fflush(stderr);
+    int keep = dup(fd), f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(f, fd);
+    close(f);
+    return keep;
+}
+
+/* fd is itself again.  Did it get what? */
+static bool ut_shown(int fd, int keep, const char *path, const char *what)
+{
+    fflush(stdout);
+    fflush(stderr);
+    dup2(keep, fd);
+    close(keep);
+    char b[4096] = { 0 };
+    FILE *f = fopen(path, "r");
+    if (f) (void)!fread(b, 1, sizeof(b) - 1, f), fclose(f);
+    return strstr(b, what) != NULL;
 }
 
 /* Two identities + a shared pair secret, as pairing would leave them. */
@@ -8801,19 +9204,12 @@ static void ut_firewall(void)
     snprintf(p, sizeof(p), "%s/ip6tables.broken", dir);
     dt3_put_text(p, "");
     fflush(stdout);
-    int keep = dup(STDOUT_FILENO), cap = open(calls, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    dup2(cap, STDOUT_FILENO);
+    int keep = ut_capture(STDERR_FILENO, calls);
     ok = fw_open_port(FW_IPTABLES, 10000);
-    fflush(stdout);
-    dup2(keep, STDOUT_FILENO);
-    close(keep);
-    close(cap);
+    bool told = ut_shown(STDERR_FILENO, keep, calls, "ip6tables refused");
     ok = ok && dt3_has_text(ip4, v4);
     fw_cleanup();
-    char msg[2048] = { 0 };
-    FILE *f = fopen(calls, "r");
-    if (f) (void)!fread(msg, 1, sizeof(msg) - 1, f), fclose(f);
-    UT("firewall: an ip6tables failure is reported", ok && dt3_has_text(ip4, "") && strstr(msg, "ip6tables refused"));
+    UT("firewall: an ip6tables failure is reported", ok && dt3_has_text(ip4, "") && told);
     unlink(p);
 
     /* a crash: the record stays, unlocked */
@@ -9051,6 +9447,86 @@ static void ut_server(void); /* after the server loop */
 static void ut_worker(void); /* after the session process */
 #endif
 
+static int dt3_resolve_peer(const char *in, dt3_peer_t *out, mpcp_contact_t **contact);
+
+static bool ut_said(int rc, const char *out, const char *want)
+{
+    int keep = ut_capture(STDERR_FILENO, out);
+    mpcp_perror("send", rc);
+    return ut_shown(STDERR_FILENO, keep, out, want);
+}
+
+static int ut_status(int err)
+{
+    errno = err;
+    return dt_exit_status(DT3_SYS(MPCP_ERR_IO, "x"));
+}
+
+static void ut_errors(void)
+{
+    char dir[512], out[700], want[900], p[700];
+    if (dt3_tmpdir(dir, sizeof(dir), "ute") != 0) {
+        UT("errors: temp dir", false);
+        return;
+    }
+    snprintf(out, sizeof(out), "%s/out", dir);
+    bool ok = MPCP_NERRS == 1 - MPCP_ERR_MIDDLE;
+    for (size_t i = 0; i < MPCP_NERRS; i++)
+        ok = ok && (int)mpcp_errs[i].rc == -(int)i && dt_exname((int)mpcp_errs[i].ex)[0] == 'E';
+    UT("errors: every code has a name, a text and an exit status", ok);
+    UT("errors: errno by name, the same words everywhere",
+       !strcmp(dt_errname(EACCES), "EACCES") && !strcmp(dt_strerror(EADDRINUSE), "Address already in use"));
+
+    errno = EACCES;
+    int rc = DT3_SYS(MPCP_ERR_IO, "open %s", "/srv/in"), line = __LINE__;
+    snprintf(want, sizeof(want), "delta-t: send: open /srv/in: Permission denied\n"
+                                 "         errno 13 (EACCES), MPCP_ERR_IO (-5), Delta-T.c:%d\n", line);
+    UT("errors: what, on what and why, then errno, code and source line", rc == MPCP_ERR_IO && ut_said(rc, out, want));
+    rc = DT3_ERR(MPCP_ERR_TIMEOUT, "no answer from %s", "a\033[31mb\nc");
+    dt3_hint("one\ntwo");
+    snprintf(want, sizeof(want), "delta-t: send: no answer from a_[31mb c\n         MPCP_ERR_TIMEOUT (-6), Delta-T.c:%d\n"
+                                 "         hint: one\n         two\n", __LINE__ - 3);
+    UT("errors: nothing in them drives the terminal", ut_said(rc, out, want));
+    UT("errors: a note for another failure is not shown with this one",
+       ut_said(MPCP_ERR_NAT, out, "delta-t: send: NAT traversal failed\n         MPCP_ERR_NAT (-10)\n"));
+    UT("errors: the exit status says what kind it was",
+       ut_status(ENOENT) == DT_EX_NOINPUT && ut_status(EACCES) == DT_EX_NOPERM && ut_status(ENOSPC) == DT_EX_CANTCREAT &&
+           ut_status(EADDRINUSE) == DT_EX_UNAVAILABLE && ut_status(EIO) == DT_EX_IOERR &&
+           dt_exit_status(DT3_ERR(MPCP_ERR_CRYPTO, "x")) == DT_EX_TAMPER &&
+           dt_exit_status(dt3_as(DT_EX_NOHOST, DT3_ERR(MPCP_ERR_PARAM, "x"))) == DT_EX_NOHOST);
+    g_dt3_interrupted = 1;
+    ok = dt_exit_status(MPCP_ERR_IO) == DT_EX_INTR;
+    g_dt3_interrupted = 0;
+    UT("errors: Ctrl-C has a status of its own", ok);
+
+    dt3_in_t IN;
+    char name[256];
+    snprintf(p, sizeof(p), "%s/nothing", dir);
+    ok = dt3_in_open(&IN, p, name, sizeof(name)) == MPCP_ERR_IO && g_cause.err == ENOENT && strstr(g_cause.text, p);
+    UT("errors: a file that is not there is named", ok);
+    dt3_addr_t a[DT3_MAX_ADDR];
+    dt3_peer_t peer;
+    mpcp_contact_t *ct;
+    ok = dt3_resolve("[::1", 1, a, DT3_MAX_ADDR) == 0 && g_cause.ex == DT_EX_USAGE;
+    UT("errors: an address that is none is told from one that does not resolve",
+       ok && dt3_resolve_peer("255.255.255.255", &peer, &ct) == -1 && g_cause.ex == DT_EX_NOHOST);
+
+    /* a contacts file that cannot be read is not replaced by a new one */
+    contacts_path(p, sizeof(p));
+    snprintf(want, sizeof(want), "%s", p);
+    *strrchr(want, '/') = '\0';
+    (void)mkdir_p(want);
+    (void)mkdir(p, 0700); /* a folder: neither root nor anybody can read it as a file */
+    rc = contacts_load();
+    ok = rc == MPCP_ERR_IO && dt_exit_status(rc) == DT_EX_CONFIG;
+    struct stat st;
+    UT("errors: contacts that cannot be read are never overwritten",
+       ok && contacts_save() == MPCP_ERR_IO && stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    (void)rmdir(p);
+    UT("errors: no contacts file is no error", contacts_load() == MPCP_OK && contact_count == 0);
+    dt3_rm_rf(dir);
+}
+
 static int main_test(void)
 {
     printf("\nDelta-T unit tests\n==================\n");
@@ -9058,6 +9534,7 @@ static int main_test(void)
     char home[512];
     if (dt3_tmpdir(home, sizeof(home), "uthome") != 0) return 1;
     dt3_test_home(home);
+    ut_errors();
     ut_psk();
     ut_profiles();
     ut_helpers();
@@ -9123,7 +9600,7 @@ static int dt3_sess_link(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t *L)
         rc = dt3_link_use_contacts(L, s->cands, 1, false, false);
     } else if (s->any_contact) {
         int n = s->ncands = dt3_paired_list(s->cands, false);
-        rc = n ? dt3_link_use_contacts(L, s->cands, n, false, false) : MPCP_ERR_PARAM;
+        rc = dt3_link_use_contacts(L, s->cands, n, false, false);
     } else {
         rc = dt3_link_use_psk(L);
     }
@@ -9186,9 +9663,10 @@ static int dt3_sess_transfer(const mpcp_config_t *cfg, dt3_sess_t *s, dt3_link_t
         if (x.partial)
             printf("  Partial data kept - run the same transfer again to resume.\n");
     }
-    char note[96];
-    snprintf(note, sizeof(note), "%s%s%s%s", L->ncand ? "contact" : "psk", x.tar ? ", folder" : "",
-             x.nothing ? ", nothing queued" : "", L->have_keys ? "" : ", no session");
+    char note[700], why[600] = "";
+    if (rc != MPCP_OK) dt3_why(rc, why, sizeof(why));
+    snprintf(note, sizeof(note), "%s%s%s%s%s%s", L->ncand ? "contact" : "psk", x.tar ? ", folder" : "",
+             x.nothing ? ", nothing queued" : "", L->have_keys ? "" : ", no session", why[0] ? ": " : "", why);
     dt3_log(cfg, s->is_sender ? "SEND" : "RECV", who, L->peer_known ? &L->peer : NULL,
             pc ? pc->pk : NULL, &x, rc, note);
     dt3_report_tamper(cfg, L, who, pc ? pc->pk : NULL);
@@ -9210,7 +9688,7 @@ static void dt3_list_contacts(void)
     }
 }
 
-/* Contact alias or address.  Returns 1 = set, 0 = empty, -1 = EOF/invalid. */
+/* Contact alias or address.  Returns 1 = set, -1 = invalid (why is noted). */
 static int dt3_resolve_peer(const char *in, dt3_peer_t *out, mpcp_contact_t **contact)
 {
     *contact = contact_find(in);
@@ -9218,17 +9696,18 @@ static int dt3_resolve_peer(const char *in, dt3_peer_t *out, mpcp_contact_t **co
     if (*contact) dt3_hostport((*contact)->host, (*contact)->port, spec, sizeof(spec));
     else snprintf(spec, sizeof(spec), "%s", in);
     dt3_addr_t all[DT3_MAX_ADDR];
+    if (*contact && !(*contact)->host[0]) {
+        (void)dt3_as(DT_EX_NOHOST, DT3_ERR(MPCP_ERR_PARAM, "contact %s has no address stored", in));
+        return -1;
+    }
     int n = dt3_resolve(spec, 10000, all, DT3_MAX_ADDR);
     out->n = 0;
     for (int i = 0; i < n; i++)
         if (dt3_addr_unicast(&all[i])) out->a[out->n++] = all[i];
-    if (out->n == 0) {
-        bool v6 = strchr(spec, ':') != strrchr(spec, ':');
-        fprintf(stderr, "  error [peer]: cannot resolve '%s' to a unicast address%s\n", in,
-                v6 && !dt3_have_v6() ? " (this machine has no IPv6)" : "");
-        return -1;
-    }
-    return 1;
+    if (n > 0 && out->n == 0)
+        (void)dt3_as(DT_EX_NOHOST, DT3_ERR(MPCP_ERR_PARAM, "%s is not the address of one device (it is multicast, broadcast or unspecified)", spec));
+    if (out->n == 0 && strchr(spec, ':') != strrchr(spec, ':') && !dt3_have_v6()) dt3_hint("this machine has no IPv6");
+    return out->n ? 1 : -1;
 }
 
 /* ---------------------------------------------------------------------
@@ -9726,6 +10205,7 @@ typedef struct {
 typedef struct {
     int rc;
     bool nothing;
+    bool said; /* why it failed was shown already */
     char saved[1024];
     dt3_addr_t peer;
     dt3_pairing_t pair;
@@ -9824,7 +10304,7 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
         dt3_print_addresses(&L, &upnp);
         fw_maybe_open(L.local_port);
         dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_SESSION);
-        rc = J ? MPCP_OK : MPCP_ERR_ALLOC;
+        rc = J ? MPCP_OK : DT3_ERR(MPCP_ERR_ALLOC, "no locked memory for the session");
         if (J) {
             J->s = *s;
             J->n = s->ncands;
@@ -9841,8 +10321,9 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
             } else {
                 snprintf(dir, sizeof(J->rw[0]), "%s", s->path);
                 sl = strrchr(dir, '/');
-                if (s->path_is_dir) (void)mkdir_p(dir);
-                else if (sl && sl > dir) *sl = '\0';
+                if (s->path_is_dir) {
+                    if (mkdir_p(dir) != MPCP_OK) dt_warn_rc("receive", MPCP_ERR_IO);
+                } else if (sl && sl > dir) *sl = '\0';
                 else snprintf(dir, sizeof(J->rw[0]), "%s", sl ? "/" : ".");
                 if (!dt3_resume_dir(J->rw[1], sizeof(J->rw[1]))) J->rw[1][0] = '\0';
             }
@@ -9853,11 +10334,11 @@ static int ui_run_session(const mpcp_config_t *cfg, dt3_sess_t *s)
             s->nothing = O.nothing;
             snprintf(s->saved, sizeof(s->saved), "%s", O.saved);
             sodium_free(J);
-        } else mpcp_perror("setup", rc);
+        } else mpcp_perror(s->is_sender ? "send" : "receive", rc);
         dt3_link_close(&L);
         dt3_upnp_unmap(&upnp);
     } else {
-        mpcp_perror("setup", rc);
+        mpcp_perror(s->is_sender ? "send" : "receive", rc);
     }
     fw_cleanup();
     dt3_sigint_restore(&old_sa);
@@ -9885,7 +10366,7 @@ static bool ui_go(void)
 /* Returns 0 = done or backed out, 1 = failed. */
 static int run_send(mpcp_config_t *cfg)
 {
-    contacts_load();
+    (void)contacts_load();
     dt3_sess_t s;
     memset(&s, 0, sizeof(s));
     s.is_sender = true;
@@ -9980,7 +10461,7 @@ static int run_send(mpcp_config_t *cfg)
 
 static int run_receive(mpcp_config_t *cfg)
 {
-    contacts_load();
+    (void)contacts_load();
     dt3_sess_t s;
     memset(&s, 0, sizeof(s));
     s.is_sender = false;
@@ -10289,8 +10770,9 @@ static int dt3_pair_exchange(dt3_link_t *L, const uint8_t my_pk[32], uint16_t my
     L->locked = true;
     while (rc == MPCP_OK && !done) {
         uint64_t now = mpcp_now_ns();
-        if (g_dt3_interrupted) rc = MPCP_ERR_IO;
-        else if (now - t0 > 30000000000ULL) rc = MPCP_ERR_TIMEOUT;
+        if (g_dt3_interrupted) rc = dt3_stopped();
+        else if (now - t0 > 30000000000ULL)
+            rc = DT3_ERR(MPCP_ERR_TIMEOUT, "the other device did not finish the key exchange within 30 s");
         if (rc != MPCP_OK) break;
         if (now - last > (linger > 0 ? 40000000ULL : 200000000ULL)) {
             /* the other side shows its values only once it has our commitment */
@@ -10310,23 +10792,25 @@ static int dt3_pair_exchange(dt3_link_t *L, const uint8_t my_pk[32], uint16_t my
                 committed = true;
                 last = 0;
             } else if (sodium_memcmp(peer_commit, pk.body, sizeof(peer_commit)) != 0) {
-                rc = MPCP_ERR_MIDDLE;
+                rc = DT3_ERR(MPCP_ERR_MIDDLE, "%s", mpcp_strerror(MPCP_ERR_MIDDLE));
             }
         } else if (pk.type == DT3_T_PAIR_REVEAL && pk.blen >= sizeof(mine) && committed) {
             /* one that overtook its commitment is dropped: it comes again */
             dt3_pair_commit(check, L, peer_role, pk.body);
-            if (sodium_memcmp(check, peer_commit, sizeof(check)) != 0) rc = MPCP_ERR_MIDDLE;
+            if (sodium_memcmp(check, peer_commit, sizeof(check)) != 0)
+                rc = DT3_ERR(MPCP_ERR_MIDDLE, "%s", mpcp_strerror(MPCP_ERR_MIDDLE));
             if (!have) last = 0;
             memcpy(theirs, pk.body, sizeof(theirs));
             have = true;
             if (pk.body[DT3_PAIR_VALUES] & 1u) peer_has = true;
         } else if (pk.type == DT3_T_ABORT) {
-            rc = MPCP_ERR_IO;
+            rc = DT3_ERR(MPCP_ERR_ABORTED, "the other device ended the pairing");
         }
         sodium_memzero(&pk, sizeof(pk));
         if (have && peer_has && linger < 0) linger = 10; /* let the peer finish too */
     }
-    if (rc == MPCP_OK && sodium_memcmp(theirs, my_pk, 32) == 0) rc = MPCP_ERR_PROTO;
+    if (rc == MPCP_OK && sodium_memcmp(theirs, my_pk, 32) == 0)
+        rc = DT3_ERR(MPCP_ERR_PROTO, "the other device has the same identity key as this one: it is a copy of this one");
     if (rc == MPCP_OK) {
         const uint8_t *snd = L->is_sender ? mine : theirs, *rcv = L->is_sender ? theirs : mine;
         uint8_t ctx[128], code[32];
@@ -10373,7 +10857,7 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     memset(seen, 0, sizeof(*seen));
     cfg->psk_len = strlen(cfg->psk);
     if (mpcp_config_check_psk(cfg) != MPCP_OK) {
-        mpcp_perror("pairing code", MPCP_ERR_ENTROPY);
+        mpcp_perror("pair", MPCP_ERR_ENTROPY);
         sodium_memzero(cfg->psk, sizeof(cfg->psk));
         return MPCP_ERR_ENTROPY;
     }
@@ -10385,7 +10869,7 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     cfg->psk_len = 0;
     if (rc != MPCP_OK) {
         dt3_sigint_restore(&old_sa);
-        mpcp_perror("pairing", rc);
+        mpcp_perror("pair", rc);
         return rc;
     }
     dt3_upnp_t upnp;
@@ -10400,7 +10884,8 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     fflush(stdout);
     *seen = L.peer;
     dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_PAIR);
-    rc = J ? MPCP_OK : MPCP_ERR_ALLOC;
+    bool said = false;
+    rc = J ? MPCP_OK : DT3_ERR(MPCP_ERR_ALLOC, "no locked memory for the session");
     if (J) {
         J->s.timeout_s = inviter ? 0u : 180u;
         memcpy(J->my_pk, my_pk, 32);
@@ -10408,6 +10893,7 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
         dt3_out_t O;
         dt3_job_run(J, &L, &side, &O);
         rc = O.rc;
+        said = O.said;
         *P = O.pair;
         if (O.peer.sin6_family) *seen = O.peer;
         sodium_memzero(&O, sizeof(O));
@@ -10419,8 +10905,10 @@ static int dt3_pair_connect(mpcp_config_t *cfg, bool inviter, const dt3_peer_t *
     dt3_sigint_restore(&old_sa);
     if (rc != MPCP_OK) {
         if (g_dt3_interrupted) printf("\n  Stopped.\n");
-        else if (rc != MPCP_ERR_CONFINE) mpcp_perror("pairing", rc); /* that one was explained */
-        dt3_log(cfg, "PAIR", "-", seen, NULL, NULL, rc, "pairing failed");
+        else if (!said) mpcp_perror("pair", rc);
+        char note[700], why[600];
+        snprintf(note, sizeof(note), "pairing failed: %s", dt3_why(rc, why, sizeof(why)));
+        dt3_log(cfg, "PAIR", "-", seen, NULL, NULL, rc, note);
     }
     return rc;
 }
@@ -10434,33 +10922,58 @@ static void dt3_pair_default_addr(const dt3_pairing_t *P, const dt3_addr_t *seen
     dt3_hostport(ip, P->port, out, cap);
 }
 
+static int dt3_alias_bad(const char *alias)
+{
+    return DT3_ERR(MPCP_ERR_PARAM, "'%s' is not a contact name: letters, digits, - _ . and at most %d of them", alias,
+                   ALIAS_LEN - 1);
+}
+
+static int dt3_contacts_full(void)
+{
+    return DT3_ERR(MPCP_ERR_PARAM, "the contact list is full (%d)", MAX_CONTACTS);
+}
+
 /* Save a confirmed pairing as contact alias (replacing one of that name). */
 static int dt3_pair_store(const mpcp_config_t *cfg, const char *alias, const char *addr, const dt3_pairing_t *P,
                           const dt3_addr_t *seen, bool inviter)
 {
     mpcp_contact_t nc;
     memset(&nc, 0, sizeof(nc));
-    if (!contact_alias_ok(alias) || !dt3_contact_set_addr(&nc, addr, P->port)) return MPCP_ERR_PARAM;
+    if (!contact_alias_ok(alias)) return dt3_alias_bad(alias);
+    if (!dt3_contact_set_addr(&nc, addr, P->port))
+        return DT3_ERR(MPCP_ERR_PARAM, "'%s' is not an address: use HOST, HOST:PORT or [IPv6]:PORT", addr);
     snprintf(nc.alias, ALIAS_LEN, "%s", alias);
     memcpy(nc.pk, P->pk, 32);
     memcpy(nc.secret, P->secret, 32);
     nc.paired = true;
-    contacts_load();
+    int rc = contacts_load();
     mpcp_contact_t *c = contact_find(alias);
+    if (rc != MPCP_OK || (!c && contact_count >= MAX_CONTACTS)) {
+        sodium_memzero(&nc, sizeof(nc));
+        return rc != MPCP_OK ? rc : dt3_contacts_full();
+    }
     if (!c) {
-        if (contact_count >= MAX_CONTACTS) {
-            sodium_memzero(&nc, sizeof(nc));
-            return MPCP_ERR_PARAM;
-        }
         c = &contacts[contact_count++];
     }
     *c = nc;
     sodium_memzero(&nc, sizeof(nc));
-    int rc = contacts_save();
+    rc = contacts_save();
     dt3_xfer_t x;
     memset(&x, 0, sizeof(x));
     dt3_log(cfg, "PAIR", alias, seen, P->pk, &x, rc, inviter ? "invited" : "joined");
     return rc;
+}
+
+static int dt3_pair_fail(mpcp_config_t *cfg, int rc)
+{
+    sodium_memzero(cfg->psk, sizeof(cfg->psk));
+    mpcp_perror("pair", rc);
+    return rc;
+}
+
+static int dt3_no_input(const char *what)
+{
+    return DT3_ERR(MPCP_ERR_PARAM, "the input ended before %s was given", what);
 }
 
 /* mode: 0 = ask, 1 = show a code (invite), 2 = enter a code (join).
@@ -10468,15 +10981,13 @@ static int dt3_pair_store(const mpcp_config_t *cfg, const char *alias, const cha
  * sides punch through when both are behind NAT without UPnP). */
 static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
 {
-    contacts_load();
+    int rc = contacts_load();
+    if (rc != MPCP_OK) return dt3_pair_fail(cfg, rc);
     banner("Pair with a contact");
     printf("  Pairing links two devices once. Afterwards transfers between you need\n"
            "  no PSK, and server mode accepts only paired contacts.\n");
     uint8_t my_sk[64], my_pk[32];
-    if (dt3_identity(cfg, my_sk, my_pk) != MPCP_OK) {
-        fprintf(stderr, "  error: cannot load or create the identity key in %s\n", cfg->auth_keydir);
-        return 1;
-    }
+    if ((rc = dt3_identity(cfg, my_sk, my_pk)) != MPCP_OK) return dt3_pair_fail(cfg, rc);
     sodium_memzero(my_sk, sizeof(my_sk));
     char fp[20];
     dt3_id_fp(my_pk, fp);
@@ -10485,14 +10996,14 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         printf("\n  1) Show a pairing code (the other person types it in)\n");
         printf("  2) Enter the code shown on the other device\n");
         char b[8] = { 0 };
-        if (read_line("Select [1/2]: ", b, sizeof(b)) != 0) return 1;
+        if (read_line("Select [1/2]: ", b, sizeof(b)) != 0) return dt3_pair_fail(cfg, dt3_no_input("the choice"));
         mode = b[0] == '2' ? 2 : 1;
     }
     bool inviter = (mode == 1);
     dt3_peer_t peer = { .n = 0 };
     if (inviter) {
         char g[256];
-        if (mpcp_generate_psk(g, sizeof(g)) != MPCP_OK) return 1;
+        if ((rc = mpcp_generate_psk(g, sizeof(g))) != MPCP_OK) return dt3_pair_fail(cfg, rc);
         snprintf(cfg->psk, sizeof(cfg->psk), "%s", g);
         sodium_memzero(g, sizeof(g));
         ui_show_code("Pairing code", cfg->psk);
@@ -10501,43 +11012,40 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         else read_line("  Their address, only if you are both behind NAT [Enter = just listen]: ", in, sizeof(in));
         mpcp_contact_t *c = NULL;
         if (in[0]) {
-            if (dt3_resolve_peer(in, &peer, &c) != 1) {
-                sodium_memzero(cfg->psk, sizeof(cfg->psk));
-                return 1;
-            }
+            if (dt3_resolve_peer(in, &peer, &c) != 1) return dt3_pair_fail(cfg, MPCP_ERR_PARAM);
         }
     } else {
-        if (read_secret("  Pairing code (hidden): ", cfg->psk, sizeof(cfg->psk)) != 0) return 1;
+        if (read_secret("  Pairing code (hidden): ", cfg->psk, sizeof(cfg->psk)) != 0)
+            return dt3_pair_fail(cfg, dt3_no_input("the pairing code"));
         char in[256] = { 0 };
         if (addr) snprintf(in, sizeof(in), "%s", addr);
-        else if (read_line("  Other device's address (IP[:port]): ", in, sizeof(in)) != 0) {
-            sodium_memzero(cfg->psk, sizeof(cfg->psk));
-            return 1;
-        }
+        else if (read_line("  Other device's address (IP[:port]): ", in, sizeof(in)) != 0)
+            return dt3_pair_fail(cfg, dt3_no_input("the other device's address"));
         mpcp_contact_t *c = NULL;
-        if (dt3_resolve_peer(in, &peer, &c) != 1) {
-            sodium_memzero(cfg->psk, sizeof(cfg->psk));
-            return 1;
-        }
+        if (dt3_resolve_peer(in, &peer, &c) != 1) return dt3_pair_fail(cfg, MPCP_ERR_PARAM);
     }
     dt3_pairing_t P;
     dt3_addr_t seen;
-    if (dt3_pair_connect(cfg, inviter, &peer, my_pk, &P, &seen) != MPCP_OK) return 1;
+    if ((rc = dt3_pair_connect(cfg, inviter, &peer, my_pk, &P, &seen)) != MPCP_OK) return rc;
     dt3_id_fp(P.pk, fp);
     banner("Confirm");
     printf("  Other device's identity : %s\n", fp);
     printf("  Safety code             : %s\n", P.code);
     if (!ask_yn("  Does the other screen show the same safety code?", false)) {
-        printf("  Not saved. Pair again, and only over a channel you trust.\n");
         sodium_memzero(&P, sizeof(P));
-        return 1;
+        rc = DT3_ERR(MPCP_ERR_MIDDLE, "the safety codes were not confirmed to be the same: not saved");
+        dt3_hint("pair again, and only over a channel you trust");
+        return dt3_pair_fail(cfg, rc);
     }
-    contacts_load();
+    if ((rc = contacts_load()) != MPCP_OK) {
+        sodium_memzero(&P, sizeof(P));
+        return dt3_pair_fail(cfg, rc);
+    }
     char alias[ALIAS_LEN] = { 0 };
     for (;;) {
         if (read_line("  Name for this contact (letters, digits, - _ .): ", alias, sizeof(alias)) != 0) {
             sodium_memzero(&P, sizeof(P));
-            return 1;
+            return dt3_pair_fail(cfg, dt3_no_input("a name"));
         }
         if (!contact_alias_ok(alias)) {
             printf("  Invalid name.\n");
@@ -10545,9 +11053,8 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
         }
         if (contact_find(alias) && !ask_yn("  That name exists. Replace it?", false)) continue;
         if (!contact_find(alias) && contact_count >= MAX_CONTACTS) {
-            printf("  Contact list full.\n");
             sodium_memzero(&P, sizeof(P));
-            return 1;
+            return dt3_pair_fail(cfg, dt3_contacts_full());
         }
         break;
     }
@@ -10558,7 +11065,6 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
            alias);
     char prompt[200];
     snprintf(prompt, sizeof(prompt), "  Address [%s]: ", defaddr);
-    int rc;
     for (;;) {
         read_line(prompt, in, sizeof(in));
         rc = dt3_pair_store(cfg, alias, in[0] ? in : defaddr, &P, &seen, inviter);
@@ -10570,8 +11076,9 @@ static int run_pair(mpcp_config_t *cfg, int mode, const char *addr)
     mpcp_contact_t *c = contact_find(alias);
     char hp[160] = "-";
     if (c) dt3_hostport(c->host, c->port, hp, sizeof(hp));
-    if (rc == MPCP_OK) printf("  -> paired with %s (%s)\n", alias, hp);
-    return rc == MPCP_OK ? 0 : 1;
+    if (rc != MPCP_OK) return dt3_pair_fail(cfg, rc);
+    printf("  -> paired with %s (%s)\n", alias, hp);
+    return rc;
 }
 
 /* ---------------------------------------------------------------------
@@ -10613,8 +11120,8 @@ static void dt3_server_dirs(const mpcp_config_t *cfg, const char *alias, const c
                             char *out, size_t cap)
 {
     if ((size_t)snprintf(out, cap, "%s/%s/%s", cfg->server_dir, box, alias) >= cap)
-        fprintf(stderr, "  warning: the server folder path is too long: %s\n", cfg->server_dir);
-    (void)mkdir_p(out);
+        dt_warnx("server", "the server folder path is too long: %s", cfg->server_dir);
+    if (mkdir_p(out) != MPCP_OK) dt_warn_rc("server", MPCP_ERR_IO);
 }
 
 typedef struct {
@@ -10627,13 +11134,18 @@ typedef struct {
 
 static int run_server(mpcp_config_t *cfg)
 {
-    contacts_load();
+    int rc0 = contacts_load();
+    if (rc0 != MPCP_OK) {
+        mpcp_perror("server", rc0);
+        return rc0;
+    }
     mpcp_contact_t *list[MAX_CONTACTS];
     int n = dt3_paired_list(list, true);
     banner("Server mode");
     if (n == 0) {
-        fprintf(stderr, "  No paired contacts with a stored address. Pair first (Contacts menu).\n");
-        return 1;
+        rc0 = dt3_as(DT_EX_NOUSER, DT3_ERR(MPCP_ERR_PARAM, "no paired contact with a stored address: pair with someone first"));
+        mpcp_perror("server", rc0);
+        return rc0;
     }
     char d[1200];
     printf("  Accepting only these paired contacts, only from their stored address:\n");
@@ -10654,11 +11166,11 @@ static int run_server(mpcp_config_t *cfg)
     dt3_upnp_t upnp;
     memset(&upnp, 0, sizeof(upnp));
     dt3_link_t L0;
-    int rc0 = dt3_link_socket(&L0, cfg, false, cfg->port_base);
+    rc0 = dt3_link_socket(&L0, cfg, false, cfg->port_base);
     if (rc0 != MPCP_OK) {
         mpcp_perror("server", rc0);
         dt3_sigint_restore(&old_sa);
-        return 1;
+        return rc0;
     }
     banner("Network");
     printf("  Local UDP port: %u\n", L0.local_port);
@@ -10667,7 +11179,7 @@ static int run_server(mpcp_config_t *cfg)
     dt3_link_close(&L0);
     /* every session from here on, in one worker: inbox and outbox, nothing else */
     dt3_job_t *J = dt3_job_new(cfg, DT3_JOB_SERVER);
-    dt3_out_t O = { .rc = MPCP_ERR_ALLOC };
+    dt3_out_t O = { .rc = J ? MPCP_OK : DT3_ERR(MPCP_ERR_ALLOC, "no locked memory for the session") };
     uint8_t my_pk[32];
     if (J && (O.rc = dt3_identity(cfg, J->sec.ed_sk, my_pk)) == MPCP_OK) {
         (void)snprintf(J->rw[0], sizeof(J->rw[0]), "%s/inbox", cfg->server_dir);
@@ -10688,7 +11200,7 @@ static int run_server(mpcp_config_t *cfg)
     dt3_upnp_unmap(&upnp);
     fw_cleanup();
     dt3_sigint_restore(&old_sa);
-    return O.rc == MPCP_OK || g_dt3_interrupted ? 0 : 1;
+    return g_dt3_interrupted ? MPCP_OK : O.rc;
 }
 
 /* Refused packets: one log line right away, then at most one in ten
@@ -10738,7 +11250,7 @@ static int dt3_server_loop(const dt3_server_t *sv)
 {
     const mpcp_config_t *cfg = sv->cfg;
     mpcp_contact_t *const *list = sv->list;
-    int n = sv->n, sessions = 0;
+    int n = sv->n, sessions = 0, end = MPCP_OK;
     char d[1200];
     dt3_srv_t srv;
     memset(&srv, 0, sizeof(srv));
@@ -10746,8 +11258,9 @@ static int dt3_server_loop(const dt3_server_t *sv)
     srv.revoked = sv->revoked;
     srv.names = sv->names ? sv->names : dt3_names_new(list, n, true);
     if (!srv.names) {
-        mpcp_perror("server", MPCP_ERR_ALLOC);
-        return MPCP_ERR_ALLOC;
+        end = DT3_ERR(MPCP_ERR_ALLOC, "no memory for the contacts' addresses");
+        mpcp_perror("server", end);
+        return end;
     }
     while (!g_dt3_interrupted) {
         int left = 0;
@@ -10765,6 +11278,7 @@ static int dt3_server_loop(const dt3_server_t *sv)
         }
         if (rc != MPCP_OK) {
             mpcp_perror("server", rc);
+            end = rc;
             break;
         }
         banner("Waiting");
@@ -10781,6 +11295,7 @@ static int dt3_server_loop(const dt3_server_t *sv)
         dt3_xfer_t x;
         memset(&x, 0, sizeof(x));
         const char *note = "";
+        char why[600];
         if (!L.is_sender) {
             banner("Receiving (quarantine)");
             dt3_server_dirs(cfg, c->alias, "inbox", d, sizeof(d));
@@ -10802,14 +11317,14 @@ static int dt3_server_loop(const dt3_server_t *sv)
                 if (rc == MPCP_OK) {
                     char sent[1300], dest[1500];
                     snprintf(sent, sizeof(sent), "%s/sent", d);
-                    (void)mkdir_p(sent);
                     const char *b = strrchr(item, '/');
-                    if (dt3_move_new(item, sent, b ? b + 1 : item, dest, sizeof(dest)) == MPCP_OK)
+                    if (mkdir_p(sent) == MPCP_OK &&
+                        dt3_move_new(item, sent, b ? b + 1 : item, dest, sizeof(dest)) == MPCP_OK)
                         note = "moved to outbox/sent";
                     else {
                         note = "sent, but still in the outbox";
-                        fprintf(stderr, "  warning: could not move %s to outbox/sent - it stays queued and\n"
-                                        "           the next collection sends it again\n", x.name);
+                        dt_warn_rc("server", MPCP_ERR_IO);
+                        dt_warnx("server", "%s stays in the outbox: the next collection sends it again", x.name);
                     }
                 }
             }
@@ -10817,7 +11332,10 @@ static int dt3_server_loop(const dt3_server_t *sv)
         if (rc != MPCP_OK && atomic_load(&srv.revoked[L.cand_src[L.sel]])) {
             printf("\n  Ended: %s is no longer a paired contact.\n", c->alias);
             note = "contact removed";
-        } else if (rc != MPCP_OK) mpcp_perror(L.is_sender ? "send" : "receive", rc);
+        } else if (rc != MPCP_OK) {
+            mpcp_perror(L.is_sender ? "send" : "receive", rc);
+            note = dt3_why(rc, why, sizeof(why));
+        }
         if (L.stalled && n > 1) /* the others first */
             srv.hold_until[L.cand_src[L.sel]] = mpcp_now_ns() + g_dt3_stall_ns / 2;
         dt3_log(cfg, L.is_sender ? "SEND" : "RECV", c->alias, &L.peer, c->pk, &x, rc, note);
@@ -10829,7 +11347,7 @@ static int dt3_server_loop(const dt3_server_t *sv)
     if (!sv->names) dt3_names_put(srv.names);
     printf("\n  Server stopped after %d session(s).\n", sessions);
     fflush(stdout);
-    return MPCP_OK;
+    return end;
 }
 
 /* ---------------------------------------------------------------------
@@ -10851,7 +11369,7 @@ static dt3_job_t *dt3_job_new(const mpcp_config_t *cfg, dt3_jobkind_t kind)
     J->size = sizeof(*J);
     J->kind = kind;
     J->fault = g_dt3_fault;
-    J->colour = g_ui_colour;
+    J->colour = g_ui_colour || g_ui_err_colour;
     J->cfg = *cfg;
     sodium_memzero(J->cfg.psk, sizeof(J->cfg.psk)); /* the session has the key made from it */
     J->cfg.psk_len = 0;
@@ -10900,9 +11418,7 @@ static void dt3_warn_open(const char *why)
     char t[400];
     snprintf(t, sizeof(t), "this session is not sandboxed: %s.", why);
     if (g_dt3_warn_hook) g_dt3_warn_hook(t);
-    printf("  warning: %s\n"
-           "           It works the same, but a flaw in Delta-T could reach all your files.\n", t);
-    fflush(stdout);
+    dt_warnx("session", "%s\nIt works the same, but a flaw in Delta-T could reach all your files.", t);
 }
 
 #ifdef __linux__
@@ -10926,6 +11442,7 @@ typedef struct {
     char line[1024]; /* what it prints, a line at a time */
     size_t len;
     bool err; /* that line belongs on stderr */
+    bool line_start;
     dt3_bucket_t logs;
     uint8_t ids[2 * MAX_CONTACTS][16]; /* DT3_M_SEEN may be about these */
     int nids;
@@ -11007,8 +11524,7 @@ static void dt3_text_line(dt3_host_t *H, bool end)
 {
     static const char *const colour[] = { C_PLUM, C_GRAPE, C_ORCHID, C_WHITE, C_GREY, C_LIME,
                                           C_ROSE, C_GOLD, C_CYAN, C_RESET, C_BOLD, C_DIM };
-    static const char *const err[] = { "error", "hint:", "warning:", "[x] error", "-> hint:", "[X] hint:",
-                                       "[tripwire]", "Refused:" };
+    static const char *const err[] = { "delta-t:", "warning:" };
     const char *p = H->line;
     size_t n = H->len, in = strspn(p, " ");
     char plain[sizeof(H->line)];
@@ -11023,6 +11539,9 @@ static void dt3_text_line(dt3_host_t *H, bool end)
         is_err |= strncmp(plain, err[i], strlen(err[i])) == 0;
     H->err = is_err;
     FILE *f = is_err ? stderr : stdout;
+    const bool colours = is_err ? g_ui_err_colour : g_ui_colour;
+    if (H->line_start && atomic_exchange(&g_ui_bar, false)) putchar('\n');
+    H->line_start = end;
     if (is_err) fflush(stdout);
     if (g_dt3_gui) putc(DT3_TEXT_MARK, f);
     for (size_t i = 0; i < n;) {
@@ -11031,7 +11550,7 @@ static void dt3_text_line(dt3_host_t *H, bool end)
         if (p[i] == '\033') {
             for (; k < nk; k++)
                 if ((l = strlen(colour[k])) <= n - i && memcmp(p + i, colour[k], l) == 0) break;
-            if (k < nk && g_ui_colour) fwrite(p + i, 1, l, f);
+            if (k < nk && colours) fwrite(p + i, 1, l, f);
             i += k < nk ? l : 1;
             continue;
         }
@@ -11114,7 +11633,7 @@ static bool dt3_host_msg(dt3_host_t *H, const dt3_msg_t *msg, size_t size)
     case DT3_M_READY:
         H->ready = true;
         H->refused = m.rc != MPCP_OK;
-        if (H->refused) fprintf(stderr, "  error: the session could not be sandboxed, so it was not started (%s)\n", text);
+        if (H->refused) (void)DT3_ERR(m.rc, "the session could not be sandboxed, so it was not started: %s", text);
         else if (!m.flag) dt3_warn_open(text);
         return true;
     case DT3_M_PROGRESS:
@@ -11150,6 +11669,17 @@ static bool dt3_host_msg(dt3_host_t *H, const dt3_msg_t *msg, size_t size)
         if (J->kind == DT3_JOB_PAIR && m.rc == MPCP_OK && !dt3_pair_ok(J, &m)) return false;
         H->done = true;
         H->O->rc = m.rc;
+        if (m.rc != MPCP_OK) { /* its reason, for the log and the exit status here */
+            memset(&g_cause, 0, sizeof(g_cause));
+            snprintf(g_cause.text, sizeof(g_cause.text), "%s", m.text);
+            snprintf(g_cause.hint, sizeof(g_cause.hint), "%.399s", m.path);
+            dt_printable(g_cause.text, false);
+            dt_printable(g_cause.hint, true);
+            g_cause.rc = m.rc;
+            g_cause.err = m.a < 4096 ? (int)m.a : 0;
+            g_cause.line = m.b < 1000000 ? (int)m.b : 0;
+            g_cause.ex = m.mark;
+        }
         H->O->nothing = m.flag != 0;
         if (addr) H->O->peer = m.addr;
         if (J->kind == DT3_JOB_SESSION && m.rc == MPCP_OK && dt3_saved_ok(J, m.path))
@@ -11224,11 +11754,12 @@ static void dt3_host_tell(dt3_host_t *H, const dt3_side_t *side)
 static void dt3_host_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt3_out_t *O)
 {
     dt3_host_t *H = calloc(1, sizeof(*H));
-    O->rc = MPCP_ERR_ALLOC;
+    O->rc = DT3_SYS(MPCP_ERR_ALLOC, "start the session process");
     if (!H) return;
     H->J = J;
     H->O = O;
     H->ctl = H->text = -1;
+    H->line_start = true;
     H->bar.tty = isatty(STDOUT_FILENO);
     J->s.path = J->s.peer_label = NULL; /* the worker sets its own; ours are none of its business */
     J->s.contact = NULL;
@@ -11292,19 +11823,25 @@ static void dt3_host_run(dt3_job_t *J, dt3_link_t *L, const dt3_side_t *side, dt
     if (H->text >= 0) close(H->text);
     if (H->names) dt3_names_put(H->names);
     if (bad) {
-        O->rc = MPCP_ERR_PROTO;
-        fprintf(stderr, "  error: the session process sent something Delta-T never sends, and was stopped.\n"
-                        "         Do not trust what it saved, and please report this.\n");
+        O->rc = dt3_as(DT_EX_TAMPER, DT3_ERR(MPCP_ERR_PROTO, "the session process sent something Delta-T never sends, and was stopped"));
+        dt3_hint("do not trust what it saved, and please report this");
+        O->said = true;
     } else if (!H->ready) {
-        if (!g_dt3_interrupted)
-            fprintf(stderr, "  error: the session process could not be started%s%s - nothing was read from the network\n",
-                    pid < 0 ? ": " : "", pid < 0 ? strerror(why) : "");
-    } else if (!H->refused && !H->done) {
-        O->rc = MPCP_ERR_IO;
+        errno = pid < 0 ? why : 0;
+        O->rc = DT3_SYS(MPCP_ERR_CONFINE, "the session process could not be started, so nothing was read from the network");
+        O->said = !g_dt3_interrupted;
+    } else if (H->refused) {
+        O->said = true;
+    } else if (!H->done) {
+        O->said = !g_dt3_interrupted;
+        if (WIFSIGNALED(st) && !g_dt3_interrupted)
+            O->rc = dt3_as(DT_EX_SOFTWARE, DT3_ERR(MPCP_ERR_IO, "the session process was killed by signal %d", WTERMSIG(st)));
+        else if (!g_dt3_interrupted)
+            O->rc = dt3_as(DT_EX_SOFTWARE, DT3_ERR(MPCP_ERR_IO, "the session process ended unexpectedly, status %d", WEXITSTATUS(st)));
+        else O->rc = dt3_stopped();
         if (g_dt3_interrupted) printf(J->kind == DT3_JOB_PAIR ? "" : "\n  Stopped.\n"); /* pairing says it itself */
-        else fprintf(stderr, "  error: the session process stopped unexpectedly%s\n",
-                     WIFSIGNALED(st) ? " (killed by a signal)" : "");
     }
+    if (O->said) mpcp_perror("session", O->rc);
     fflush(stdout);
     free(H);
 }
@@ -11365,8 +11902,8 @@ static int dt3_worker_main(void)
     int type = 0;
     socklen_t tl = sizeof(type);
     if (getsockopt(DT3_FD_CTL, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_SEQPACKET) {
-        fprintf(stderr, "--worker is how Delta-T starts itself\n");
-        return 2;
+        dt_say("--worker", false, "this is how Delta-T starts itself");
+        return DT_EX_USAGE;
     }
     dt3_sigsave_t old;
     sigset_t none;
@@ -11387,7 +11924,7 @@ static int dt3_worker_main(void)
     }
     if (J->size != sizeof(*J) || J->n < 0 || J->n > MAX_CONTACTS) return 1;
     dt3_job_fix(J);
-    g_ui_colour = J->colour;
+    g_ui_colour = g_ui_err_colour = J->colour;
     g_dt3_ctl = DT3_FD_CTL;
 
     dt3_reach_t R;
@@ -11413,7 +11950,7 @@ static int dt3_worker_main(void)
     L.fd = -1;
     dt3_out_t O;
     memset(&O, 0, sizeof(O));
-    O.rc = MPCP_ERR_ALLOC;
+    O.rc = DT3_ERR(MPCP_ERR_ALLOC, "no memory for the session");
     bool ok;
     if (J->kind == DT3_JOB_SERVER) {
         g_dt3_own_sk = J->sec.ed_sk;
@@ -11446,8 +11983,15 @@ static int dt3_worker_main(void)
     dt3_link_close(&L);
     m.rc = O.rc;
     m.flag = O.nothing;
+    if (O.rc != MPCP_OK) {
+        const dt3_cause_t c = dt3_cause(O.rc);
+        snprintf(m.text, sizeof(m.text), "%.255s", c.text);
+        m.a = (uint64_t)c.err;
+        m.b = (uint64_t)c.line;
+        m.mark = (uint8_t)c.ex;
+    }
     if (O.peer.sin6_family == AF_INET6) m.addr = O.peer;
-    snprintf(m.path, sizeof(m.path), "%s", O.saved);
+    snprintf(m.path, sizeof(m.path), "%s", O.rc != MPCP_OK ? dt3_cause(O.rc).hint : O.saved);
     memcpy(m.id, O.pair.pk, 32);
     memcpy(m.secret, O.pair.secret, 32);
     memcpy(m.what, O.pair.code, sizeof(O.pair.code));
@@ -11484,9 +12028,9 @@ static void dt3_reach_check(const dt3_job_t *J)
         snprintf(t, sizeof(t), "the sandbox covers %s%s, with Delta-T's own keys and contacts in it.",
                  all ? "your whole home folder" : "all of ", all ? "" : dir);
         if (g_dt3_warn_hook) g_dt3_warn_hook(t);
-        printf("  warning: %s\n           %s\n", t,
-               i ? "Receive into a folder of its own to keep them out of the session's reach."
-                 : "They are part of what you send.");
+        dt_warnx("session", "%s\n%s", t,
+                 i ? "Receive into a folder of its own to keep them out of the session's reach."
+                   : "They are part of what you send.");
     }
 }
 #endif
@@ -12057,26 +12601,6 @@ static bool ut_msg(const dt3_job_t *J, const dt3_msg_t *m, size_t size, dt3_out_
     return dt3_host_msg(&H, m, size);
 }
 
-/* stdout goes to path; returns what to give ut_shown. */
-static int ut_capture(const char *path)
-{
-    fflush(stdout);
-    int keep = dup(STDOUT_FILENO), cap = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    dup2(cap, STDOUT_FILENO);
-    close(cap);
-    return keep;
-}
-
-static bool ut_shown(int keep, const char *path, const char *what)
-{
-    fflush(stdout);
-    dup2(keep, STDOUT_FILENO);
-    close(keep);
-    char b[4096] = { 0 };
-    FILE *f = fopen(path, "r");
-    if (f) (void)!fread(b, 1, sizeof(b) - 1, f), fclose(f);
-    return strstr(b, what) != NULL;
-}
 
 static void ut_worker(void)
 {
@@ -12159,10 +12683,13 @@ static void ut_worker(void)
     }
     ok = ut_confine(&cs, &ba, 0, "", &unread) == MPCP_ERR_TIMEOUT;
     UT("worker: otherwise the session runs", ok && !unread);
-    int keep = ut_capture(out);
+    UT("worker: why it failed reaches the program: text, source line, hint",
+       g_cause.rc == MPCP_ERR_TIMEOUT && !strncmp(g_cause.text, "no session with ", 16) && g_cause.line > 1000 &&
+           strstr(g_cause.hint, "failed authentication") && dt_exit_status(MPCP_ERR_TIMEOUT) == DT_EX_TEMPFAIL);
+    int keep = ut_capture(STDERR_FILENO, out);
     ok = ut_confine(&cs, &ba, DT3_FAULT_NO_LANDLOCK, "", &unread) == MPCP_ERR_TIMEOUT;
     UT("worker: without Landlock it runs too, and says so",
-       ut_shown(keep, out, "warning: this session is not sandboxed: this kernel has no Landlock") && ok && !unread);
+       ut_shown(STDERR_FILENO, keep, out, "delta-t: session: warning: this session is not sandboxed: this kernel has no Landlock") && ok && !unread);
 
     /* killed, or deaf to Ctrl-C */
     for (int app = 0; app < 2; app++) {
@@ -12320,16 +12847,16 @@ static void ut_worker(void)
     UT("worker: it cannot add a line of its own to the log", ok && ut_log_count(cs.log_file, "note=\"a__2026 forged\"") == 1);
     static dt3_host_t H;
     static const char evil[] = "\033]0;x\007a\033[2Jb\302\233c\xff\n";
-    keep = ut_capture(out);
+    keep = ut_capture(STDOUT_FILENO, out);
     dt3_text_take(&H, evil, sizeof(evil) - 1);
     UT("worker: what it prints cannot drive the terminal",
-       ut_shown(keep, out, "") && dt3_has_text(out, "]0;x_a[2Jb_c_\n"));
+       ut_shown(STDOUT_FILENO, keep, out, "") && dt3_has_text(out, "]0;x_a[2Jb_c_\n"));
     g_dt3_gui = true;
-    keep = ut_capture(out);
+    keep = ut_capture(STDOUT_FILENO, out);
     dt3_text_take(&H, "\001LAN 1.2.3.4\n", 13);
     g_dt3_gui = gui;
     UT("worker: the desktop app can tell its lines from the program's",
-       ut_shown(keep, out, "") && dt3_has_text(out, "\001_LAN 1.2.3.4\n"));
+       ut_shown(STDOUT_FILENO, keep, out, "") && dt3_has_text(out, "\001_LAN 1.2.3.4\n"));
 
     sodium_free(J);
     contacts[0] = keep0;
@@ -12410,17 +12937,21 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
 {
     struct stat vst;
     if (!dt3_q_verified(q->path, &vst)) {
-        fprintf(stderr, "  error: %s is not a complete, verified item - not released\n", q->name);
-        return MPCP_ERR_PARAM;
+        int bad = dt3_as(DT_EX_NOINPUT, DT3_ERR(MPCP_ERR_PARAM, "%s is not a complete, verified item: not released", q->path));
+        mpcp_perror("release", bad);
+        return bad;
     }
-    (void)mkdir_p(dest_dir);
+    int rc = mkdir_p(dest_dir);
+    if (rc != MPCP_OK) {
+        mpcp_perror("release", rc);
+        return rc;
+    }
     size_t l = strlen(q->name);
     bool tar = l > 4 && !strcmp(q->name + l - 4, ".tar");
     dt3_xfer_t x;
     memset(&x, 0, sizeof(x));
     snprintf(x.name, sizeof(x.name), "%s", q->name);
     x.size = q->size;
-    int rc = MPCP_OK;
     char out[1200] = { 0 };
     if (tar) {
         char base[256];
@@ -12428,27 +12959,32 @@ static int dt3_release(const mpcp_config_t *cfg, const dt3_qitem_t *q, const cha
         bool named = dt3_pick_path(dest_dir, base, "", out, sizeof(out));
         (void)chmod(q->path, 0400);
         int tfd = named ? open(q->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+        if (!named) rc = DT3_ERR(MPCP_ERR_IO, "%s/%s: no free name", dest_dir, base);
+        else if (tfd < 0) rc = DT3_SYS(MPCP_ERR_IO, "open %s", q->path);
         (void)chmod(q->path, 0); /* stays locked however this ends */
         uint32_t refused = 0;
         dt3_sigsave_t old_sa;
         if (!g_dt3_gui) dt3_sigint_install(&old_sa);
-        long files = tfd >= 0 ? dt3_tar_extract_fd(tfd, out, &refused) : MPCP_ERR_IO;
+        long files = tfd >= 0 ? dt3_tar_extract_fd(tfd, out, &refused) : rc;
         if (!g_dt3_gui) dt3_sigint_restore(&old_sa);
         if (files < 0) {
             rc = (int)files;
         } else {
             printf("  Unpacked %ld file(s) into %s%s\n", files, out, refused ? " (unsafe entries refused)" : "");
-            unlink(q->path);
+            if (unlink(q->path) != 0) dt_warn("release", "remove %s", q->path);
         }
     } else {
-        if (dt3_move_new(q->path, dest_dir, q->name, out, sizeof(out)) != MPCP_OK) rc = MPCP_ERR_IO;
-        else if (chmod(out, 0600) != 0) rc = MPCP_ERR_IO; /* readable, never executable */
+        rc = dt3_move_new(q->path, dest_dir, q->name, out, sizeof(out));
+        if (rc == MPCP_OK && chmod(out, 0600) != 0) /* readable, never executable */
+            rc = DT3_SYS(MPCP_ERR_IO, "chmod 600 %s", out);
         if (rc == MPCP_OK) printf("  Released to %s\n", out);
     }
-    if (rc != MPCP_OK)
-        fprintf(stderr, "  error: release failed (%s): it stays in quarantine\n", mpcp_strerror((mpcp_err_t)rc));
-    else printf("  It is no longer locked: scan it before opening anything inside.\n");
-    dt3_log(cfg, "RELEASE", q->alias, NULL, NULL, &x, rc, out);
+    char why[600];
+    if (rc != MPCP_OK) {
+        if (!g_cause.hint[0]) dt3_hint("%s stays in quarantine", q->name);
+        mpcp_perror("release", rc);
+    } else printf("  It is no longer locked: scan it before opening anything inside.\n");
+    dt3_log(cfg, "RELEASE", q->alias, NULL, NULL, &x, rc, rc == MPCP_OK ? out : dt3_why(rc, why, sizeof(why)));
     return rc;
 }
 
@@ -12456,7 +12992,8 @@ static void dt3_log_tail(const char *path, int lines)
 {
     FILE *f = fopen(path, "r");
     if (!f) {
-        printf("  (no log yet)\n");
+        if (errno == ENOENT) printf("  (no log yet)\n");
+        else dt_warn("log", "open %s", path);
         return;
     }
     char(*ring)[1400] = calloc((size_t)lines, sizeof(*ring));
@@ -12549,7 +13086,7 @@ static void run_inbox(const mpcp_config_t *cfg)
 static void run_contacts(mpcp_config_t *cfg)
 {
     for (;;) {
-        contacts_load();
+        (void)contacts_load();
         banner("Contacts");
         dt3_list_contacts();
         printf("\n  p) Pair with someone (recommended: no codes needed afterwards)\n"
@@ -12723,23 +13260,17 @@ static int dt3_cli_parse(int argc, char **argv, dt3_cli_t *a)
             continue;
         }
         if (k[0] == '-' && k[1]) {
-            fprintf(stderr, "unknown option: %s\n", k);
-            return -1;
+            return DT3_ERR(MPCP_ERR_PARAM, "unknown option: %s", k);
         }
         if (a->path) {
-            fprintf(stderr, "unexpected argument: %s\n", k);
-            return -1;
+            return DT3_ERR(MPCP_ERR_PARAM, "unexpected argument: %s", k);
         }
         a->path = k;
         continue;
     missing:
-        fprintf(stderr, "option %s needs a value\n", k);
-        return -1;
+        return DT3_ERR(MPCP_ERR_PARAM, "option %s needs a value", k);
     }
-    if (a->port > 65535 || a->port == 0) {
-        fprintf(stderr, "--port must be 1-65535\n");
-        return -1;
-    }
+    if (a->port > 65535 || a->port == 0) return DT3_ERR(MPCP_ERR_PARAM, "--port must be 1-65535");
     return 0;
 }
 
@@ -12747,13 +13278,12 @@ static int dt3_cli_config(const dt3_cli_t *a, mpcp_config_t *cfg)
 {
     mpcp_config_defaults(cfg);
     if (a->profile) {
-        if (mpcp_profile_apply(cfg, a->profile) != 0) {
-            fprintf(stderr, "unknown profile: %s (default, fast, stealth, lan)\n", a->profile);
-            return -1;
-        }
+        if (mpcp_profile_apply(cfg, a->profile) != 0)
+            return DT3_ERR(MPCP_ERR_PARAM, "unknown profile: %s (default, fast, stealth, lan)", a->profile);
         cfg->profile_locked = true;
     }
-    mpcp_config_load_default(cfg);
+    int rc = mpcp_config_load_default(cfg);
+    if (rc != MPCP_OK) return rc;
     if (a->port > 0) cfg->port_base = (uint16_t)a->port;
     if (a->no_stun) cfg->stun = false;
     return 0;
@@ -12762,40 +13292,37 @@ static int dt3_cli_config(const dt3_cli_t *a, mpcp_config_t *cfg)
 static int dt3_cli_psk(const dt3_cli_t *a, mpcp_config_t *cfg)
 {
     if (cfg->auth_mode == MPCP_AUTH_ED25519) {
-        fprintf(stderr, "error: the stealth profile only talks to paired contacts (no PSK sessions)\n");
-        return -1;
+        return DT3_ERR(MPCP_ERR_PARAM, "the stealth profile only talks to paired contacts (no one-time codes)");
     }
     if (a->psk_file) {
         /* read straight into the key buffer: no stdio copy left behind */
         int fd = open(a->psk_file, O_RDONLY | O_CLOEXEC);
         ssize_t n = fd >= 0 ? read(fd, cfg->psk, sizeof(cfg->psk) - 1) : -1;
+        if (n < 0) (void)DT3_SYS(MPCP_ERR_IO, "%s %s", fd < 0 ? "open" : "read", a->psk_file);
         if (fd >= 0) close(fd);
-        if (n <= 0) {
-            fprintf(stderr, "error: cannot read %s\n", a->psk_file);
-            return -1;
-        }
+        if (n < 0) return MPCP_ERR_IO;
+        if (n == 0) return DT3_ERR(MPCP_ERR_ENTROPY, "%s is empty", a->psk_file);
         cfg->psk[n] = '\0';
         cfg->psk[strcspn(cfg->psk, "\r\n")] = '\0';
         sodium_memzero(cfg->psk + strlen(cfg->psk), sizeof(cfg->psk) - strlen(cfg->psk));
     } else {
         if (read_secret("One-time code (hidden; Enter alone = make one): ", cfg->psk, sizeof(cfg->psk)) != 0)
-            return -1;
+            return DT3_ERR(MPCP_ERR_PARAM, "no one-time code given (--psk-file FILE, or type it)");
         if (!cfg->psk[0]) {
-            if (mpcp_generate_psk(cfg->psk, sizeof(cfg->psk)) != MPCP_OK) return -1;
+            if (mpcp_generate_psk(cfg->psk, sizeof(cfg->psk)) != MPCP_OK) return MPCP_ERR_PARAM;
             ui_show_code("One-time code", cfg->psk);
         }
     }
     cfg->psk_len = strlen(cfg->psk);
-    if (mpcp_config_check_psk(cfg) != MPCP_OK) {
-        mpcp_perror("PSK", MPCP_ERR_ENTROPY);
-        return -1;
-    }
-    return 0;
+    return mpcp_config_check_psk(cfg);
 }
+
+static bool g_said; /* why the command failed was shown already */
 
 static int dt3_cli_transfer(const dt3_cli_t *a, mpcp_config_t *cfg, bool is_sender)
 {
-    contacts_load();
+    int rc = contacts_load();
+    if (rc != MPCP_OK) return rc;
     dt3_sess_t s;
     memset(&s, 0, sizeof(s));
     s.is_sender = is_sender;
@@ -12804,17 +13331,14 @@ static int dt3_cli_transfer(const dt3_cli_t *a, mpcp_config_t *cfg, bool is_send
     const char *peer = is_sender ? a->to : a->from;
     bool need_psk = a->psk_file != NULL;
     if (is_sender && !peer) {
-        fprintf(stderr, "error: say who to send to: --to NAME or --to IP[:PORT]\n\n");
-        dt3_list_contacts();
-        return 2;
+        return DT3_ERR(MPCP_ERR_PARAM, "say who to send to: --to NAME or --to IP[:PORT]");
     }
     if (is_sender && !a->path && !isatty(STDIN_FILENO)) {
-        fprintf(stderr, "error: no file given (delta-t send PATH --to PEER)\n");
-        return 2;
+        return DT3_ERR(MPCP_ERR_PARAM, "no file given (delta-t send PATH --to PEER)");
     }
     if (peer && strcmp(peer, "any") != 0) {
         mpcp_contact_t *c = NULL;
-        if (dt3_resolve_peer(peer, &s.peer, &c) != 1) return 1;
+        if (dt3_resolve_peer(peer, &s.peer, &c) != 1) return MPCP_ERR_PARAM;
         if (c && c->paired && !need_psk) s.contact = c;
         else {
             need_psk = true;
@@ -12833,52 +13357,53 @@ static int dt3_cli_transfer(const dt3_cli_t *a, mpcp_config_t *cfg, bool is_send
         } else if (ui_pick(cfg, PICK_ANY, "Pick a file to send", "~", path, sizeof(path)) == 1) {
             printf("  -> %s\n", path);
         } else {
-            fprintf(stderr, "Nothing picked.\n");
-            return 1;
+            return DT3_ERR(MPCP_ERR_PARAM, "nothing picked");
         }
-        if (stat(path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
-            fprintf(stderr, "error: %s is not a readable file or folder\n", path);
-            return 1;
-        }
+        if (stat(path, &st) != 0) return DT3_SYS(MPCP_ERR_IO, "%s", path);
     } else {
         const char *o = a->out ? a->out : a->path;
         if (o) expand_tilde(o, path, sizeof(path));
         else snprintf(path, sizeof(path), "%s", cfg->download_dir);
-        if (!o) (void)mkdir_p(path);
+        if (!o && (rc = mkdir_p(path)) != MPCP_OK) return rc;
         s.path_is_dir = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+        char up[PATH_MAX]; /* a file name to save as: its folder has to be there */
+        snprintf(up, sizeof(up), "%s", path);
+        char *sl = strrchr(up, '/');
+        if (sl) sl[sl == up] = '\0';
+        if (!s.path_is_dir && sl && stat(up, &st) != 0) return DT3_SYS(MPCP_ERR_IO, "%s", up);
     }
     s.path = path;
-    if (need_psk && dt3_cli_psk(a, cfg) != 0) return 1;
+    if (need_psk && (rc = dt3_cli_psk(a, cfg)) != MPCP_OK) return rc;
     g_noninteractive = true;
-    int rc = ui_run_session(cfg, &s);
-    return rc == MPCP_OK ? 0 : 1;
+    rc = ui_run_session(cfg, &s);
+    g_said = true;
+    return rc;
 }
 
 static int dt3_cli_inbox(const dt3_cli_t *a, const mpcp_config_t *cfg)
 {
     dt3_qitem_t *q = calloc(256, sizeof(*q));
-    if (!q) return 1;
+    if (!q) return DT3_SYS(MPCP_ERR_ALLOC, "list the inbox");
     int n = dt3_inbox_scan(cfg, q, 256), rc = 0;
     int pick = a->release ? a->release : a->del;
     if (!pick) {
         dt3_inbox_print(q, n);
     } else if (pick < 1 || pick > n) {
-        fprintf(stderr, "no inbox entry %d (see: delta-t inbox)\n", pick);
-        rc = 1;
+        rc = dt3_as(DT_EX_NOINPUT, DT3_ERR(MPCP_ERR_PARAM, "no inbox entry %d (see: delta-t inbox)", pick));
     } else if (a->release) {
         char def[900], dest[1000];
         snprintf(def, sizeof(def), "%s/released/%s", cfg->server_dir, q[pick - 1].alias);
         expand_tilde(a->into ? a->into : def, dest, sizeof(dest));
-        rc = dt3_release(cfg, &q[pick - 1], dest) == MPCP_OK ? 0 : 1;
+        rc = dt3_release(cfg, &q[pick - 1], dest);
+        g_said = true;
     } else {
         dt3_xfer_t x;
         memset(&x, 0, sizeof(x));
         snprintf(x.name, sizeof(x.name), "%s", q[pick - 1].name);
         x.size = q[pick - 1].size;
-        int r = unlink(q[pick - 1].path) == 0 ? MPCP_OK : MPCP_ERR_IO;
-        dt3_log(cfg, "DELETE", q[pick - 1].alias, NULL, NULL, &x, r, "deleted from quarantine");
-        printf(r == MPCP_OK ? "Deleted %s\n" : "Could not delete %s\n", q[pick - 1].name);
-        rc = r == MPCP_OK ? 0 : 1;
+        rc = unlink(q[pick - 1].path) == 0 ? MPCP_OK : DT3_SYS(MPCP_ERR_IO, "remove %s", q[pick - 1].path);
+        dt3_log(cfg, "DELETE", q[pick - 1].alias, NULL, NULL, &x, rc, "deleted from quarantine");
+        if (rc == MPCP_OK) printf("Deleted %s\n", q[pick - 1].name);
     }
     free(q);
     return rc;
@@ -12887,44 +13412,38 @@ static int dt3_cli_inbox(const dt3_cli_t *a, const mpcp_config_t *cfg)
 static int dt3_cli(int argc, char **argv)
 {
     dt3_cli_t a;
-    if (dt3_cli_parse(argc, argv, &a) != 0) return 2;
     static mpcp_config_t cfg;
     sodium_mlock(&cfg, sizeof(cfg));
-    if (dt3_cli_config(&a, &cfg) != 0) return 2;
-    int rc;
-    if (!strcmp(a.cmd, "send") || !strcmp(a.cmd, "recv")) {
+    int rc = dt3_cli_parse(argc, argv, &a);
+    if (rc == MPCP_OK) rc = dt3_cli_config(&a, &cfg);
+    if (rc != MPCP_OK) {
+    } else if (!strcmp(a.cmd, "send") || !strcmp(a.cmd, "recv")) {
         rc = dt3_cli_transfer(&a, &cfg, a.cmd[0] == 's');
     } else if (!strcmp(a.cmd, "serve")) {
         g_noninteractive = true;
         rc = run_server(&cfg);
+        g_said = true;
     } else if (!strcmp(a.cmd, "pair")) {
         rc = run_pair(&cfg, a.join ? 2 : (a.invite ? 1 : 0), a.join ? a.join : a.from);
+        g_said = true;
     } else if (!strcmp(a.cmd, "contacts")) {
-        contacts_load();
-        dt3_list_contacts();
-        rc = 0;
+        rc = contacts_load();
+        if (rc == MPCP_OK) dt3_list_contacts();
     } else if (!strcmp(a.cmd, "inbox")) {
         rc = dt3_cli_inbox(&a, &cfg);
     } else if (!strcmp(a.cmd, "log")) {
         if (a.verify) {
             long bad = 0, n = dt3_log_verify(cfg.log_file, &bad);
-            if (n < 0) {
-                printf("no log at %s\n", cfg.log_file);
-                rc = 1;
-            } else if (bad) {
-                printf("TAMPERED: hash chain broken at line %ld of %ld\n", bad, n);
-                rc = 3;
-            } else {
-                printf("intact: %ld entries, hash chain verified\n", n);
-                rc = 0;
-            }
+            if (n < 0) rc = DT3_SYS(MPCP_ERR_IO, "open %s", cfg.log_file);
+            else if (bad)
+                rc = DT3_ERR(MPCP_ERR_CRYPTO, "%s:%ld: TAMPERED: the hash chain breaks here (%ld lines)", cfg.log_file, bad, n);
+            else printf("intact: %ld entries, hash chain verified\n", n);
         } else {
             dt3_log_tail(cfg.log_file, a.tail > 0 ? a.tail : 20);
-            rc = 0;
         }
     } else if (!strcmp(a.cmd, "id")) {
         uint8_t sk[64], pk[32];
-        rc = dt3_identity(&cfg, sk, pk) == MPCP_OK ? 0 : 1;
+        rc = dt3_identity(&cfg, sk, pk);
         sodium_memzero(sk, sizeof(sk));
         if (rc == 0) {
             char fp[20];
@@ -12932,12 +13451,11 @@ static int dt3_cli(int argc, char **argv)
             printf("%s\n", fp);
         }
     } else {
-        fprintf(stderr, "unknown command: %s\n\n", a.cmd);
-        usage(stderr);
-        rc = 2;
+        rc = DT3_ERR(MPCP_ERR_PARAM, "unknown command: %s (see delta-t --help)", a.cmd);
     }
+    if (rc != MPCP_OK && !g_said) mpcp_perror(argv[1], rc);
     sodium_memzero(&cfg, sizeof(cfg));
-    return rc;
+    return dt_exit_status(rc);
 }
 
 /* ---------------------------------------------------------------------
@@ -12974,7 +13492,7 @@ static int run_menu(void)
     for (;;) {
         mpcp_config_defaults(&cfg);
         (void)mpcp_config_load_default(&cfg);
-        contacts_load();
+        (void)contacts_load();
         mpcp_contact_t *tmp[MAX_CONTACTS];
         int paired = dt3_paired_list(tmp, false);
         const char *bar = "+-------------------------------------------+";
@@ -13047,7 +13565,7 @@ static int dt3_process_init(void)
     umask(077);
 #endif
     if (mpcp_crypto_init() != MPCP_OK) {
-        mpcp_perror("init", MPCP_ERR_CRYPTO);
+        mpcp_perror("start", MPCP_ERR_CRYPTO);
         return -1;
     }
     return 0;
@@ -13056,7 +13574,7 @@ static int dt3_process_init(void)
 #ifndef DELTA_T_NO_MAIN /* the desktop app (gui/) brings its own main() */
 int main(int argc, char **argv)
 {
-    if (dt3_process_init() != 0) return 1;
+    if (dt3_process_init() != 0) return DT_EX_SOFTWARE;
 #ifdef __linux__
     if (argc == 2 && !strcmp(argv[1], "--worker")) return dt3_worker_main();
 #endif
@@ -13066,13 +13584,14 @@ int main(int argc, char **argv)
         usage(stdout);
         return 0;
     }
-    if (!strcmp(c, "--test")) return main_test();
+    if (!strcmp(c, "--test")) return main_test() == 0 ? DT_EX_OK : DT_EX_SOFTWARE;
     if (!strcmp(c, "--bench")) return run_bench();
     if (!strcmp(c, "--selftest")) {
         int r1 = main_test();
         int r2 = run_selftest();
-        return (r1 == 0 && r2 == 0) ? 0 : 1;
+        return r1 == 0 && r2 == 0 ? DT_EX_OK : DT_EX_SOFTWARE;
     }
+    ui_colour_init();
     return dt3_cli(argc, argv);
 }
 #endif

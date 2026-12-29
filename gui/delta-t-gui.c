@@ -40,6 +40,7 @@ enum { OP_NONE,
 typedef struct {
     int op;
     int rc;
+    char why[600];           /* out: why it failed */
     char path[PATH_MAX];     /* send: file/folder; receive: folder; release: destination */
     char peer[300];          /* alias or address to dial, "" = wait */
     char contact[ALIAS_LEN]; /* paired contact for the session, "" = code / any */
@@ -711,7 +712,7 @@ static int job_pair(job_t *j)
 {
     uint8_t sk[64], pk[32];
     if (dt3_identity(&g_wcfg, sk, pk) != MPCP_OK) {
-        fprintf(stderr, "  error: cannot load or create the identity key in %s\n", g_wcfg.auth_keydir);
+        mpcp_perror("pair", MPCP_ERR_IO);
         return MPCP_ERR_IO;
     }
     sodium_memzero(sk, sizeof(sk));
@@ -733,7 +734,7 @@ static gpointer job_thread(gpointer data)
     case OP_RECV: j->rc = job_session(j); break;
     case OP_FETCH: j->rc = job_fetch(j); break;
     case OP_PAIR: j->rc = job_pair(j); break;
-    case OP_SERVER: j->rc = run_server(&g_wcfg) == 0 ? MPCP_OK : MPCP_ERR_PARAM; break;
+    case OP_SERVER: j->rc = run_server(&g_wcfg); break;
     case OP_RELEASE: j->rc = dt3_release(&g_wcfg, &j->item, j->path); break;
     case OP_SELFTEST: {
         int a = main_test(), b = run_selftest();
@@ -742,6 +743,7 @@ static gpointer job_thread(gpointer data)
     }
     default: j->rc = MPCP_ERR_PARAM;
     }
+    if (j->rc != MPCP_OK) dt3_why(j->rc, j->why, sizeof(j->why)); /* noted for this thread only */
     sodium_memzero(g_wcfg.psk, sizeof(g_wcfg.psk));
     g_wcfg.psk_len = 0;
     fflush(stdout);
@@ -845,7 +847,7 @@ static gboolean job_done(gpointer data)
         }
     } else if (op == OP_FETCH && j->got && (j->rc != MPCP_OK || stopped)) {
         if (stopped) snprintf(msg, sizeof(msg), "Stopped after collecting %d", j->got);
-        else snprintf(msg, sizeof(msg), "Collected %d, then failed: %s", j->got, mpcp_strerror((mpcp_err_t)j->rc));
+        else snprintf(msg, sizeof(msg), "Collected %d, then failed: %s", j->got, j->why);
         if (!stopped) state = "error";
     } else if (op == OP_FETCH && j->rc == MPCP_OK) {
         if (j->got)
@@ -869,7 +871,7 @@ static gboolean job_done(gpointer data)
     } else if (stopped) {
         snprintf(msg, sizeof(msg), "Stopped");
     } else {
-        snprintf(msg, sizeof(msg), "Failed: %s", mpcp_strerror((mpcp_err_t)j->rc));
+        snprintf(msg, sizeof(msg), "Failed: %s", j->why);
         state = "error";
     }
     status_set(state, msg, hint ? hint : (last_saved[0] && (j->rc == MPCP_OK || j->got)) ? last_saved : NULL);
@@ -879,7 +881,7 @@ static gboolean job_done(gpointer data)
     if (j->rc == MPCP_OK && j->code_entry) gtk_entry_set_text(GTK_ENTRY(j->code_entry), "");
     sodium_memzero(j, sizeof(*j));
     g_free(j);
-    contacts_load();
+    (void)contacts_load();
     reload_config();
     refresh_all();
     if (quit_after_job && !ob_copy) g_application_quit(g_application_get_default());
@@ -1845,6 +1847,13 @@ static bool ask_two(const char *title, const char *l1, char *v1, size_t c1, cons
     return r;
 }
 
+static void contacts_store(void)
+{
+    char why[600];
+    int rc = contacts_save();
+    if (rc != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", dt3_why(rc, why, sizeof(why)));
+}
+
 static void contact_edit(GtkButton *b, gpointer d)
 {
     (void)b;
@@ -1867,7 +1876,7 @@ static void contact_edit(GtkButton *b, gpointer d)
             if (!strcmp(pp.alias, c->alias)) g_strlcpy(pp.alias, name, sizeof(pp.alias));
             *c = tmp;
             sodium_memzero(&tmp, sizeof(tmp));
-            if (contacts_save() != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", NULL);
+            contacts_store();
             break;
         }
         sodium_memzero(&tmp, sizeof(tmp));
@@ -1891,7 +1900,7 @@ static void contact_remove(GtkButton *b, gpointer d)
         sodium_memzero(&contacts[contact_count], sizeof(contacts[0]));
         break;
     }
-    if (contacts_save() != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", NULL);
+    contacts_store();
     refresh_all();
 }
 
@@ -1912,7 +1921,7 @@ static void contact_add(GtkButton *b, gpointer d)
             contacts[contact_count++] = c;
             g_strlcpy(pp.alias, name, sizeof(pp.alias));
             pp.chosen = true;
-            if (contacts_save() != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the contacts file", NULL);
+            contacts_store();
             break;
         }
         message(GTK_MESSAGE_WARNING, "Check the name and address",
@@ -2028,14 +2037,14 @@ static void pair_save(GtkButton *b, gpointer d)
     char *name = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(pr.name))));
     char *addr = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(pr.addr))));
     const char *why = NULL;
-    contacts_load();
+    (void)contacts_load();
     if (!contact_alias_ok(name)) why = "Name: letters, digits, - _ . only.";
     else if (contact_find(name) && !confirm("Replace the contact with that name?", NULL, "Replace", true))
         why = "Choose another name.";
     else {
         int rc = dt3_pair_store(&g_cfg, name, addr, &pr.P, &pr.seen, pr.inviter);
-        if (rc == MPCP_ERR_PARAM) why = "Cannot use that address (e.g. 192.168.1.20 or [2001:db8::7]:10000).";
-        else if (rc != MPCP_OK) why = "Could not save the contacts file.";
+        static char text[600];
+        if (rc != MPCP_OK) why = dt3_why(rc, text, sizeof(text));
     }
     label_text(pr.save_err, why ? why : "");
     if (!why) {
@@ -2045,7 +2054,7 @@ static void pair_save(GtkButton *b, gpointer d)
         g_strlcpy(pp.alias, name, sizeof(pp.alias));
         pp.chosen = true;
         pair_close();
-        contacts_load();
+        (void)contacts_load();
         refresh_all();
     }
     g_free(name);
@@ -2069,7 +2078,7 @@ static void pair_finished(job_t *j)
     gtk_spinner_stop(GTK_SPINNER(pr.spin));
     if (j->rc != MPCP_OK) {
         label_text(pr.wait_lbl, "Pairing did not complete");
-        label_text(pr.wait_err, cancel_wanted ? "Stopped." : mpcp_strerror((mpcp_err_t)j->rc));
+        label_text(pr.wait_err, cancel_wanted ? "Stopped." : j->why);
         gtk_widget_show(pr.wait_back);
         return;
     }
@@ -3113,7 +3122,8 @@ static void settings_sync(void);
 
 static void setting_saved(int rc)
 {
-    if (rc != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the setting", mpcp_strerror((mpcp_err_t)rc));
+    char why[600];
+    if (rc != MPCP_OK) message(GTK_MESSAGE_ERROR, "Could not save the setting", dt3_why(rc, why, sizeof(why)));
     reload_config();
     settings_sync();
     refresh_all();
@@ -3854,7 +3864,7 @@ int main(int argc, char **argv)
     static mpcp_config_t *lock[] = { &g_cfg, &g_wcfg };
     for (size_t i = 0; i < G_N_ELEMENTS(lock); i++) sodium_mlock(lock[i], sizeof(mpcp_config_t));
     reload_config();
-    contacts_load();
+    (void)contacts_load();
     GtkApplication *app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_OPEN | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "open", G_CALLBACK(on_open), NULL);

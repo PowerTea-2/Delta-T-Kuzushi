@@ -65,7 +65,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         free(fixed);
     }
     uint32_t refused = 0;
-    long n = dt3_tar_extract(tarp, outp, &refused);
+    long n;
+    FZ_QUIET(n = dt3_tar_extract(tarp, outp, &refused));
     struct stat os;
     FZ_CHECK(n >= 0 || lstat(outp, &os) != 0); /* a failure leaves nothing */
     /* the root holds the archive and the destination, nothing else */
